@@ -1,0 +1,710 @@
+"""Unit & end-to-end tests for attendance_engine."""
+
+import datetime as dt_mod
+import tempfile
+import unittest
+from pathlib import Path
+
+import openpyxl
+
+from attendance_db import (
+    add_deviation,
+    list_deviations,
+    mark_deviations_complete,
+    sync_deviations_from_attendance,
+    update_deviation_note,
+)
+from attendance_engine import (
+    add_employee_to_sheet,
+    apply_leave_or_override,
+    compute_month,
+    download_bulk_employee_template,
+    download_bulk_leave_template,
+    evaluate_day,
+    export_master_and_left,
+    generate_attendance,
+    import_register_to_db,
+    is_left_id,
+    is_weekly_off,
+    load_sheet_employees,
+    load_sheet_employees_multi,
+    mark_employees_left,
+    parse_date_list,
+    parse_hm,
+    parse_months_input,
+    process_bulk_employee_file,
+    process_bulk_leave_file,
+    query_db_for_emails,
+    scan_attendance_for_emails,
+    process_bulk_leave_file,
+    update_employee_details,
+    update_finalised_attendance,
+)
+from config_store import PolicyConfig
+
+
+class TestAttendanceEngine(unittest.TestCase):
+    def setUp(self) -> None:
+        self.policy = PolicyConfig()
+
+    def test_weekly_off_sunday_and_second_saturday(self) -> None:
+        # Nov 2026: Nov 1 is Sunday, Nov 14 is 2nd Saturday, Nov 7 is 1st Saturday
+        self.assertTrue(is_weekly_off(dt_mod.date(2026, 11, 1)))
+        self.assertFalse(is_weekly_off(dt_mod.date(2026, 11, 7)))
+        self.assertTrue(is_weekly_off(dt_mod.date(2026, 11, 14)))
+
+    def test_left_ids_fixed(self) -> None:
+        for emp_id in ("1858", "1727", "1761", "1445", "1540", "1835"):
+            self.assertTrue(is_left_id(emp_id), f"{emp_id} should be marked LEFT")
+
+    def test_evaluate_day_grace_and_late(self) -> None:
+        d = dt_mod.date(2026, 11, 2)  # Monday
+        # 09:33 -> free 5-min grace -> P, late_used=0
+        st, note, lu = evaluate_day("1062", d, 9 * 60 + 33, 18 * 60 + 10, 0, self.policy, set())
+        self.assertEqual(st, "P")
+        self.assertEqual(lu, 0)
+        # 09:40 -> grace late 1/3 -> P, late_used=1
+        st, note, lu = evaluate_day("1062", d, 9 * 60 + 40, 18 * 60 + 15, 0, self.policy, set())
+        self.assertEqual(st, "P")
+        self.assertEqual(lu, 1)
+        self.assertIn("Grace late 1/3", note)
+        # 09:50 -> LM
+        st, _, lu = evaluate_day("1062", d, 9 * 60 + 50, 18 * 60 + 30, 1, self.policy, set())
+        self.assertEqual(st, "LM")
+        # Time string parsing with seconds and AM/PM
+        self.assertEqual(parse_hm("09:30:45"), 9 * 60 + 30)
+        self.assertEqual(parse_hm("9:35 AM"), 9 * 60 + 35)
+        self.assertEqual(parse_hm("06:15 PM"), 18 * 60 + 15)
+
+    def test_wo_sandwich_between_absent(self) -> None:
+        # Nov 2026: 13=Fri, 14=2nd Sat (WO), 15=Sun (WO), 16=Mon
+        day_col = {d: 5 + d for d in range(1, 31)}
+        in_a = {d: 9 * 60 + 20 for d in range(1, 32)}
+        out_a = {d: 18 * 60 + 10 for d in range(1, 32)}
+        in_a[13] = out_a[13] = -1
+        in_a[14] = out_a[14] = -1
+        in_a[15] = out_a[15] = -1
+        in_a[16] = out_a[16] = -1
+        st_a, _, _ = compute_month("1062", 2026, 11, 30, day_col, in_a, out_a, 1, 30, {}, self.policy, set())
+        self.assertEqual(st_a[13], "A")
+        self.assertEqual(st_a[14], "A")
+        self.assertEqual(st_a[15], "A")
+        self.assertEqual(st_a[16], "A")
+
+    def test_generate_and_update_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fj_path = Path(tmp) / "FormJ_Nov2026.xlsx"
+            out_path = Path(tmp) / "Attendance_Nov2026.xlsx"
+
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws["A1"] = "Month Ending : November 2026"
+            ws["A3"] = "Sr No."
+            ws["D3"] = "Employee Name"
+            for d in range(1, 6):
+                ws.cell(row=3, column=5 + d, value=d)
+
+            # Employee 1062 (Akash Mohan Kumbhar, IAM)
+            ws["D4"] = "Name: Akash Mohan Kumbhar"
+            ws["D5"] = "Emp Code: 1062"
+            ws["E5"] = "InTime"
+            ws["E6"] = "OutTime"
+            # Day 2 (Mon): 09:20 - 18:10 -> P
+            ws.cell(row=5, column=7, value=dt_mod.time(9, 20))
+            ws.cell(row=6, column=7, value=dt_mod.time(18, 10))
+            wb.save(fj_path)
+
+            res = generate_attendance(str(fj_path), str(out_path), "IAM", self.policy)
+            self.assertGreater(res["employees"], 0)
+            self.assertTrue(out_path.exists())
+
+            # Update finalised file for days 1..5
+            upd = update_finalised_attendance(str(fj_path), str(out_path), 1, 5, self.policy)
+            self.assertGreater(upd["updated"], 0)
+            self.assertTrue(Path(upd["backup_path"]).exists())
+
+            # Update using Form J without "Month Ending" header, relying on explicit month/year
+            ws["A1"] = "Detailed Form J Report"
+            wb.save(fj_path)
+            upd2 = update_finalised_attendance(
+                str(fj_path), str(out_path), 1, 5, self.policy, month=11, year=2026
+            )
+            self.assertGreater(upd2["updated"], 0)
+
+    def test_parse_date_list_and_leave_sandwich_and_left(self) -> None:
+        self.assertEqual(parse_date_list("5, 8-10, 15", 30), [5, 8, 9, 10, 15])
+        with tempfile.TemporaryDirectory() as tmp:
+            fj_path = Path(tmp) / "FormJ_Nov2026.xlsx"
+            out_path = Path(tmp) / "Attendance_Nov2026.xlsx"
+
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws["A1"] = "Month Ending : November 2026"
+            ws["A3"] = "Sr No."
+            ws["D3"] = "Employee Name"
+            for d in range(1, 18):
+                ws.cell(row=3, column=5 + d, value=d)
+            ws["D4"] = "Name: Akash Mohan Kumbhar"
+            ws["D5"] = "Emp Code: 1062"
+            ws["E5"] = "InTime"
+            ws["E6"] = "OutTime"
+            wb.save(fj_path)
+
+            generate_attendance(str(fj_path), str(out_path), "IAM", self.policy)
+            emps = load_sheet_employees(str(out_path))
+            row_1062 = next(r for r, eid, _, _ in emps if eid == "1062")
+
+            # Nov 13 (Fri) & Nov 16 (Mon) set to L -> Nov 14 (2nd Sat) & Nov 15 (Sun) should sandwich to L
+            res = apply_leave_or_override(str(out_path), [row_1062], "L", "13,16", "EFSR Approved Leave", self.policy)
+            self.assertEqual(res["updated_cells"], 2)
+
+            wb_chk = openpyxl.load_workbook(out_path, data_only=True)
+            ws_chk = wb_chk.active
+            self.assertEqual(ws_chk.cell(row=row_1062, column=7 + 14).value, "L")
+            self.assertEqual(ws_chk.cell(row=row_1062, column=7 + 15).value, "L")
+            self.assertIn("Change Log", wb_chk.sheetnames)
+            wb_chk.close()
+
+            # Mark 1062 LEFT and remove from sheet
+            left_res = mark_employees_left([("1062", "Akash Mohan Kumbhar")], self.policy, str(out_path))
+            self.assertEqual(left_res["removed_rows"], 1)
+            self.assertTrue(is_left_id("1062", self.policy))
+
+            # Add new employee 99001 to master + sheet
+            add_res = add_employee_to_sheet(
+                "99001", "Test New Hire", "IT", "", "IAM", "ESSL", self.policy, str(out_path)
+            )
+            self.assertGreater(add_res["new_row"], 5)
+            self.assertIn("99001", self.policy.custom_master)
+            with self.assertRaises(ValueError):
+                add_employee_to_sheet("99001", "Test New Hire", "IT", "", "IAM", "ESSL", self.policy, str(out_path))
+
+            # Update employee 99001 details in master + sheet
+            edit_res = update_employee_details(
+                "99001", "Test Updated Hire", "R & D", "Test ESSL", "IESG", "RCP", self.policy, str(out_path)
+            )
+            self.assertEqual(edit_res["updated_rows"], 1)
+            self.assertEqual(self.policy.custom_master["99001"][1], "R & D")
+
+            # Bulk template + upload (ADD 99002, UPDATE 99001, LEFT 99001)
+            bulk_path = Path(tmp) / "bulk.xlsx"
+            download_bulk_employee_template(str(bulk_path))
+            self.assertTrue(bulk_path.exists())
+            wb_b = openpyxl.load_workbook(bulk_path)
+            ws_b = wb_b["Bulk_Employees"]
+            ws_b.append(["ADD", "99002", "Bulk New", "IT", "", "IAM", "ESSL"])
+            ws_b.append(["UPDATE", "99001", "Bulk Renamed", "IT", "Bulk ESSL", "IAM", "ESSL"])
+            ws_b.append(["LEFT", "99002", "Bulk New", "", "", "", ""])
+            wb_b.save(bulk_path)
+            bulk_res = process_bulk_employee_file(str(bulk_path), self.policy, str(out_path))
+            self.assertEqual(bulk_res["added"], 1)
+            self.assertEqual(bulk_res["updated"], 1)
+            self.assertEqual(bulk_res["left_marked"], 1)
+            self.assertTrue(is_left_id("99002", self.policy))
+
+            # Department time rule: 1062 is in "Account"; set Account to IN 10:30, Cut-off 10:45
+            self.policy.dept_rules["Account"] = {"std_in": 10 * 60 + 30, "grace_upto": 10 * 60 + 45}
+            d_mon = dt_mod.date(2026, 11, 2)
+            st_ok, _, lu_ok = evaluate_day("1062", d_mon, 10 * 60 + 40, 19 * 60 + 30, 0, self.policy, set())
+            self.assertEqual(st_ok, "P")
+            self.assertEqual(lu_ok, 1)
+            st_lm, _, _ = evaluate_day("1062", d_mon, 10 * 60 + 50, 19 * 60 + 30, 1, self.policy, set())
+            self.assertEqual(st_lm, "LM")
+
+            # Employee time rule overrides department rule: 1062 set to IN 11:00, Cut-off 11:15
+            self.policy.emp_rules["1062"] = {"std_in": 11 * 60, "grace_upto": 11 * 60 + 15, "no_late": False}
+            st_emp, _, _ = evaluate_day("1062", d_mon, 11 * 60 + 10, 20 * 60, 0, self.policy, set())
+            self.assertEqual(st_emp, "P")
+            # no_late=True prevents LM even at 12:00
+            self.policy.emp_rules["1062"] = {"std_in": 11 * 60, "grace_upto": 11 * 60 + 15, "no_late": True}
+            st_nolm, _, _ = evaluate_day("1062", d_mon, 12 * 60, 21 * 60, 0, self.policy, set())
+            self.assertEqual(st_nolm, "P")
+
+            # Custom status_colors applied to conditional formatting & cell fills
+            self.policy.status_colors["A"] = "FFAAAA"
+            generate_attendance(str(fj_path), str(out_path), "IAM", self.policy)
+            wb_cf = openpyxl.load_workbook(out_path)
+            ws_cf = wb_cf.active
+            cf_colors = [
+                rule.dxf.fill.start_color.rgb[-6:]
+                for cf in ws_cf.conditional_formatting
+                for rule in cf.rules
+                if rule.formula and '"A"' in rule.formula[0] and rule.dxf and rule.dxf.fill
+            ]
+            wb_cf.close()
+            self.assertIn("FFAAAA", cf_colors)
+
+            # Bulk Leave / Override template + upload (WFH on 10,11 for 1060)
+            lv_bulk = Path(tmp) / "bulk_leave.xlsx"
+            download_bulk_leave_template(str(lv_bulk), default_mo=11, default_yr=2026, policy=self.policy)
+            self.assertTrue(lv_bulk.exists())
+            wb_l = openpyxl.load_workbook(lv_bulk)
+            self.assertIn("Employee_List", wb_l.sheetnames)
+            self.assertEqual(wb_l["Employee_List"].sheet_state, "hidden")
+            ws_l = wb_l["Leave_Updates"]
+            self.assertTrue(str(ws_l["A2"].value).startswith("=IF(B2=\"\""))
+            dv_formulas = [dv.formula1 for dv in ws_l.data_validations.dataValidation]
+            self.assertTrue(any("Employee_List!$A$2:$A$" in (f or "") for f in dv_formulas))
+            ws_l.append(["1060", "Hitesh Deepak Chemburkar", "WFH", 11, 2026, "10-11", ""])
+            wb_l.save(lv_bulk)
+            lv_res = process_bulk_leave_file(str(lv_bulk), str(out_path), self.policy, 11, 2026)
+            self.assertEqual(lv_res["updated_cells"], 2)
+            self.assertEqual(lv_res["employees"], 1)
+
+            # Fallback: Employee Name filled in Col B without cached formula in Col A
+            lv_bulk_nm = Path(tmp) / "bulk_leave_name_only.xlsx"
+            download_bulk_leave_template(str(lv_bulk_nm), default_mo=11, default_yr=2026, policy=self.policy)
+            wb_ln = openpyxl.load_workbook(lv_bulk_nm)
+            ws_ln = wb_ln["Leave_Updates"]
+            ws_ln["A2"] = None
+            ws_ln["B2"] = "Hitesh Deepak Chemburkar"
+            ws_ln["C2"] = "L"
+            ws_ln["F2"] = "12"
+            wb_ln.save(lv_bulk_nm)
+            lv_res_nm = process_bulk_leave_file(str(lv_bulk_nm), str(out_path), self.policy, 11, 2026)
+            self.assertEqual(lv_res_nm["updated_cells"], 1)
+            self.assertEqual(lv_res_nm["employees"], 1)
+
+            # Export Master & LEFT in separate sheets
+            exp_path = Path(tmp) / "Master_and_LEFT.xlsx"
+            exp_res = export_master_and_left(str(exp_path), self.policy)
+            self.assertGreater(exp_res["master_count"], 300)
+            self.assertGreaterEqual(exp_res["left_count"], 80)
+            wb_exp = openpyxl.load_workbook(exp_path)
+            self.assertEqual(wb_exp.sheetnames, ["Master_Employees", "LEFT_Employees"])
+            wb_exp.close()
+
+            # Working-hours rules (type/emp) & email scan
+            self.policy.emp_emails["1060"] = "hitesh@example.com"
+            self.policy.type_rules["ESSL"] = {"full_day_mins": 480, "sat_wo_mode": "all_sat"}
+            st_custom, _, _ = evaluate_day("1060", dt_mod.date(2026, 11, 2), 570, 1050, 0, self.policy, set())
+            self.assertEqual(st_custom, "P")  # 09:30 -> 17:30 = 8h >= 480
+            scan_res = scan_attendance_for_emails(str(out_path), self.policy, ["LM", "WFH"], day_from=1, day_to=30)
+            self.assertTrue(any(r["emp_id"] == "1060" and r["email"] == "hitesh@example.com" for r in scan_res["rows"]))
+
+            # SQLite DB import + multi-month proof query
+            db_tmp = Path(tmp) / "test_att.db"
+            imp = import_register_to_db(str(out_path), db_file=db_tmp)
+            self.assertGreater(imp["records"], 0)
+            months_parsed = parse_months_input("11/2026")
+            self.assertEqual(months_parsed, [(2026, 11)])
+            db_res = query_db_for_emails(months_parsed, self.policy, ["WFH", "LM"], day_from=1, day_to=30, db_file=db_tmp)
+            self.assertTrue(any(r["emp_id"] == "1060" and r["proof_rows"] for r in db_res["rows"]))
+
+            # Deviations: sync from attendance DB, add manual note, mark complete with timestamp
+            sync_cnt = sync_deviations_from_attendance(2026, 11, ["WFH", "LM"], db_file=db_tmp)
+            self.assertGreater(sync_cnt, 0)
+            dev_id = add_deviation("1060", "1060", "Hitesh Deepak Chemburkar", "R & D", 2026, 11, "2026-11-18", "LM", "Client call", company="IAM", days_count=2.0, comp_off_days=1.0, db_file=db_tmp)
+            update_deviation_note(dev_id, "Approved by manager", db_file=db_tmp)
+            mark_deviations_complete([dev_id], complete=True, db_file=db_tmp)
+            devs = list_deviations(2026, 11, completion_filter="Complete", company_filter="IAM", db_file=db_tmp)
+            hit = [d for d in devs if d["id"] == dev_id]
+            self.assertEqual(len(hit), 1)
+            self.assertEqual(hit[0]["note"], "Approved by manager")
+            self.assertEqual(hit[0]["days_count"], 2.0)
+            self.assertEqual(hit[0]["comp_off_days"], 1.0)
+            self.assertTrue(len(hit[0]["completed_at"]) >= 19)
+
+    def test_multi_sheet_form_j_kiam_and_iesg(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fj_path = Path(tmp) / "FormJ_MultiSheet_Dec2026.xlsx"
+            kiam_out = Path(tmp) / "Attendance_KIAM_Dec2026.xlsx"
+            iesg_out = Path(tmp) / "Attendance_IESG_Dec2026.xlsx"
+
+            wb = openpyxl.Workbook()
+            ws1 = wb.active
+            ws1.title = "Sheet1"
+            ws2 = wb.create_sheet("Sheet2")
+            ws3 = wb.create_sheet("Sheet3")
+
+            for ws, emp_name, emp_id in (
+                (ws1, "Akash Mohan Kumbhar", "1062"),       # IAM
+                (ws2, "Mangesh Madhav Deshpande", "10002"), # IESG
+                (ws3, "Akanksha Karpe", "1374"),            # KIAM
+            ):
+                ws["A1"] = "Month Ending : December 2026"
+                ws["A3"] = "Sr No."
+                ws["D3"] = "Employee Name"
+                for d in range(1, 6):
+                    ws.cell(row=3, column=5 + d, value=d)
+                ws["D4"] = f"Name: {emp_name}"
+                ws["D5"] = f"Emp Code: {emp_id}"
+                ws["E5"] = "InTime"
+                ws["E6"] = "OutTime"
+                # Day 2 (Wed Dec 2, 2026): 09:20 - 18:10 -> P
+                ws.cell(row=5, column=7, value=dt_mod.time(9, 20))
+                ws.cell(row=6, column=7, value=dt_mod.time(18, 10))
+            wb.save(fj_path)
+
+            generate_attendance(str(fj_path), str(kiam_out), "KIAM", self.policy)
+            wb_k = openpyxl.load_workbook(kiam_out, data_only=True)
+            ws_k = wb_k.active
+            k_statuses = {str(ws_k.cell(row=r, column=2).value): ws_k.cell(row=r, column=10).value for r in range(6, ws_k.max_row + 1)}
+            wb_k.close()
+            self.assertEqual(k_statuses.get("1374"), "P")
+
+            generate_attendance(str(fj_path), str(iesg_out), "IESG", self.policy)
+            wb_i = openpyxl.load_workbook(iesg_out, data_only=True)
+            ws_i = wb_i.active
+            i_statuses = {str(ws_i.cell(row=r, column=2).value): ws_i.cell(row=r, column=10).value for r in range(6, ws_i.max_row + 1)}
+            wb_i.close()
+            self.assertEqual(i_statuses.get("10002"), "P")
+
+            # Also verify update_finalised_attendance reads Sheet2/Sheet3 (clear Day 2 first)
+            wb_k_edit = openpyxl.load_workbook(kiam_out)
+            ws_k_edit = wb_k_edit.active
+            for r in range(6, ws_k_edit.max_row + 1):
+                if str(ws_k_edit.cell(row=r, column=2).value) == "1374":
+                    ws_k_edit.cell(row=r, column=10, value="")
+                    break
+            wb_k_edit.save(kiam_out)
+
+            upd = update_finalised_attendance(str(fj_path), str(kiam_out), 1, 5, self.policy)
+            self.assertGreater(upd["filled_blank"], 0)
+            wb_k2 = openpyxl.load_workbook(kiam_out, data_only=True)
+            ws_k2 = wb_k2.active
+            k_statuses2 = {str(ws_k2.cell(row=r, column=2).value): ws_k2.cell(row=r, column=10).value for r in range(6, ws_k2.max_row + 1)}
+            wb_k2.close()
+            self.assertEqual(k_statuses2.get("1374"), "P")
+
+            # Generating with company="ALL" creates 3 sheets: IAM, KIAM, IESG
+            all_out = Path(tmp) / "Attendance_ALL_Dec2026.xlsx"
+            generate_attendance(str(fj_path), str(all_out), "ALL", self.policy)
+            wb_all = openpyxl.load_workbook(all_out, data_only=True)
+            self.assertEqual(wb_all.sheetnames, ["IAM", "KIAM", "IESG"])
+            iam_ids = {str(wb_all["IAM"].cell(row=r, column=2).value) for r in range(6, wb_all["IAM"].max_row + 1)}
+            kiam_ids = {str(wb_all["KIAM"].cell(row=r, column=2).value) for r in range(6, wb_all["KIAM"].max_row + 1)}
+            iesg_ids = {str(wb_all["IESG"].cell(row=r, column=2).value) for r in range(6, wb_all["IESG"].max_row + 1)}
+            wb_all.close()
+            self.assertIn("1062", iam_ids)
+            self.assertIn("1374", kiam_ids)
+            self.assertIn("10002", iesg_ids)
+            self.assertNotIn("1374", iam_ids)
+            self.assertNotIn("10002", iam_ids)
+
+            # Multi-sheet load_sheet_employees_multi & apply_leave_or_override on KIAM & IESG
+            multi_emps = load_sheet_employees_multi(str(all_out))
+            kiam_entry = [e for e in multi_emps if e[2] == "1374"][0]
+            iesg_entry = [e for e in multi_emps if e[2] == "10002"][0]
+            self.assertEqual(kiam_entry[0], "KIAM")
+            self.assertEqual(iesg_entry[0], "IESG")
+            lv_multi = apply_leave_or_override(
+                str(all_out),
+                [(kiam_entry[0], kiam_entry[1]), (iesg_entry[0], iesg_entry[1])],
+                "WFH", "3", "Multi-sheet WFH", self.policy, month=12, year=2026,
+            )
+            self.assertEqual(lv_multi["updated_cells"], 2)
+
+            # Multi-sheet update_finalised_attendance on 3-sheet workbook
+            wb_all_edit = openpyxl.load_workbook(all_out)
+            for sh_nm, eid_t in (("KIAM", "1374"), ("IESG", "10002")):
+                ws_t = wb_all_edit[sh_nm]
+                for rr in range(6, ws_t.max_row + 1):
+                    if str(ws_t.cell(row=rr, column=2).value) == eid_t:
+                        ws_t.cell(row=rr, column=9, value="")
+                        break
+            wb_all_edit.save(all_out)
+            upd_all = update_finalised_attendance(str(fj_path), str(all_out), 1, 5, self.policy)
+            self.assertGreaterEqual(upd_all["filled_blank"], 2)
+
+            # Multi-sheet scan_attendance_for_emails finds WFH across KIAM & IESG
+            scan_all = scan_attendance_for_emails(str(all_out), self.policy, ["WFH"], day_from=1, day_to=5)
+            scanned_ids = {r["emp_id"] for r in scan_all["rows"]}
+            self.assertIn("1374", scanned_ids)
+            self.assertIn("10002", scanned_ids)
+
+            # Multi-sheet update_employee_details & mark_employees_left on KIAM
+            upd_emp = update_employee_details(
+                "1374", "Akanksha Karpe", "Account", "Akanksha Karpe", "KIAM", "ESSL",
+                self.policy, sheet_path=str(all_out),
+            )
+            self.assertEqual(upd_emp["updated_rows"], 1)
+            mk_left = mark_employees_left([("1374", "Akanksha Karpe")], self.policy, sheet_path=str(all_out))
+            self.assertEqual(mk_left["removed_rows"], 1)
+            self.policy.custom_left_ids.pop("1374", None)
+
+
+class TestEFSREngine(unittest.TestCase):
+    def setUp(self) -> None:
+        self.policy = PolicyConfig()
+        # Add synthetic EFSR and ESSL+EFSR employees in custom_master (with Region)
+        self.policy.custom_master["9001"] = ("EFSR Worker", "Sales", "EFSR Worker", "9001", "EFSR", "IAM", "West")
+        self.policy.custom_master["9002"] = ("Hybrid Worker", "Service", "Hybrid Worker", "9002", "ESSL+EFSR", "IAM", "North")
+
+    def test_efsr_all_rules_and_hybrid_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+
+            # 1. Attendance Report (non-chronological date headers + planning/attendance rows)
+            att_p = tdir / "Attendance_Report-Dec_2026.xlsx"
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.append([
+                "ID", "Employee", "Reporting Manager", "Type",
+                "03-Dec-2026 Auto", "03-Dec-2026 Actual", "03-Dec-2026 Task",
+                "01-Dec-2026 Auto", "01-Dec-2026 Actual", "01-Dec-2026 Task",
+                "02-Dec-2026 Auto", "02-Dec-2026 Actual", "02-Dec-2026 Task",
+                "04-Dec-2026 Auto", "04-Dec-2026 Actual", "04-Dec-2026 Task",
+                "05-Dec-2026 Auto", "05-Dec-2026 Actual", "05-Dec-2026 Task",
+                "06-Dec-2026 Auto", "06-Dec-2026 Actual", "06-Dec-2026 Task",
+            ])
+            # EFSR Worker:
+            # 01-Dec: P, alloc=2, perf=0 -> P-NT
+            # 02-Dec: P, alloc=0, perf=0 -> P with NO_TASK_ALLOC_FILL
+            # 03-Dec: CIN
+            # 04-Dec: L_NA
+            # 05-Dec: L
+            # 06-Dec (Sunday WO): WO with tasks worked on
+            ws.append([16, "EFSR Worker", "Mgr", "attendance", None, "CIN", 0, None, "P", 0, None, "P", 0, None, "L_NA", 0, None, "L", 0, None, "WO", 2])
+            ws.append([16, "EFSR Worker", "Mgr", "planning", 1, None, None, 2, None, None, 0, None, None, 0, None, None, 0, None, None, 0, None, None])
+            # Hybrid Worker: 01-Dec has Form J punch, 02-Dec has no Form J punch -> falls back to EFSR
+            ws.append([17, "Hybrid Worker", "Mgr", "attendance", None, "A", 0, None, "A", 0, None, "P", 1, None, "A", 0, None, "A", 0, None, "WO", 0])
+            ws.append([17, "Hybrid Worker", "Mgr", "planning", 0, None, None, 0, None, None, 1, None, None, 0, None, None, 0, None, None, 0, None, None])
+            wb.save(att_p)
+
+            # 2. Check-in / Check-out Transactions (with real employee_id bridge)
+            ci_p = tdir / "User-wise_Check-in_Check-out_Transactions.xlsx"
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.append(["employee_id", "name", "actual_status", ".name", "aas.actual_status", "attendance_date", "check_in_time", "check_out_time", "duration", "reporting_manager"])
+            ws.append(["9001", "EFSR Worker", "P", "EFSR", "P", "2026-12-01", "09:30:00", "18:30:00", "09:00:00", "Mgr"])
+            ws.append(["9001", "EFSR Worker", "P", "EFSR", "P", "2026-12-02", "09:40:00", "18:30:00", "08:50:00", "Mgr"])
+            ws.append(["9001", "EFSR Worker", "CIN", "EFSR", "CIN", "2026-12-03", "09:45:00", "", "", "Mgr"])
+            ws.append(["9002", "Hybrid Worker", "P", "EFSR", "P", "2026-12-02", "09:15:00", "18:05:00", "08:50:00", "Mgr"])
+            wb.save(ci_p)
+
+            # 3. Tasks Worked on
+            tk_p = tdir / "User-wise_Tasks_Worked_on.xlsx"
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.append(["worked_by", "assigned_by", "reporting_manager", "worked_on_date", "task_name", "task_type_no", "m_task_status", "m_task_type", "remark", "store_name", "store_code", "brand_name", "client_name", "STATE", "CITY"])
+            ws.append(["EFSR Worker", "Mgr", "Mgr", "2026-12-06", "Store Audit", "T1", "Completed", "Visit", "Urgent", "Reliance Mart", "S1", "B1", "C1", "MH", "Mumbai"])
+            ws.append(["EFSR Worker", "Mgr", "Mgr", "2026-12-06", "Stock Check", "T2", "Completed", "Visit", "", "DMart", "S2", "B2", "C2", "MH", "Mumbai"])
+            wb.save(tk_p)
+
+            # 4. Leave Approval
+            lv_p = tdir / "HR_-_Leave_Approval.xlsx"
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.append(["employee_name", "approval_request_date", "leave_applied_date", "approved_date", "start_time", "end_time", "attendance_type", "approval_status", "remark", "reason", "manager_name"])
+            ws.append(["EFSR Worker", "2026-12-03", "2026-12-04", "", "", "", "L", "PENDING", "Waiting", "Family function", "Mgr"])
+            ws.append(["EFSR Worker", "2026-12-04", "2026-12-05", "2026-12-04", "", "", "L", "APPROVED", "Ok", "Medical", "Mgr"])
+            wb.save(lv_p)
+
+            # 5. Distance Travelled (>160 km => +0.5 & Outstation; <160 km => +1.0)
+            ds_p = tdir / "HR_-_Distance_Travelled_by_Employees.xlsx"
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.append(["user_name", "date", "total_distance"])
+            ws.append(["EFSR Worker", "2026-12-01", "185.140 km"])
+            ws.append(["EFSR Worker", "2026-12-02", "110.500 km"])
+            wb.save(ds_p)
+
+            # Form J with punch only for Hybrid Worker on 01-Dec-2026
+            fj_p = tdir / "FormJ_Dec2026.xlsx"
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws["A1"] = "Month Ending : December 2026"
+            ws["A3"] = "Sr No."
+            ws["D3"] = "Employee Name"
+            for d in range(1, 7):
+                ws.cell(row=3, column=5 + d, value=d)
+            ws["D4"] = "Name: Hybrid Worker"
+            ws["D5"] = "Emp Code: 9002"
+            ws["E5"] = "InTime"
+            ws["E6"] = "OutTime"
+            ws.cell(row=5, column=6, value=dt_mod.time(9, 20))
+            ws.cell(row=6, column=6, value=dt_mod.time(18, 30))
+            wb.save(fj_p)
+
+            out_p = tdir / "Attendance_EFSR_Test.xlsx"
+            res = generate_attendance(
+                str(fj_p), str(out_p), "IAM", self.policy,
+                efsr_paths={
+                    "attendance": str(att_p),
+                    "checkin": str(ci_p),
+                    "tasks": str(tk_p),
+                    "leave": str(lv_p),
+                    "distance": str(ds_p),
+                },
+                till_current_date=True,
+                as_of_date=dt_mod.date(2026, 12, 6),
+            )
+            self.assertGreaterEqual(res["employees"], 2)
+
+            wb_out = openpyxl.load_workbook(out_p)
+            ws_out = wb_out.active
+            rows_by_id = {}
+            for r in range(6, ws_out.max_row + 1):
+                eid = str(ws_out.cell(row=r, column=2).value or "").strip()
+                if eid:
+                    rows_by_id[eid] = r
+
+            self.assertIn("9001", rows_by_id)
+            self.assertIn("9002", rows_by_id)
+            r1 = rows_by_id["9001"]
+            r2 = rows_by_id["9002"]
+
+            self.assertEqual(ws_out.cell(row=4, column=8).value, "Region")
+            self.assertEqual(ws_out.cell(row=r1, column=8).value, "West")
+            self.assertEqual(ws_out.cell(row=r2, column=8).value, "North")
+
+            # Day 1 (col 9): P-NT + Outstation at top left of comment
+            c1 = ws_out.cell(row=r1, column=9)
+            self.assertEqual(c1.value, "P-NT")
+            self.assertIn("No task check in and out found", c1.comment.text)
+            self.assertTrue(c1.comment.text.splitlines()[0].startswith("Outstation"))
+
+            # Day 2 (col 10): P (normal day) with NO_TASK_ALLOC_FILL -> no comment on normal P day
+            c2 = ws_out.cell(row=r1, column=10)
+            self.assertEqual(c2.value, "P")
+            self.assertEqual(c2.fill.start_color.rgb[-6:], "D9E1F2")
+            self.assertIsNone(c2.comment)
+
+            # Day 3 (col 11): CIN with check-in time & Check out missing
+            c3 = ws_out.cell(row=r1, column=11)
+            self.assertEqual(c3.value, "CIN")
+            self.assertIn("Check out missing", c3.comment.text)
+            self.assertIn("09:45:00", c3.comment.text)
+
+            # Day 4 (col 12): L_NA pending comment
+            c4 = ws_out.cell(row=r1, column=12)
+            self.assertEqual(c4.value, "L_NA")
+            self.assertIn("Leave approval pending", c4.comment.text)
+            self.assertIn("Family function", c4.comment.text)
+
+            # Day 5 (col 13): L approved leave comment
+            c5 = ws_out.cell(row=r1, column=13)
+            self.assertEqual(c5.value, "L")
+            self.assertIn("EFSR Approved Leave", c5.comment.text)
+            self.assertIn("Medical", c5.comment.text)
+
+            # Day 6 (col 14): WO with all tasks in comment
+            c6 = ws_out.cell(row=r1, column=14)
+            self.assertEqual(c6.value, "WO")
+            self.assertIn("WO/PH Tasks:", c6.comment.text)
+            self.assertIn("Store Audit", c6.comment.text)
+            self.assertIn("Stock Check", c6.comment.text)
+
+            # Summary columns: Outstation Days = 1, Extra Days = 1.5 (0.5 + 1.0)
+            hdrs = [ws_out.cell(row=4, column=c).value for c in range(1, ws_out.max_column + 1)]
+            col_outstation = hdrs.index("Outstation Days") + 1
+            col_extra = hdrs.index("Extra Days") + 1
+            self.assertEqual(ws_out.cell(row=r1, column=col_outstation).value, 1)
+            self.assertEqual(ws_out.cell(row=r1, column=col_extra).value, 1.5)
+
+            # Hybrid Worker: Day 1 (col 9) uses Form J ("P"), Day 2 (col 10) uses EFSR ("P")
+            self.assertEqual(ws_out.cell(row=r2, column=9).value, "P")
+            self.assertEqual(ws_out.cell(row=r2, column=10).value, "P")
+
+            # Till current date (Dec 6): Day 7 (col 15) must remain blank
+            self.assertIsNone(ws_out.cell(row=r1, column=15).value)
+            self.assertIsNone(ws_out.cell(row=r2, column=15).value)
+
+            # Update Finalised with EFSR + till_current_date=True (as_of_date=Dec 6):
+            # clear Day 1 & Day 2 for 9001 and Day 2 for 9002, then run update_finalised_attendance
+            wb_upd = openpyxl.load_workbook(out_p)
+            ws_upd = wb_upd.active
+            ws_upd.cell(row=r1, column=9, value="")
+            ws_upd.cell(row=r1, column=10, value="")
+            ws_upd.cell(row=r1, column=15, value="")
+            ws_upd.cell(row=r2, column=10, value="")
+            wb_upd.save(out_p)
+
+            upd_res = update_finalised_attendance(
+                str(fj_p), str(out_p), 1, 31, self.policy, month=12, year=2026,
+                efsr_paths={
+                    "attendance": str(att_p),
+                    "checkin": str(ci_p),
+                    "tasks": str(tk_p),
+                    "leave": str(lv_p),
+                    "distance": str(ds_p),
+                },
+                till_current_date=True,
+                as_of_date=dt_mod.date(2026, 12, 6),
+            )
+            self.assertGreaterEqual(upd_res["filled_blank"], 3)
+
+            wb_chk = openpyxl.load_workbook(out_p)
+            ws_chk = wb_chk.active
+            self.assertEqual(ws_chk.cell(row=r1, column=9).value, "P-NT")
+            self.assertEqual(ws_chk.cell(row=r1, column=10).value, "P")
+            self.assertIsNone(ws_chk.cell(row=r1, column=10).comment)
+            self.assertEqual(ws_chk.cell(row=r2, column=10).value, "P")
+            self.assertIsNone(ws_chk.cell(row=r1, column=15).value)
+
+            # Verify Region persisted to SQLite attendance_records & master_employees
+            db_tmp = tdir / "region_test.db"
+            from attendance_db import get_connection
+            from attendance_engine import sync_master_to_db
+            sync_master_to_db(self.policy, db_file=db_tmp)
+            import_register_to_db(str(out_p), db_file=db_tmp)
+            conn = get_connection(db_tmp)
+            try:
+                m_reg = conn.execute("SELECT region FROM master_employees WHERE emp_id='9001'").fetchone()
+                a_reg = conn.execute("SELECT DISTINCT region FROM attendance_records WHERE emp_id='9001'").fetchone()
+                self.assertEqual(m_reg[0], "West")
+                self.assertEqual(a_reg[0], "West")
+            finally:
+                conn.close()
+
+    def test_efsr_sandwich_leave_across_wo_and_no_wo_comment_when_not_working(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            att_p = tdir / "Attendance_Report-Dec_2026.xlsx"
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.append([
+                "ID", "Employee", "Reporting Manager", "Type",
+                "05-Dec-2026 Auto", "05-Dec-2026 Actual", "05-Dec-2026 Task",
+                "06-Dec-2026 Auto", "06-Dec-2026 Actual", "06-Dec-2026 Task",
+                "07-Dec-2026 Auto", "07-Dec-2026 Actual", "07-Dec-2026 Task",
+            ])
+            # 05-Dec (Sat): L, 06-Dec (Sun WO): WO (not working), 07-Dec (Mon): L -> 06-Dec must sandwich to L
+            # Also 04-Dec (Fri): QD -> must be treated as HD
+            ws.append([16, "EFSR Worker", "Mgr", "attendance", None, "L", 0, None, "WO", 0, None, "L", 0])
+            ws.append([16, "EFSR Worker", "Mgr", "planning", 0, None, None, 0, None, None, 0, None, None])
+            # Hybrid Worker: 05-Dec QD (-> HD), 06-Dec WO (not working, even with distance row), 07-Dec P -> WO stays WO with NO comment
+            ws.append([17, "Hybrid Worker", "Mgr", "attendance", None, "QD", 1, None, "WO", 0, None, "P", 1])
+            ws.append([17, "Hybrid Worker", "Mgr", "planning", 1, None, None, 0, None, None, 1, None, None])
+            wb.save(att_p)
+
+            ds_p = tdir / "HR_-_Distance_Travelled_by_Employees.xlsx"
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.append(["user_name", "date", "total_distance"])
+            ws.append(["Hybrid Worker", "2026-12-06", "50.000 km"])
+            wb.save(ds_p)
+
+            out_p = tdir / "Attendance_Sandwich_Test.xlsx"
+            generate_attendance(
+                "", str(out_p), "IAM", self.policy,
+                efsr_paths={"attendance": str(att_p), "distance": str(ds_p)},
+                till_current_date=True,
+                as_of_date=dt_mod.date(2026, 12, 7),
+            )
+            wb_out = openpyxl.load_workbook(out_p)
+            ws_out = wb_out.active
+            rows_by_id = {
+                str(ws_out.cell(row=r, column=2).value or "").strip(): r
+                for r in range(6, ws_out.max_row + 1)
+            }
+            r1 = rows_by_id["9001"]
+            r2 = rows_by_id["9002"]
+
+            # Day 6 (col 14) for 9001 sandwiched to L
+            c_sand = ws_out.cell(row=r1, column=14)
+            self.assertEqual(c_sand.value, "L")
+            self.assertIn("Sandwich policy", c_sand.comment.text)
+
+            # Day 5 (col 13) for 9002 had Actual=QD -> must become HD
+            self.assertEqual(ws_out.cell(row=r2, column=13).value, "HD")
+
+            # Day 6 (col 14) for 9002 not working on WO -> stays WO and has NO comment
+            c_wo = ws_out.cell(row=r2, column=14)
+            self.assertEqual(c_wo.value, "WO")
+            self.assertIsNone(c_wo.comment)
+
+
+if __name__ == "__main__":
+    unittest.main()

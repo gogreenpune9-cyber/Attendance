@@ -1,0 +1,3525 @@
+"""Desktop GUI for AttendanceGen (standalone .exe)."""
+
+from __future__ import annotations
+
+import calendar
+import ctypes
+import datetime as dt_mod
+import os
+import threading
+import tkinter as tk
+from pathlib import Path
+from tkinter import colorchooser, filedialog, messagebox, scrolledtext, ttk
+
+from version import APP_VERSION
+
+from attendance_db import (
+    add_deviation,
+    delete_deviations,
+    list_deviations,
+    mark_deviations_complete,
+    sync_deviations_from_attendance,
+    update_deviation_note,
+)
+from attendance_engine import (
+    ALL_STATUS_CODES,
+    STATUS_COLORS,
+    add_employee_to_sheet,
+    apply_leave_or_override,
+    download_bulk_employee_template,
+    download_bulk_leave_template,
+    export_master_and_left,
+    generate_attendance,
+    get_employee_email,
+    get_status_colors,
+    hm,
+    import_register_to_db,
+    is_left_id,
+    list_available_months,
+    load_sheet_employees,
+    load_sheet_employees_multi,
+    mark_employees_left,
+    merged_master,
+    norm_id,
+    parse_date_list,
+    parse_hm,
+    parse_months_input,
+    process_bulk_employee_file,
+    process_bulk_leave_file,
+    query_db_for_emails,
+    scan_attendance_for_emails,
+    send_attendance_emails,
+    update_employee_details,
+    update_finalised_attendance,
+)
+from config_store import PolicyConfig, load_config, save_config
+from master_data import LEFT_DATA
+
+# Colorful Shades Palette (Royal Indigo + Violet + Cyan + Emerald)
+BG_APP = "#EEF2FF"
+BG_CARD = "#FFFFFF"
+BG_HEADER = "#312E81"
+BORDER_COL = "#C7D2FE"
+TEXT_MAIN = "#1E1B4B"
+TEXT_MUTED = "#475569"
+ACCENT = "#4F46E5"
+ACCENT_HOVER = "#4338CA"
+SEC_BG = "#E0E7FF"
+SEC_HOVER = "#C7D2FE"
+DANGER = "#E11D48"
+DANGER_HOVER = "#BE123C"
+TEAL_ACCENT = "#0D9488"
+EMERALD_ACCENT = "#10B981"
+
+
+CHECK_ON = "\u2611"
+CHECK_OFF = "\u2610"
+
+
+def _enable_dpi_awareness() -> None:
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)  # type: ignore[attr-defined]
+    except Exception:
+        pass
+
+
+class AttendanceApp(tk.Tk):
+    def __init__(self) -> None:
+        _enable_dpi_awareness()
+        super().__init__()
+        self.title(f"AttendanceGen v{APP_VERSION}")
+        self.geometry("1180x760")
+        self.minsize(1050, 680)
+        self.configure(bg=BG_APP)
+        try:
+            self.state("zoomed")
+        except tk.TclError:
+            pass
+
+        self.policy: PolicyConfig = load_config()
+        self.sheet_employees: list[tuple[str, int, str, str, str, str]] = []
+        self.filtered_sheet_employees: list[tuple[str, int, str, str, str, str]] = []
+        self.lv_checked_rows: set[str] = set()
+        self.mst_checked_ids: set[str] = set()
+        self._lv_search_after: str | None = None
+        self._mst_search_after: str | None = None
+        self._mail_search_after: str | None = None
+        self._active_modal: tk.Toplevel | None = None
+        self.bind("<Unmap>", self._on_root_unmap)
+        self.bind("<Map>", self._on_root_map)
+
+        self._setup_styles()
+        self._build_ui()
+
+    def _setup_styles(self) -> None:
+        style = ttk.Style(self)
+        style.theme_use("clam")
+
+        style.configure(".", font=("Segoe UI", 9), background=BG_APP, foreground=TEXT_MAIN)
+        style.configure("TFrame", background=BG_APP)
+        style.configure("Card.TFrame", background=BG_CARD)
+        style.configure("Card.TLabel", background=BG_CARD, foreground=TEXT_MAIN)
+        style.configure("Muted.TLabel", background=BG_CARD, foreground=TEXT_MUTED, font=("Segoe UI", 8))
+        style.configure("Card.TCheckbutton", background=BG_CARD, foreground=TEXT_MAIN)
+        style.map(
+            "Card.TCheckbutton",
+            background=[("active", BG_CARD), ("disabled", BG_CARD)],
+            foreground=[("disabled", "#94A3B8")],
+        )
+
+        style.configure(
+            "TLabelframe",
+            background=BG_CARD,
+            bordercolor=BORDER_COL,
+            relief="solid",
+            borderwidth=1,
+        )
+        style.configure(
+            "TLabelframe.Label",
+            background=BG_CARD,
+            foreground="#4338CA",
+            font=("Segoe UI", 9, "bold"),
+        )
+        style.configure(
+            "Card.TLabelframe",
+            background=BG_CARD,
+            bordercolor=BORDER_COL,
+            relief="solid",
+            borderwidth=1,
+        )
+        style.configure(
+            "Card.TLabelframe.Label",
+            background=BG_CARD,
+            foreground=TEAL_ACCENT,
+            font=("Segoe UI", 9, "bold"),
+        )
+
+        # Notebook
+        style.configure("TNotebook", background=BG_APP, borderwidth=0)
+        style.configure(
+            "TNotebook.Tab",
+            background="#DDD6FE",
+            foreground="#3730A3",
+            padding=(14, 7),
+            font=("Segoe UI", 9, "bold"),
+            borderwidth=0,
+        )
+        style.map(
+            "TNotebook.Tab",
+            background=[("selected", BG_CARD), ("active", "#C7D2FE")],
+            foreground=[("selected", ACCENT), ("active", "#1E1B4B")],
+        )
+
+        # Buttons
+        style.configure(
+            "Primary.TButton",
+            background=ACCENT,
+            foreground="#FFFFFF",
+            font=("Segoe UI", 9, "bold"),
+            padding=(14, 7),
+            borderwidth=0,
+        )
+        style.map("Primary.TButton", background=[("active", ACCENT_HOVER), ("disabled", "#94A3B8")])
+
+        style.configure(
+            "Secondary.TButton",
+            background=SEC_BG,
+            foreground="#312E81",
+            font=("Segoe UI", 9, "bold"),
+            padding=(10, 6),
+            borderwidth=0,
+        )
+        style.map("Secondary.TButton", background=[("active", SEC_HOVER), ("disabled", "#E2E8F0")])
+
+        style.configure(
+            "Danger.TButton",
+            background=DANGER,
+            foreground="#FFFFFF",
+            font=("Segoe UI", 9, "bold"),
+            padding=(10, 6),
+            borderwidth=0,
+        )
+        style.map("Danger.TButton", background=[("active", DANGER_HOVER), ("disabled", "#FCA5A5")])
+
+        # Inputs
+        style.configure("TEntry", fieldbackground="#FFFFFF", bordercolor="#CBD5E1", padding=4)
+        style.configure("TCombobox", fieldbackground="#FFFFFF", bordercolor="#CBD5E1", padding=3)
+
+        # Treeview
+        style.configure(
+            "Modern.Treeview",
+            background="#FFFFFF",
+            fieldbackground="#FFFFFF",
+            foreground=TEXT_MAIN,
+            rowheight=25,
+            bordercolor=BORDER_COL,
+            borderwidth=1,
+        )
+        style.configure(
+            "Modern.Treeview.Heading",
+            background="#E0E7FF",
+            foreground="#3730A3",
+            font=("Segoe UI", 9, "bold"),
+            relief="flat",
+            padding=(6, 5),
+        )
+        style.map("Modern.Treeview", background=[("selected", ACCENT)], foreground=[("selected", "#FFFFFF")])
+
+        # Progressbar
+        style.configure("Modern.Horizontal.TProgressbar", troughcolor="#DDD6FE", background=EMERALD_ACCENT, thickness=7)
+
+    def _build_ui(self) -> None:
+        # Top colorful indigo banner + multi-shade accent ribbon
+        banner = tk.Frame(self, bg=BG_HEADER, height=56)
+        banner.pack(fill="x")
+        banner.pack_propagate(False)
+
+        tk.Label(
+            banner, text=f"AttendanceGen v{APP_VERSION}", bg=BG_HEADER, fg="#FFFFFF",
+            font=("Segoe UI", 15, "bold"),
+        ).pack(side="left", padx=18)
+        tk.Label(
+            banner, text="Form J & EFSR Attendance Processor", bg=BG_HEADER, fg="#A5F3FC",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left", padx=(4, 0), pady=(4, 0))
+
+        self.stats_lbl = tk.Label(
+            banner, text=self._stats_text(), bg="#4338CA", fg="#E0F2FE",
+            font=("Segoe UI", 9, "bold"), padx=12, pady=4,
+        )
+        self.stats_lbl.pack(side="right", padx=18)
+
+        ribbon = tk.Frame(self, height=4, bg=BG_HEADER)
+        ribbon.pack(fill="x")
+        for seg_col in ("#06B6D4", "#6366F1", "#EC4899", "#10B981"):
+            tk.Frame(ribbon, bg=seg_col, height=4).pack(side="left", fill="both", expand=True)
+
+        # Notebook
+        self.nb = ttk.Notebook(self)
+        self.nb.pack(fill="both", expand=True, padx=14, pady=(10, 6))
+
+        self._build_generate_tab()
+        self._build_update_tab()
+        self._build_settings_tab()
+        self._build_leave_tab()
+        self._build_left_manager_tab()
+        self._build_mail_tab()
+        self._build_deviations_tab()
+
+        # Status + Progress bar
+        status_frm = ttk.Frame(self)
+        status_frm.pack(fill="x", padx=14, pady=(0, 4))
+        self.status_var = tk.StringVar(value="Ready")
+        ttk.Label(status_frm, textvariable=self.status_var, foreground=TEXT_MUTED).pack(side="left")
+        self.progress = ttk.Progressbar(status_frm, style="Modern.Horizontal.TProgressbar", mode="indeterminate", length=200)
+        self.progress.pack(side="right")
+
+        # Activity Log
+        log_frame = ttk.LabelFrame(self, text="Activity Log", style="Card.TLabelframe")
+        log_frame.pack(fill="both", expand=False, padx=14, pady=(0, 12))
+        self.log_box = scrolledtext.ScrolledText(
+            log_frame, height=6, state="disabled", font=("Consolas", 9),
+            bg="#F8FAFF", fg=TEXT_MAIN, relief="flat", borderwidth=0,
+        )
+        self.log_box.pack(fill="both", expand=True, padx=8, pady=6)
+
+    def _stats_text(self) -> str:
+        total_mst = len(merged_master(self.policy))
+        total_left = len(LEFT_DATA) + len(self.policy.custom_left_ids)
+        return f"Master: {total_mst}  |  Left: {total_left}"
+
+    def _set_busy(self, busy: bool, status: str) -> None:
+        def _apply() -> None:
+            self.status_var.set(status)
+            if busy:
+                self.progress.start(12)
+            else:
+                self.progress.stop()
+        self.after(0, _apply)
+
+    def _log(self, msg: str) -> None:
+        def _append() -> None:
+            self.log_box.configure(state="normal")
+            self.log_box.insert("end", msg + "\n")
+            self.log_box.see("end")
+            self.log_box.configure(state="disabled")
+        self.after(0, _append)
+
+    def _open_path(self, path: str, folder_only: bool = False) -> None:
+        p = Path(path)
+        target = p.parent if folder_only else p
+        if not target.exists():
+            messagebox.showwarning("Not Found", f"Path does not exist:\n{target}")
+            return
+        os.startfile(str(target))  # type: ignore[attr-defined]
+
+    def _make_card(self, parent: ttk.Frame, title: str | None = None) -> ttk.Frame:
+        outer = ttk.Frame(parent, style="Card.TFrame", padding=14)
+        outer.configure(relief="solid", borderwidth=1)
+        outer.pack(fill="both", expand=True, padx=6, pady=6)
+        if title:
+            ttk.Label(outer, text=title, style="Card.TLabel", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(0, 10))
+        return outer
+
+    # ------------------------------------------------------------------
+    # Tab 1: Generate Attendance
+    # ------------------------------------------------------------------
+    def _build_generate_tab(self) -> None:
+        tab = ttk.Frame(self.nb, style="Card.TFrame")
+        self.nb.add(tab, text="1. Generate")
+
+        self.gen_src_var = tk.StringVar()
+        self.gen_out_var = tk.StringVar()
+        self.gen_comp_var = tk.StringVar(value="ALL")
+        self.gen_till_today_var = tk.BooleanVar(value=True)
+        self.efsr_vars: dict[str, tk.StringVar] = {
+            "attendance": tk.StringVar(),
+            "checkin": tk.StringVar(),
+            "tasks": tk.StringVar(),
+            "leave": tk.StringVar(),
+            "distance": tk.StringVar(),
+        }
+
+        card = ttk.Frame(tab, style="Card.TFrame", padding=16)
+        card.pack(fill="both", expand=True)
+        card.columnconfigure(1, weight=1)
+
+        ttk.Label(
+            card, text="Generate a new monthly attendance register from Form J and/or EFSR reports.",
+            style="Muted.TLabel",
+        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 10))
+
+        ttk.Label(card, text="Form J Report:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=5)
+        ttk.Entry(card, textvariable=self.gen_src_var).grid(row=1, column=1, sticky="ew", padx=10)
+        ttk.Button(card, text="Browse...", style="Secondary.TButton", command=self._pick_gen_src).grid(row=1, column=2)
+
+        ttk.Label(card, text="Company Filter:", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=5)
+        comp_row = ttk.Frame(card, style="Card.TFrame")
+        comp_row.grid(row=2, column=1, columnspan=2, sticky="w", padx=10)
+        ttk.Combobox(
+            comp_row, textvariable=self.gen_comp_var, values=["ALL", "IESG", "IAM", "KIAM"],
+            state="readonly", width=18,
+        ).pack(side="left")
+        ttk.Checkbutton(
+            comp_row, text="Calculate till current date", variable=self.gen_till_today_var,
+        ).pack(side="left", padx=(18, 0))
+
+        ttk.Label(card, text="Save Output As:", style="Card.TLabel").grid(row=3, column=0, sticky="w", pady=5)
+        ttk.Entry(card, textvariable=self.gen_out_var).grid(row=3, column=1, sticky="ew", padx=10)
+        ttk.Button(card, text="Browse...", style="Secondary.TButton", command=self._pick_gen_out).grid(row=3, column=2)
+
+        efsr_box = self._build_efsr_picker_box(card, self.efsr_vars, row=4, on_attendance_pick=self._on_gen_att_pick)
+
+        btn_frm = ttk.Frame(card, style="Card.TFrame")
+        btn_frm.grid(row=5, column=0, columnspan=3, sticky="w", pady=(14, 0))
+        self.gen_btn = ttk.Button(btn_frm, text="Generate Attendance (.xlsx)", style="Primary.TButton", command=self._run_generate)
+        self.gen_btn.pack(side="left")
+
+        self.open_file_btn = ttk.Button(
+            btn_frm, text="Open Output File", style="Secondary.TButton", state="disabled",
+            command=lambda: self._open_path(self.gen_out_var.get().strip(), folder_only=False),
+        )
+        self.open_file_btn.pack(side="left", padx=(12, 6))
+
+        self.open_dir_btn = ttk.Button(
+            btn_frm, text="Open Folder", style="Secondary.TButton", state="disabled",
+            command=lambda: self._open_path(self.gen_out_var.get().strip(), folder_only=True),
+        )
+        self.open_dir_btn.pack(side="left")
+
+    def _on_gen_att_pick(self, path: str) -> None:
+        if not self.gen_out_var.get() and path:
+            p = Path(path)
+            self.gen_out_var.set(str(p.with_name(f"Attendance_{p.stem}.xlsx")))
+
+    def _build_efsr_picker_box(
+        self,
+        parent: ttk.Frame,
+        vars_map: dict[str, tk.StringVar],
+        row: int,
+        on_attendance_pick=None,
+    ) -> ttk.LabelFrame:
+        efsr_box = ttk.LabelFrame(parent, text=" EFSR Reports (Optional - for EFSR & ESSL+EFSR employees) ", padding=10)
+        efsr_box.grid(row=row, column=0, columnspan=3, sticky="ew", pady=(10, 4))
+        efsr_box.columnconfigure(1, weight=1)
+
+        efsr_labels = [
+            ("attendance", "Attendance Report:"),
+            ("checkin", "Check-in / Check-out:"),
+            ("tasks", "Tasks Worked On:"),
+            ("leave", "Leave Approval:"),
+            ("distance", "Distance Travelled:"),
+        ]
+        for idx_r, (ekey, elbl) in enumerate(efsr_labels):
+            ttk.Label(efsr_box, text=elbl, style="Card.TLabel").grid(row=idx_r, column=0, sticky="w", pady=3)
+            ttk.Entry(efsr_box, textvariable=vars_map[ekey]).grid(row=idx_r, column=1, sticky="ew", padx=8)
+            ttk.Button(
+                efsr_box, text="Browse...", style="Secondary.TButton",
+                command=lambda k=ekey, l=elbl: self._pick_efsr_file(k, l, vars_map=vars_map, on_att=on_attendance_pick),
+            ).grid(row=idx_r, column=2, pady=2)
+
+        efsr_btn_row = ttk.Frame(efsr_box, style="Card.TFrame")
+        efsr_btn_row.grid(row=len(efsr_labels), column=0, columnspan=3, sticky="w", pady=(6, 0))
+        ttk.Button(
+            efsr_btn_row, text="Auto-Detect from Folder...", style="Secondary.TButton",
+            command=lambda: self._auto_detect_efsr_folder(vars_map=vars_map, on_att=on_attendance_pick),
+        ).pack(side="left")
+        ttk.Button(
+            efsr_btn_row, text="Clear EFSR", style="Secondary.TButton",
+            command=lambda: [v.set("") for v in vars_map.values()],
+        ).pack(side="left", padx=(8, 0))
+        return efsr_box
+
+    def _pick_efsr_file(
+        self,
+        key: str,
+        label: str,
+        vars_map: dict[str, tk.StringVar] | None = None,
+        on_att=None,
+    ) -> None:
+        vmap = vars_map or self.efsr_vars
+        path = filedialog.askopenfilename(
+            title=f"Select EFSR {label.rstrip(':')}",
+            filetypes=[("Excel files", "*.xlsx *.xlsm *.xls"), ("All files", "*.*")],
+        )
+        if path:
+            vmap[key].set(path)
+            if key == "attendance" and on_att:
+                on_att(path)
+
+    def _auto_detect_efsr_folder(
+        self,
+        vars_map: dict[str, tk.StringVar] | None = None,
+        on_att=None,
+    ) -> None:
+        vmap = vars_map or self.efsr_vars
+        folder = filedialog.askdirectory(title="Select Folder Containing EFSR Excel Exports")
+        if not folder:
+            return
+        patterns = {
+            "attendance": ("attendance_report", "attendance report"),
+            "checkin": ("check-in", "check_in", "checkin"),
+            "tasks": ("tasks_worked", "tasks worked", "task"),
+            "leave": ("leave_approval", "leave approval", "leave"),
+            "distance": ("distance_travelled", "distance travelled", "distance"),
+        }
+        matched = 0
+        for f in sorted(Path(folder).glob("*.xlsx")):
+            low = f.name.lower()
+            for key, pats in patterns.items():
+                if not vmap[key].get().strip() and any(p in low for p in pats):
+                    vmap[key].set(str(f))
+                    matched += 1
+                    break
+        if matched and on_att:
+            att_p = vmap["attendance"].get().strip()
+            if att_p:
+                on_att(att_p)
+        self._log(f"EFSR auto-detect matched {matched} file(s) from {folder}")
+
+    def _pick_gen_src(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Select Form J Report",
+            filetypes=[("Excel files", "*.xls *.xlsx *.xlsm"), ("All files", "*.*")],
+        )
+        if path:
+            self.gen_src_var.set(path)
+            if not self.gen_out_var.get():
+                p = Path(path)
+                self.gen_out_var.set(str(p.with_name(f"Attendance_{p.stem}.xlsx")))
+
+    def _pick_gen_out(self) -> None:
+        path = filedialog.asksaveasfilename(
+            title="Save Attendance Register",
+            defaultextension=".xlsx",
+            filetypes=[("Excel Workbook", "*.xlsx")],
+        )
+        if path:
+            self.gen_out_var.set(path)
+
+    def _run_generate(self) -> None:
+        src = self.gen_src_var.get().strip()
+        comp = self.gen_comp_var.get().strip() or "ALL"
+        till_today = bool(self.gen_till_today_var.get())
+        efsr_paths = {k: v.get().strip() for k, v in self.efsr_vars.items() if v.get().strip()}
+        has_src = bool(src and os.path.exists(src))
+        if not has_src and not efsr_paths.get("attendance"):
+            messagebox.showwarning(
+                "Missing File",
+                "Please select a valid Form J report or at least the EFSR Attendance Report.",
+            )
+            return
+
+        cur_out = self.gen_out_var.get().strip()
+        base_src = src if has_src else efsr_paths.get("attendance", "")
+        if cur_out:
+            cur_p = Path(cur_out)
+            init_dir = str(cur_p.parent) if cur_p.parent else str(Path(base_src).parent)
+            init_file = cur_p.name
+        else:
+            src_p = Path(base_src)
+            init_dir = str(src_p.parent)
+            init_file = f"Attendance_{src_p.stem}.xlsx"
+
+        out = filedialog.asksaveasfilename(
+            title="Save Attendance Register As",
+            initialdir=init_dir,
+            initialfile=init_file,
+            defaultextension=".xlsx",
+            filetypes=[("Excel Workbook", "*.xlsx")],
+        )
+        if not out:
+            return
+        self.gen_out_var.set(out)
+
+        self.gen_btn.configure(state="disabled")
+        self._set_busy(True, "Generating attendance...")
+        self._log(f"--- Generating attendance ({comp}) ---")
+
+        def worker() -> None:
+            try:
+                res = generate_attendance(
+                    src, out, comp, self.policy, log_cb=self._log,
+                    efsr_paths=efsr_paths or None,
+                    till_current_date=till_today,
+                )
+                nim = res["not_in_master"]
+                msg = (
+                    f"Generated attendance for {res['employees']} employee(s).\n"
+                    f"LEFT skipped: {res['left_skipped']} | Excluded: {res['excl_skipped']} | "
+                    f"Other company: {res['comp_skipped']}\n"
+                    f"Not in master: {len(nim)}\n\nSaved to:\n{res['out_path']}"
+                )
+                self.after(0, lambda: self.open_file_btn.configure(state="normal"))
+                self.after(0, lambda: self.open_dir_btn.configure(state="normal"))
+                self.after(0, lambda: messagebox.showinfo("Success", msg))
+            except Exception as exc:
+                self._log(f"ERROR: {exc}")
+                self.after(0, lambda: messagebox.showerror("Error", str(exc)))
+            finally:
+                self._set_busy(False, "Ready")
+                self.after(0, lambda: self.gen_btn.configure(state="normal"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+
+
+
+
+    # ------------------------------------------------------------------
+    # Tab 2: Update Finalised File
+    # ------------------------------------------------------------------
+    def _build_update_tab(self) -> None:
+        tab = ttk.Frame(self.nb, style="Card.TFrame")
+        self.nb.add(tab, text="2. Update Finalised")
+
+        today = dt_mod.date.today()
+        self.upd_src_var = tk.StringVar()
+        self.upd_fin_var = tk.StringVar()
+        self.upd_mo_var = tk.StringVar(value=str(today.month))
+        self.upd_yr_var = tk.StringVar(value=str(today.year))
+        self.upd_lo_var = tk.StringVar(value="1")
+        self.upd_hi_var = tk.StringVar(value="31")
+        self.upd_till_today_var = tk.BooleanVar(value=True)
+        self.upd_efsr_vars: dict[str, tk.StringVar] = {
+            "attendance": tk.StringVar(),
+            "checkin": tk.StringVar(),
+            "tasks": tk.StringVar(),
+            "leave": tk.StringVar(),
+            "distance": tk.StringVar(),
+        }
+
+        card = ttk.Frame(tab, style="Card.TFrame", padding=16)
+        card.pack(fill="both", expand=True)
+        card.columnconfigure(1, weight=1)
+
+        ttk.Label(
+            card, text="Sync a date range from Form J and/or EFSR into an existing finalised file (creates _backup automatically).",
+            style="Muted.TLabel",
+        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 10))
+
+        ttk.Label(card, text="Form J Report:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=5)
+        ttk.Entry(card, textvariable=self.upd_src_var).grid(row=1, column=1, sticky="ew", padx=10)
+        ttk.Button(card, text="Browse...", style="Secondary.TButton", command=self._pick_upd_src).grid(row=1, column=2)
+
+        ttk.Label(card, text="Finalised File (.xlsx/.xlsm):", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=5)
+        ttk.Entry(card, textvariable=self.upd_fin_var).grid(row=2, column=1, sticky="ew", padx=10)
+        ttk.Button(card, text="Browse...", style="Secondary.TButton", command=self._pick_upd_fin).grid(row=2, column=2)
+
+        rng_frm = ttk.Frame(card, style="Card.TFrame")
+        rng_frm.grid(row=3, column=1, columnspan=2, sticky="w", padx=10, pady=6)
+        ttk.Label(card, text="Date Range:", style="Card.TLabel").grid(row=3, column=0, sticky="w", pady=6)
+        ttk.Label(rng_frm, text="Month (1-12):", style="Card.TLabel").pack(side="left")
+        ttk.Entry(rng_frm, textvariable=self.upd_mo_var, width=5).pack(side="left", padx=(6, 14))
+        ttk.Label(rng_frm, text="Year:", style="Card.TLabel").pack(side="left")
+        ttk.Entry(rng_frm, textvariable=self.upd_yr_var, width=7).pack(side="left", padx=(6, 14))
+        ttk.Label(rng_frm, text="From Day:", style="Card.TLabel").pack(side="left")
+        ttk.Entry(rng_frm, textvariable=self.upd_lo_var, width=5).pack(side="left", padx=(6, 14))
+        ttk.Label(rng_frm, text="To Day:", style="Card.TLabel").pack(side="left")
+        ttk.Entry(rng_frm, textvariable=self.upd_hi_var, width=5).pack(side="left", padx=6)
+        ttk.Checkbutton(
+            rng_frm, text="Calculate till current date", variable=self.upd_till_today_var,
+        ).pack(side="left", padx=(14, 0))
+
+        self._build_efsr_picker_box(card, self.upd_efsr_vars, row=4)
+
+        btn_frm = ttk.Frame(card, style="Card.TFrame")
+        btn_frm.grid(row=5, column=0, columnspan=3, sticky="w", pady=(14, 0))
+        self.upd_btn = ttk.Button(btn_frm, text="Update Finalised File", style="Primary.TButton", command=self._run_update)
+        self.upd_btn.pack(side="left")
+
+    def _pick_upd_src(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Select Form J Report",
+            filetypes=[("Excel files", "*.xls *.xlsx *.xlsm"), ("All files", "*.*")],
+        )
+        if path:
+            self.upd_src_var.set(path)
+
+    def _pick_upd_fin(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Select Finalised Attendance File",
+            filetypes=[("Excel files", "*.xlsx *.xlsm"), ("All files", "*.*")],
+        )
+        if path:
+            self.upd_fin_var.set(path)
+
+    def _run_update(self) -> None:
+        src = self.upd_src_var.get().strip()
+        fin = self.upd_fin_var.get().strip()
+        till_today = bool(self.upd_till_today_var.get())
+        efsr_paths = {k: v.get().strip() for k, v in self.upd_efsr_vars.items() if v.get().strip()}
+        has_src = bool(src and os.path.exists(src))
+        if not has_src and not efsr_paths.get("attendance"):
+            messagebox.showwarning("Missing File", "Please select a valid Form J report or EFSR Attendance Report.")
+            return
+        if not fin or not os.path.exists(fin):
+            messagebox.showwarning("Missing File", "Please select a valid finalised .xlsx/.xlsm file.")
+            return
+        try:
+            mo = int(self.upd_mo_var.get().strip())
+            yr = int(self.upd_yr_var.get().strip())
+            lo = int(self.upd_lo_var.get().strip())
+            hi = int(self.upd_hi_var.get().strip())
+            if not (1 <= mo <= 12) or yr < 2000:
+                raise ValueError
+        except ValueError:
+            messagebox.showwarning("Invalid Date", "Enter valid Month (1-12), Year (e.g. 2026), and From/To days (1-31).")
+            return
+
+        self.upd_btn.configure(state="disabled")
+        self._set_busy(True, f"Updating {mo:02d}/{yr} days {lo}..{hi}...")
+        self._log(f"--- Updating finalised file for {mo:02d}/{yr} days {lo}..{hi} ---")
+
+        def worker() -> None:
+            try:
+                res = update_finalised_attendance(
+                    src, fin, lo, hi, self.policy, log_cb=self._log, month=mo, year=yr,
+                    efsr_paths=efsr_paths or None,
+                    till_current_date=till_today,
+                )
+                msg = (
+                    f"Updated {res['updated']} employee(s).\n"
+                    f"WO/PH -> PW/HW: {res['off_updated']} | WO/PH kept: {res['off_kept']}\n"
+                    f"Blank cells filled: {res['filled_blank']} | Existing kept: {res['skipped_existing']}\n"
+                    f"Backup: {res['backup_path']}"
+                )
+                self.after(0, lambda: messagebox.showinfo("Update Complete", msg))
+            except Exception as exc:
+                self._log(f"ERROR: {exc}")
+                self.after(0, lambda: messagebox.showerror("Error", str(exc)))
+            finally:
+                self._set_busy(False, "Ready")
+                self.after(0, lambda: self.upd_btn.configure(state="normal"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+
+
+
+
+    # ------------------------------------------------------------------
+    # Tab 3: Rules & Lists (with proper Add/Remove listboxes)
+    # ------------------------------------------------------------------
+    def _build_settings_tab(self) -> None:
+        tab = ttk.Frame(self.nb, style="Card.TFrame")
+        self.nb.add(tab, text="3. Rules & Lists")
+
+        wrap = ttk.Frame(tab, style="Card.TFrame", padding=14)
+        wrap.pack(fill="both", expand=True)
+
+        pol_frm = ttk.LabelFrame(wrap, text="Late-Mark & Working Hours Policy", style="Card.TLabelframe")
+        pol_frm.pack(fill="x", pady=(0, 10))
+
+        self.std_in_var = tk.StringVar(value=hm(self.policy.std_in))
+        self.grace_upto_var = tk.StringVar(value=hm(self.policy.grace_upto))
+        self.grace_max_var = tk.StringVar(value=str(self.policy.grace_max))
+        self.full_day_var = tk.StringVar(value=hm(self.policy.full_day_mins))
+        self.eg_min_var = tk.StringVar(value=hm(self.policy.early_going_mins))
+        self.hd_min_var = tk.StringVar(value=hm(self.policy.half_day_mins))
+        self.woph_full_var = tk.StringVar(value=hm(self.policy.wo_ph_full_day_mins))
+
+        ttk.Label(pol_frm, text="Std IN (HH:MM):", style="Card.TLabel").grid(row=0, column=0, padx=(10, 4), pady=(8, 4), sticky="w")
+        ttk.Entry(pol_frm, textvariable=self.std_in_var, width=7).grid(row=0, column=1, padx=4, pady=(8, 4), sticky="w")
+        ttk.Label(pol_frm, text="Grace Cut-off:", style="Card.TLabel").grid(row=0, column=2, padx=(10, 4), pady=(8, 4), sticky="w")
+        ttk.Entry(pol_frm, textvariable=self.grace_upto_var, width=7).grid(row=0, column=3, padx=4, pady=(8, 4), sticky="w")
+        ttk.Label(pol_frm, text="Grace / Month:", style="Card.TLabel").grid(row=0, column=4, padx=(10, 4), pady=(8, 4), sticky="w")
+        ttk.Entry(pol_frm, textvariable=self.grace_max_var, width=5).grid(row=0, column=5, padx=4, pady=(8, 4), sticky="w")
+        ttk.Button(pol_frm, text="Save Rules", style="Primary.TButton", command=self._save_rules).grid(row=0, column=6, padx=(12, 4), pady=(8, 4))
+        ttk.Button(pol_frm, text="Reset Default", style="Secondary.TButton", command=self._reset_global_rules).grid(row=0, column=7, padx=4, pady=(8, 4))
+        ttk.Button(pol_frm, text="Status Colors...", style="Secondary.TButton", command=self._open_status_colors_dialog).grid(row=0, column=8, padx=(4, 10), pady=(8, 4))
+
+        ttk.Label(pol_frm, text="Full Day Hrs:", style="Card.TLabel").grid(row=1, column=0, padx=(10, 4), pady=(0, 8), sticky="w")
+        ttk.Entry(pol_frm, textvariable=self.full_day_var, width=7).grid(row=1, column=1, padx=4, pady=(0, 8), sticky="w")
+        ttk.Label(pol_frm, text="Early Going <:", style="Card.TLabel").grid(row=1, column=2, padx=(10, 4), pady=(0, 8), sticky="w")
+        ttk.Entry(pol_frm, textvariable=self.eg_min_var, width=7).grid(row=1, column=3, padx=4, pady=(0, 8), sticky="w")
+        ttk.Label(pol_frm, text="Half Day <:", style="Card.TLabel").grid(row=1, column=4, padx=(10, 4), pady=(0, 8), sticky="w")
+        ttk.Entry(pol_frm, textvariable=self.hd_min_var, width=5).grid(row=1, column=5, padx=4, pady=(0, 8), sticky="w")
+        ttk.Label(pol_frm, text="WO/PH Full Hrs:", style="Card.TLabel").grid(row=1, column=6, padx=(12, 4), pady=(0, 8), sticky="e")
+        ttk.Entry(pol_frm, textvariable=self.woph_full_var, width=7).grid(row=1, column=7, padx=4, pady=(0, 8), sticky="w")
+
+        lists_frm = ttk.Frame(wrap, style="Card.TFrame")
+        lists_frm.pack(fill="both", expand=True)
+        lists_frm.columnconfigure(0, weight=1)
+        lists_frm.columnconfigure(1, weight=1)
+        lists_frm.rowconfigure(0, weight=1)
+        lists_frm.rowconfigure(1, weight=1)
+
+        # Row 0, Col 0: Department / Type Rules card
+        dep_frm = ttk.LabelFrame(lists_frm, text="Department & Type Rules (Time / Working Hrs / Sat WO)", style="Card.TLabelframe")
+        dep_frm.grid(row=0, column=0, sticky="nsew", padx=(0, 6), pady=(0, 6))
+        dep_top = ttk.Frame(dep_frm, style="Card.TFrame")
+        dep_top.pack(fill="x", padx=8, pady=(6, 4))
+        dep_top.columnconfigure(3, weight=1)
+        self.dep_scope_var = tk.StringVar(value="Department")
+        self.dep_name_var = tk.StringVar()
+        self.dep_in_var = tk.StringVar(value="10:00")
+        self.dep_cut_var = tk.StringVar(value="10:15")
+        self.dep_fd_var = tk.StringVar()
+        self.dep_eg_var = tk.StringVar()
+        self.dep_hd_var = tk.StringVar()
+        self.dep_sat_var = tk.StringVar(value="Default (2nd Sat)")
+        all_depts = sorted({rec[1].strip() for rec in merged_master(self.policy).values() if rec[1].strip()})
+        all_types = ["ESSL", "EFSR", "ESSL+EFSR", "CMS", "RCP"]
+
+        ttk.Label(dep_top, text="Criteria:", style="Card.TLabel").grid(row=0, column=0, sticky="w")
+        dep_scope_cb = ttk.Combobox(
+            dep_top, textvariable=self.dep_scope_var, values=["Department", "Emp Type"], state="readonly", width=11,
+        )
+        dep_scope_cb.grid(row=0, column=1, sticky="w", padx=(4, 6), pady=(0, 4))
+        self.dep_target_cb = ttk.Combobox(dep_top, textvariable=self.dep_name_var, values=all_depts)
+        self.dep_target_cb.grid(row=0, column=2, columnspan=4, sticky="ew", pady=(0, 4))
+        self._bind_combobox_partial_search(self.dep_target_cb, all_depts)
+
+        def _on_dep_scope_change(_e=None) -> None:
+            vals = all_types if self.dep_scope_var.get() == "Emp Type" else all_depts
+            self.dep_target_cb.configure(values=vals)
+            self._bind_combobox_partial_search(self.dep_target_cb, vals)
+
+        dep_scope_cb.bind("<<ComboboxSelected>>", _on_dep_scope_change)
+
+        ttk.Label(dep_top, text="IN:", style="Card.TLabel").grid(row=1, column=0, sticky="w")
+        ttk.Entry(dep_top, textvariable=self.dep_in_var, width=6).grid(row=1, column=1, sticky="w", padx=(4, 6))
+        ttk.Label(dep_top, text="Cut-off:", style="Card.TLabel").grid(row=1, column=2, sticky="w")
+        ttk.Entry(dep_top, textvariable=self.dep_cut_var, width=6).grid(row=1, column=3, sticky="w", padx=(4, 6))
+        ttk.Label(dep_top, text="Full Hrs:", style="Card.TLabel").grid(row=1, column=4, sticky="w")
+        ttk.Entry(dep_top, textvariable=self.dep_fd_var, width=6).grid(row=1, column=5, sticky="w", padx=4)
+
+        ttk.Label(dep_top, text="EG<:", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=(3, 0))
+        ttk.Entry(dep_top, textvariable=self.dep_eg_var, width=6).grid(row=2, column=1, sticky="w", padx=(4, 6), pady=(3, 0))
+        ttk.Label(dep_top, text="HD<:", style="Card.TLabel").grid(row=2, column=2, sticky="w", pady=(3, 0))
+        ttk.Entry(dep_top, textvariable=self.dep_hd_var, width=6).grid(row=2, column=3, sticky="w", padx=(4, 6), pady=(3, 0))
+        ttk.Label(dep_top, text="Sat WO:", style="Card.TLabel").grid(row=2, column=4, sticky="w", pady=(3, 0))
+        ttk.Combobox(
+            dep_top, textvariable=self.dep_sat_var,
+            values=["Default (2nd Sat)", "Every Sat", "No Sat"], state="readonly", width=14,
+        ).grid(row=2, column=5, sticky="w", padx=4, pady=(3, 0))
+
+        dep_btns = ttk.Frame(dep_frm, style="Card.TFrame")
+        dep_btns.pack(fill="x", padx=8, pady=(0, 4))
+        ttk.Button(dep_btns, text="Save / Update Rule", style="Secondary.TButton", command=self._save_dept_rule).pack(side="left", padx=(0, 4))
+        ttk.Button(dep_btns, text="Delete Checked", style="Danger.TButton", command=self._remove_dept_rule).pack(side="left")
+
+        self.dep_tree = ttk.Treeview(
+            dep_frm, columns=("sel", "rule"), show="headings", height=4, style="Modern.Treeview", selectmode="browse",
+        )
+        self.dep_tree.heading("sel", text=CHECK_OFF)
+        self.dep_tree.heading("rule", text="Department / Type Rule")
+        self.dep_tree.column("sel", width=36, anchor="center", stretch=False)
+        self.dep_tree.column("rule", width=260, anchor="w")
+        self.dep_tree.pack(fill="both", expand=True, padx=8, pady=(0, 6))
+        self.dep_tree.bind("<Button-1>", lambda e: self._on_check_tree_click(e, self.dep_tree, self._on_dept_rule_select))
+
+        # Row 0, Col 1: Employee Time Rules card
+        emp_frm = ttk.LabelFrame(lists_frm, text="Employee Rules (Time / Working Hrs / Sat WO)", style="Card.TLabelframe")
+        emp_frm.grid(row=0, column=1, sticky="nsew", padx=(6, 0), pady=(0, 6))
+        emp_top = ttk.Frame(emp_frm, style="Card.TFrame")
+        emp_top.pack(fill="x", padx=8, pady=(6, 4))
+        emp_top.columnconfigure(1, weight=1)
+        self.emp_rule_id_var = tk.StringVar()
+        self.emp_rule_in_var = tk.StringVar(value="10:00")
+        self.emp_rule_cut_var = tk.StringVar(value="10:15")
+        self.emp_rule_fd_var = tk.StringVar()
+        self.emp_rule_eg_var = tk.StringVar()
+        self.emp_rule_hd_var = tk.StringVar()
+        self.emp_rule_sat_var = tk.StringVar(value="Default (2nd Sat)")
+        self.emp_rule_nolm_var = tk.BooleanVar(value=False)
+        emp_choices = sorted(
+            f"{rec[3]} - {rec[0] or rec[2]}" for rec in merged_master(self.policy).values()
+        )
+        ttk.Label(emp_top, text="Emp:", style="Card.TLabel").grid(row=0, column=0, sticky="w")
+        emp_rule_cb = ttk.Combobox(emp_top, textvariable=self.emp_rule_id_var, values=emp_choices)
+        emp_rule_cb.grid(
+            row=0, column=1, columnspan=5, sticky="ew", padx=(4, 0), pady=(0, 4)
+        )
+        self._bind_combobox_partial_search(emp_rule_cb, emp_choices)
+        ttk.Label(emp_top, text="IN:", style="Card.TLabel").grid(row=1, column=0, sticky="w")
+        ttk.Entry(emp_top, textvariable=self.emp_rule_in_var, width=6).grid(row=1, column=1, sticky="w", padx=(4, 6))
+        ttk.Label(emp_top, text="Cut-off:", style="Card.TLabel").grid(row=1, column=2, sticky="w")
+        ttk.Entry(emp_top, textvariable=self.emp_rule_cut_var, width=6).grid(row=1, column=3, sticky="w", padx=(4, 6))
+        ttk.Label(emp_top, text="Full Hrs:", style="Card.TLabel").grid(row=1, column=4, sticky="w")
+        ttk.Entry(emp_top, textvariable=self.emp_rule_fd_var, width=6).grid(row=1, column=5, sticky="w", padx=4)
+
+        ttk.Label(emp_top, text="EG<:", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=(3, 0))
+        ttk.Entry(emp_top, textvariable=self.emp_rule_eg_var, width=6).grid(row=2, column=1, sticky="w", padx=(4, 6), pady=(3, 0))
+        ttk.Label(emp_top, text="HD<:", style="Card.TLabel").grid(row=2, column=2, sticky="w", pady=(3, 0))
+        ttk.Entry(emp_top, textvariable=self.emp_rule_hd_var, width=6).grid(row=2, column=3, sticky="w", padx=(4, 6), pady=(3, 0))
+        ttk.Combobox(
+            emp_top, textvariable=self.emp_rule_sat_var,
+            values=["Default (2nd Sat)", "Every Sat", "No Sat"], state="readonly", width=13,
+        ).grid(row=2, column=4, sticky="w", padx=2, pady=(3, 0))
+        ttk.Checkbutton(
+            emp_top, text="No LM", variable=self.emp_rule_nolm_var, style="Card.TCheckbutton"
+        ).grid(row=2, column=5, sticky="w", padx=(4, 0), pady=(3, 0))
+
+        emp_btns = ttk.Frame(emp_frm, style="Card.TFrame")
+        emp_btns.pack(fill="x", padx=8, pady=(0, 4))
+        ttk.Button(emp_btns, text="Save / Update Rule", style="Secondary.TButton", command=self._save_emp_rule).pack(side="left", padx=(0, 4))
+        ttk.Button(emp_btns, text="Delete Checked", style="Danger.TButton", command=self._remove_emp_rule).pack(side="left")
+
+        self.emp_rule_tree = ttk.Treeview(
+            emp_frm, columns=("sel", "rule"), show="headings", height=4, style="Modern.Treeview", selectmode="browse",
+        )
+        self.emp_rule_tree.heading("sel", text=CHECK_OFF)
+        self.emp_rule_tree.heading("rule", text="Employee Rule")
+        self.emp_rule_tree.column("sel", width=36, anchor="center", stretch=False)
+        self.emp_rule_tree.column("rule", width=260, anchor="w")
+        self.emp_rule_tree.pack(fill="both", expand=True, padx=8, pady=(0, 6))
+        self.emp_rule_tree.bind("<Button-1>", lambda e: self._on_check_tree_click(e, self.emp_rule_tree, self._on_emp_rule_select))
+
+        # Row 1, Col 0: Exclusions card
+        ex_frm = ttk.LabelFrame(lists_frm, text="Excluded Employee IDs", style="Card.TLabelframe")
+        ex_frm.grid(row=1, column=0, sticky="nsew", padx=(0, 6), pady=(4, 0))
+        ex_top = ttk.Frame(ex_frm, style="Card.TFrame")
+        ex_top.pack(fill="x", padx=8, pady=6)
+        self.ex_add_var = tk.StringVar()
+        ttk.Entry(ex_top, textvariable=self.ex_add_var).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        ttk.Button(ex_top, text="+ Add", style="Secondary.TButton", command=self._add_exclusion).pack(side="left", padx=(0, 4))
+        ttk.Button(ex_top, text="Remove Checked", style="Secondary.TButton", command=self._remove_exclusion).pack(side="left")
+
+        self.ex_tree = ttk.Treeview(
+            ex_frm, columns=("sel", "val"), show="headings", height=4, style="Modern.Treeview", selectmode="browse",
+        )
+        self.ex_tree.heading("sel", text=CHECK_OFF)
+        self.ex_tree.heading("val", text="Employee ID")
+        self.ex_tree.column("sel", width=36, anchor="center", stretch=False)
+        self.ex_tree.column("val", width=220, anchor="w")
+        self.ex_tree.pack(fill="both", expand=True, padx=8, pady=(0, 6))
+        self.ex_tree.bind("<Button-1>", lambda e: self._on_check_tree_click(e, self.ex_tree))
+
+        # Row 1, Col 1: Holidays card
+        ph_frm = ttk.LabelFrame(lists_frm, text="Public Holidays (YYYY-MM-DD)", style="Card.TLabelframe")
+        ph_frm.grid(row=1, column=1, sticky="nsew", padx=(6, 0), pady=(4, 0))
+        ph_top = ttk.Frame(ph_frm, style="Card.TFrame")
+        ph_top.pack(fill="x", padx=8, pady=6)
+        self.ph_add_var = tk.StringVar()
+        ttk.Entry(ph_top, textvariable=self.ph_add_var).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        ttk.Button(ph_top, text="+ Add", style="Secondary.TButton", command=self._add_holiday).pack(side="left", padx=(0, 4))
+        ttk.Button(ph_top, text="Remove Checked", style="Secondary.TButton", command=self._remove_holiday).pack(side="left")
+
+        self.ph_tree = ttk.Treeview(
+            ph_frm, columns=("sel", "val"), show="headings", height=4, style="Modern.Treeview", selectmode="browse",
+        )
+        self.ph_tree.heading("sel", text=CHECK_OFF)
+        self.ph_tree.heading("val", text="Holiday Date")
+        self.ph_tree.column("sel", width=36, anchor="center", stretch=False)
+        self.ph_tree.column("val", width=220, anchor="w")
+        self.ph_tree.pack(fill="both", expand=True, padx=8, pady=(0, 6))
+        self.ph_tree.bind("<Button-1>", lambda e: self._on_check_tree_click(e, self.ph_tree))
+
+        self._refresh_settings_lists()
+
+    def _on_check_tree_click(self, event, tree: ttk.Treeview, on_row_click=None) -> str | None:
+        region = tree.identify("region", event.x, event.y)
+        if region == "heading" and tree.identify_column(event.x) == "#1":
+            items = tree.get_children()
+            all_checked = items and all(tree.item(i, "values")[0] == CHECK_ON for i in items)
+            new_chk = CHECK_OFF if all_checked else CHECK_ON
+            for i in items:
+                vals = list(tree.item(i, "values"))
+                vals[0] = new_chk
+                tree.item(i, values=vals)
+            tree.heading("sel", text=new_chk)
+            return "break"
+        iid = tree.identify_row(event.y)
+        if not iid:
+            return None
+        col = tree.identify_column(event.x)
+        if col == "#1" or on_row_click is None:
+            vals = list(tree.item(iid, "values"))
+            vals[0] = CHECK_OFF if vals[0] == CHECK_ON else CHECK_ON
+            tree.item(iid, values=vals)
+            if on_row_click is not None:
+                tree.selection_set(iid)
+                on_row_click(iid)
+            return "break"
+        tree.selection_set(iid)
+        on_row_click(iid)
+        return None
+
+    def _checked_tree_values(self, tree: ttk.Treeview, col_idx: int = 1) -> list[str]:
+        out: list[str] = []
+        for iid in tree.get_children():
+            vals = tree.item(iid, "values")
+            if vals and vals[0] == CHECK_ON:
+                out.append(str(vals[col_idx]))
+        return out
+
+    @staticmethod
+    def _sat_label_to_mode(lbl: str) -> str:
+        if lbl == "Every Sat":
+            return "all_sat"
+        if lbl == "No Sat":
+            return "no_sat"
+        return "default"
+
+    @staticmethod
+    def _sat_mode_to_label(mode: str) -> str:
+        if mode == "all_sat":
+            return "Every Sat"
+        if mode == "no_sat":
+            return "No Sat"
+        return "Default (2nd Sat)"
+
+    @staticmethod
+    def _format_rule_summary(r: dict[str, object]) -> str:
+        parts: list[str] = []
+        if "std_in" in r and r["std_in"] is not None:
+            parts.append(f"IN {hm(int(r['std_in']))}")
+            parts.append(f"Cut-off {hm(int(r.get('grace_upto', r['std_in'])))}")
+        if "full_day_mins" in r and r["full_day_mins"] is not None:
+            parts.append(f"FD {hm(int(r['full_day_mins']))}")
+        if "early_going_mins" in r and r["early_going_mins"] is not None:
+            parts.append(f"EG<{hm(int(r['early_going_mins']))}")
+        if "half_day_mins" in r and r["half_day_mins"] is not None:
+            parts.append(f"HD<{hm(int(r['half_day_mins']))}")
+        sat_m = str(r.get("sat_wo_mode", "default")).lower()
+        if sat_m == "all_sat":
+            parts.append("Every Sat WO")
+        elif sat_m == "no_sat":
+            parts.append("No Sat WO")
+        if r.get("no_late"):
+            parts.append("No LM")
+        return " | ".join(parts)
+
+    def _parse_rule_fields(
+        self,
+        in_s: str,
+        cut_s: str,
+        fd_s: str,
+        eg_s: str,
+        hd_s: str,
+        sat_lbl: str,
+        no_late: bool | None = None,
+    ) -> dict[str, object] | None:
+        entry: dict[str, object] = {}
+        in_t, cut_t = in_s.strip(), cut_s.strip()
+        if in_t or cut_t:
+            s_in = parse_hm(in_t)
+            g_up = parse_hm(cut_t) if cut_t else s_in
+            if s_in < 0 or g_up < s_in:
+                messagebox.showwarning("Invalid Time", "Enter valid HH:MM times (Cut-off >= IN).")
+                return None
+            entry["std_in"] = s_in
+            entry["grace_upto"] = g_up
+
+        for label, raw, key in (
+            ("Full Day Hrs", fd_s.strip(), "full_day_mins"),
+            ("Early Going <", eg_s.strip(), "early_going_mins"),
+            ("Half Day <", hd_s.strip(), "half_day_mins"),
+        ):
+            if raw:
+                mins = parse_hm(raw)
+                if mins < 30:
+                    messagebox.showwarning("Invalid Hours", f"Enter valid HH:MM for {label} (e.g. 08:30).")
+                    return None
+                entry[key] = mins
+
+        sat_mode = self._sat_label_to_mode(sat_lbl)
+        if sat_mode != "default":
+            entry["sat_wo_mode"] = sat_mode
+        if no_late:
+            entry["no_late"] = True
+        if not entry:
+            messagebox.showwarning("Empty Rule", "Enter at least one rule criteria (IN/Cut-off, Working Hours, Sat WO, or No LM).")
+            return None
+        return entry
+
+    def _refresh_settings_lists(self) -> None:
+        for t in (self.ex_tree, self.dep_tree, self.emp_rule_tree, self.ph_tree):
+            for item in t.get_children():
+                t.delete(item)
+            t.heading("sel", text=CHECK_OFF)
+
+        for eid in sorted(self.policy.exclude_ids.keys()):
+            self.ex_tree.insert("", "end", values=(CHECK_OFF, eid))
+
+        for dep in sorted(self.policy.dept_rules.keys()):
+            r = self.policy.dept_rules[dep]
+            self.dep_tree.insert("", "end", values=(CHECK_OFF, f"{dep} -> {self._format_rule_summary(r)}"))
+        for typ in sorted(self.policy.type_rules.keys()):
+            r = self.policy.type_rules[typ]
+            self.dep_tree.insert("", "end", values=(CHECK_OFF, f"Type: {typ} -> {self._format_rule_summary(r)}"))
+
+        # Predefined (built-in) department / type rules
+        dept_keys_lower = {k.strip().lower() for k in self.policy.dept_rules.keys()}
+        type_keys_lower = {k.strip().lower() for k in self.policy.type_rules.keys()}
+        if "r & d" not in dept_keys_lower:
+            self.dep_tree.insert("", "end", values=(CHECK_OFF, "R & D -> IN 10:15 | Cut-off 10:15 [Built-in]"))
+        if "rcp" not in type_keys_lower:
+            self.dep_tree.insert("", "end", values=(CHECK_OFF, "Type: RCP -> IN 10:00 | Cut-off 10:00 [Built-in]"))
+
+        mst = merged_master(self.policy)
+        for eid in sorted(self.policy.emp_rules.keys()):
+            er = self.policy.emp_rules[eid]
+            rec = mst.get(eid)
+            nm = f" ({rec[0] or rec[2]})" if rec else ""
+            self.emp_rule_tree.insert(
+                "", "end",
+                values=(CHECK_OFF, f"{eid}{nm} -> {self._format_rule_summary(er)}"),
+            )
+
+        # Predefined (built-in) employee rules & exceptions
+        builtin_emp_rules = [
+            ("1261", "IN 11:00 | Cut-off 11:00 [Built-in]"),
+            ("1451", "IN 11:00 | Cut-off 11:00 [Built-in]"),
+            ("1671", "IN 11:00 | Cut-off 11:00 [Built-in]"),
+            ("1283", "IN 10:00 | Cut-off 10:00 [Built-in]"),
+            ("1360", "IN 10:00 | Cut-off 10:00 [Built-in]"),
+            ("1502", "IN 10:00 | Cut-off 10:00 [Built-in]"),
+            ("1209", "No Late Mark [Built-in]"),
+            ("1124", "FD 07:00 [Built-in]"),
+            ("1679", "Every Sat WO [Built-in]"),
+        ]
+        for eid, desc in builtin_emp_rules:
+            if eid in self.policy.emp_rules and eid not in ("1124", "1679"):
+                continue
+            rec = mst.get(eid)
+            nm = f" ({rec[0] or rec[2]})" if rec else ""
+            self.emp_rule_tree.insert("", "end", values=(CHECK_OFF, f"{eid}{nm} -> {desc}"))
+
+        for ph in sorted(self.policy.public_holidays):
+            self.ph_tree.insert("", "end", values=(CHECK_OFF, ph))
+
+    def _on_emp_rule_select(self, iid: str) -> None:
+        vals = self.emp_rule_tree.item(iid, "values")
+        if not vals:
+            return
+        line = str(vals[1])
+        left_part = line.split(" -> ", 1)[0].strip()
+        eid = norm_id(left_part.split(" (", 1)[0].strip())
+        er = self.policy.emp_rules.get(eid)
+        if er:
+            self.emp_rule_id_var.set(left_part.replace(" (", " - ").rstrip(")"))
+            self.emp_rule_in_var.set(hm(int(er["std_in"])) if er.get("std_in") is not None else "")
+            self.emp_rule_cut_var.set(hm(int(er["grace_upto"])) if er.get("grace_upto") is not None else "")
+            self.emp_rule_fd_var.set(hm(int(er["full_day_mins"])) if er.get("full_day_mins") is not None else "")
+            self.emp_rule_eg_var.set(hm(int(er["early_going_mins"])) if er.get("early_going_mins") is not None else "")
+            self.emp_rule_hd_var.set(hm(int(er["half_day_mins"])) if er.get("half_day_mins") is not None else "")
+            self.emp_rule_sat_var.set(self._sat_mode_to_label(str(er.get("sat_wo_mode", "default"))))
+            self.emp_rule_nolm_var.set(bool(er.get("no_late", False)))
+        elif "[Built-in]" in line:
+            self.emp_rule_id_var.set(left_part.replace(" (", " - ").rstrip(")"))
+            self.emp_rule_fd_var.set("07:00" if eid == "1124" else "")
+            self.emp_rule_eg_var.set("")
+            self.emp_rule_hd_var.set("")
+            self.emp_rule_sat_var.set("Every Sat" if eid == "1679" else "Default (2nd Sat)")
+            if eid in ("1261", "1451", "1671"):
+                self.emp_rule_in_var.set("11:00")
+                self.emp_rule_cut_var.set("11:00")
+                self.emp_rule_nolm_var.set(False)
+            elif eid in ("1283", "1360", "1502"):
+                self.emp_rule_in_var.set("10:00")
+                self.emp_rule_cut_var.set("10:00")
+                self.emp_rule_nolm_var.set(False)
+            elif eid == "1209":
+                self.emp_rule_in_var.set(hm(self.policy.std_in))
+                self.emp_rule_cut_var.set(hm(self.policy.grace_upto))
+                self.emp_rule_nolm_var.set(True)
+            else:
+                self.emp_rule_in_var.set("")
+                self.emp_rule_cut_var.set("")
+                self.emp_rule_nolm_var.set(False)
+
+    def _save_emp_rule(self) -> None:
+        raw = self.emp_rule_id_var.get().strip()
+        eid = norm_id(raw.split(" - ", 1)[0].strip())
+        if not eid:
+            messagebox.showwarning("Emp ID Required", "Select or enter an Employee ID.")
+            return
+        entry = self._parse_rule_fields(
+            self.emp_rule_in_var.get(),
+            self.emp_rule_cut_var.get(),
+            self.emp_rule_fd_var.get(),
+            self.emp_rule_eg_var.get(),
+            self.emp_rule_hd_var.get(),
+            self.emp_rule_sat_var.get(),
+            no_late=bool(self.emp_rule_nolm_var.get()),
+        )
+        if entry is None:
+            return
+        existed = eid in self.policy.emp_rules
+        self.policy.emp_rules[eid] = entry
+        save_config(self.policy)
+        self._refresh_settings_lists()
+        action = "Updated" if existed else "Saved"
+        self._log(f"{action} emp rule: {eid} -> {self._format_rule_summary(entry)}")
+
+    def _remove_emp_rule(self) -> None:
+        checked = self._checked_tree_values(self.emp_rule_tree)
+        if not checked:
+            messagebox.showwarning("No Selection", "Check one or more employee rules to delete.")
+            return
+        custom_checked = [line for line in checked if "[Built-in]" not in line]
+        if not custom_checked:
+            messagebox.showinfo(
+                "Built-in Rule",
+                "Built-in rules and exceptions cannot be deleted.\nTo change an employee's rule, select them and click 'Save / Update Rule'.",
+            )
+            return
+        if not messagebox.askyesno("Delete Rule(s)", f"Delete {len(custom_checked)} checked custom employee rule(s)?"):
+            return
+        for line in custom_checked:
+            left_part = line.split(" -> ", 1)[0].strip()
+            eid = norm_id(left_part.split(" (", 1)[0].strip())
+            self.policy.emp_rules.pop(eid, None)
+        save_config(self.policy)
+        self._refresh_settings_lists()
+        self._log(f"Deleted {len(custom_checked)} employee time rule(s).")
+
+    def _on_dept_rule_select(self, iid: str) -> None:
+        vals = self.dep_tree.item(iid, "values")
+        if not vals:
+            return
+        line = str(vals[1])
+        target = line.split(" -> ", 1)[0].strip()
+        is_type = target.startswith("Type:")
+        key = target.replace("Type:", "", 1).strip() if is_type else target
+        rule = self.policy.type_rules.get(key) if is_type else self.policy.dept_rules.get(key)
+        self.dep_scope_var.set("Emp Type" if is_type else "Department")
+        self.dep_name_var.set(key)
+        if rule:
+            self.dep_in_var.set(hm(int(rule["std_in"])) if rule.get("std_in") is not None else "")
+            self.dep_cut_var.set(hm(int(rule["grace_upto"])) if rule.get("grace_upto") is not None else "")
+            self.dep_fd_var.set(hm(int(rule["full_day_mins"])) if rule.get("full_day_mins") is not None else "")
+            self.dep_eg_var.set(hm(int(rule["early_going_mins"])) if rule.get("early_going_mins") is not None else "")
+            self.dep_hd_var.set(hm(int(rule["half_day_mins"])) if rule.get("half_day_mins") is not None else "")
+            self.dep_sat_var.set(self._sat_mode_to_label(str(rule.get("sat_wo_mode", "default"))))
+        elif key == "R & D":
+            self.dep_in_var.set("10:15")
+            self.dep_cut_var.set("10:15")
+            self.dep_fd_var.set("")
+            self.dep_eg_var.set("")
+            self.dep_hd_var.set("")
+            self.dep_sat_var.set("Default (2nd Sat)")
+        elif key == "RCP":
+            self.dep_in_var.set("10:00")
+            self.dep_cut_var.set("10:00")
+            self.dep_fd_var.set("")
+            self.dep_eg_var.set("")
+            self.dep_hd_var.set("")
+            self.dep_sat_var.set("Default (2nd Sat)")
+
+    def _save_dept_rule(self) -> None:
+        scope = self.dep_scope_var.get().strip()
+        target = self.dep_name_var.get().strip()
+        if not target:
+            messagebox.showwarning("Target Required", f"Select or type a {scope.lower()}.")
+            return
+        entry = self._parse_rule_fields(
+            self.dep_in_var.get(),
+            self.dep_cut_var.get(),
+            self.dep_fd_var.get(),
+            self.dep_eg_var.get(),
+            self.dep_hd_var.get(),
+            self.dep_sat_var.get(),
+        )
+        if entry is None:
+            return
+        store = self.policy.type_rules if scope == "Emp Type" else self.policy.dept_rules
+        key = target.upper() if scope == "Emp Type" else target
+        existed = any(k.strip().lower() == key.lower() for k in store)
+        for existing in list(store.keys()):
+            if existing.strip().lower() == key.lower():
+                del store[existing]
+        store[key] = entry
+        save_config(self.policy)
+        self._refresh_settings_lists()
+        action = "Updated" if existed else "Saved"
+        self._log(f"{action} {scope.lower()} rule: {key} -> {self._format_rule_summary(entry)}")
+
+    def _remove_dept_rule(self) -> None:
+        checked = self._checked_tree_values(self.dep_tree)
+        if not checked:
+            messagebox.showwarning("No Selection", "Check one or more department/type rules to delete.")
+            return
+        custom_checked = [line for line in checked if "[Built-in]" not in line]
+        if not custom_checked:
+            messagebox.showinfo(
+                "Built-in Rule",
+                "Built-in rules cannot be deleted.\nTo customize 'R & D' or 'RCP', select it and click 'Save / Update Rule'.",
+            )
+            return
+        if not messagebox.askyesno("Delete Rule(s)", f"Delete {len(custom_checked)} checked custom rule(s)?"):
+            return
+        for line in custom_checked:
+            target = line.split(" -> ", 1)[0].strip()
+            if target.startswith("Type:"):
+                self.policy.type_rules.pop(target.replace("Type:", "", 1).strip(), None)
+            else:
+                self.policy.dept_rules.pop(target, None)
+        save_config(self.policy)
+        self._refresh_settings_lists()
+        self._log(f"Deleted {len(custom_checked)} department/type rule(s).")
+
+    def _reset_global_rules(self) -> None:
+        if not messagebox.askyesno("Reset Policy", "Reset global late-mark & working-hour rules to default?"):
+            return
+        self.policy.std_in = 570
+        self.policy.grace_upto = 585
+        self.policy.grace_max = 3
+        self.policy.full_day_mins = 510
+        self.policy.early_going_mins = 360
+        self.policy.half_day_mins = 210
+        self.policy.wo_ph_full_day_mins = 420
+        self.std_in_var.set("09:30")
+        self.grace_upto_var.set("09:45")
+        self.grace_max_var.set("3")
+        self.full_day_var.set("08:30")
+        self.eg_min_var.set("06:00")
+        self.hd_min_var.set("03:30")
+        self.woph_full_var.set("07:00")
+        save_config(self.policy)
+        self._log("Reset global late-mark & working-hour rules to default.")
+
+    def _open_status_colors_dialog(self) -> None:
+        dlg = tk.Toplevel(self)
+        dlg.title("Conditional Formatting & Status Colors")
+        dlg.configure(bg=BG_CARD)
+        self._setup_modal_dialog(dlg)
+
+        desc_map = {
+            "P": "Present",
+            "PW": "Worked WO/PH (Full)",
+            "HW": "Worked WO/PH (Half)",
+            "LM": "Late Mark",
+            "EG": "Early Going",
+            "HD": "Half Day",
+            "A": "Absent",
+            "WO": "Weekly Off",
+            "PH": "Public Holiday",
+            "L": "Leave",
+            "WFH": "Work From Home",
+            "CIN": "Punch Missing",
+            "LWP": "Leave Without Pay",
+            "CO": "Comp Off",
+            "COHD": "Comp Off Half Day",
+        }
+        cur_colors = get_status_colors(self.policy)
+        vars_map: dict[str, tk.StringVar] = {}
+        swatches: dict[str, tk.Label] = {}
+
+        frm = ttk.Frame(dlg, style="Card.TFrame", padding=14)
+        frm.pack(fill="both", expand=True)
+
+        ttk.Label(
+            frm,
+            text="Customize colors for Excel cell fills and Conditional Formatting rules:",
+            style="Muted.TLabel",
+        ).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 10))
+
+        def pick_color(code: str) -> None:
+            initial = "#" + vars_map[code].get().strip().lstrip("#")
+            res = colorchooser.askcolor(color=initial, title=f"Pick color for {code}", parent=dlg)
+            if res and res[1]:
+                hx = res[1].lstrip("#").upper()
+                vars_map[code].set(hx)
+                swatches[code].configure(bg="#" + hx)
+
+        for idx, code in enumerate(ALL_STATUS_CODES):
+            col_block = 0 if idx < 8 else 2
+            row_idx = (idx if idx < 8 else idx - 8) + 1
+            hx = cur_colors[code]
+            v = tk.StringVar(value=hx)
+            vars_map[code] = v
+
+            cell_frm = ttk.Frame(frm, style="Card.TFrame")
+            cell_frm.grid(row=row_idx, column=col_block, columnspan=2, sticky="ew", padx=(0, 16) if col_block == 0 else (8, 0), pady=3)
+            ttk.Label(cell_frm, text=f"{code:<4} ({desc_map.get(code, '')})", style="Card.TLabel", width=24).pack(side="left")
+            sw = tk.Label(cell_frm, bg="#" + hx, width=4, relief="solid", borderwidth=1)
+            sw.pack(side="left", padx=4)
+            swatches[code] = sw
+            ent = ttk.Entry(cell_frm, textvariable=v, width=8)
+            ent.pack(side="left", padx=4)
+            ttk.Button(cell_frm, text="Pick...", style="Secondary.TButton", command=lambda c=code: pick_color(c)).pack(side="left")
+
+        def on_save() -> None:
+            new_overrides: dict[str, str] = {}
+            for code, v in vars_map.items():
+                hx = v.get().strip().lstrip("#").upper()
+                if len(hx) != 6 or not all(ch in "0123456789ABCDEF" for ch in hx):
+                    messagebox.showwarning("Invalid Hex", f"Color for '{code}' must be a 6-digit hex (e.g. FFC7CE).", parent=dlg)
+                    return
+                if hx != STATUS_COLORS[code]:
+                    new_overrides[code] = hx
+            self.policy.status_colors = new_overrides
+            save_config(self.policy)
+            self._log(f"Saved custom status colors ({len(new_overrides)} override(s)).")
+            messagebox.showinfo("Saved", "Status & conditional formatting colors saved.", parent=dlg)
+            dlg.destroy()
+
+        def on_reset() -> None:
+            for code, hx in STATUS_COLORS.items():
+                vars_map[code].set(hx)
+                swatches[code].configure(bg="#" + hx)
+
+        btns = ttk.Frame(frm, style="Card.TFrame")
+        btns.grid(row=10, column=0, columnspan=4, pady=(14, 0))
+        ttk.Button(btns, text="Save Colors", style="Primary.TButton", command=on_save).pack(side="left", padx=6)
+        ttk.Button(btns, text="Reset Defaults", style="Secondary.TButton", command=on_reset).pack(side="left", padx=6)
+        ttk.Button(btns, text="Cancel", style="Secondary.TButton", command=dlg.destroy).pack(side="left", padx=6)
+
+        dlg.update_idletasks()
+        w = dlg.winfo_reqwidth() + 20
+        h = dlg.winfo_reqheight() + 12
+        dlg.geometry(f"{w}x{h}")
+        dlg.minsize(w, h)
+
+    def _add_exclusion(self) -> None:
+        nid = norm_id(self.ex_add_var.get())
+        if not nid:
+            return
+        self.policy.exclude_ids[nid] = self.policy.exclude_ids.get(nid, "")
+        self.ex_add_var.set("")
+        save_config(self.policy)
+        self._refresh_settings_lists()
+        self._refresh_master_tree()
+        self._log(f"Added excluded ID: {nid}")
+
+    def _remove_exclusion(self) -> None:
+        checked = self._checked_tree_values(self.ex_tree)
+        if not checked:
+            messagebox.showwarning("No Selection", "Check one or more excluded IDs to remove.")
+            return
+        for eid in checked:
+            self.policy.exclude_ids.pop(eid, None)
+        save_config(self.policy)
+        self._refresh_settings_lists()
+        self._refresh_master_tree()
+        self._log(f"Removed {len(checked)} excluded ID(s).")
+
+    def _add_holiday(self) -> None:
+        s = self.ph_add_var.get().strip()
+        if not s:
+            return
+        try:
+            dt_mod.datetime.strptime(s, "%Y-%m-%d")
+        except ValueError:
+            messagebox.showwarning("Invalid Date", "Use YYYY-MM-DD format (e.g. 2026-11-10).")
+            return
+        if s not in self.policy.public_holidays:
+            self.policy.public_holidays.append(s)
+            self.policy.public_holidays.sort()
+        self.ph_add_var.set("")
+        save_config(self.policy)
+        self._refresh_settings_lists()
+        self._log(f"Added public holiday: {s}")
+
+    def _remove_holiday(self) -> None:
+        checked = self._checked_tree_values(self.ph_tree)
+        if not checked:
+            messagebox.showwarning("No Selection", "Check one or more holidays to remove.")
+            return
+        for ph in checked:
+            if ph in self.policy.public_holidays:
+                self.policy.public_holidays.remove(ph)
+        save_config(self.policy)
+        self._refresh_settings_lists()
+        self._log(f"Removed {len(checked)} public holiday(s).")
+
+    def _save_rules(self) -> None:
+        a = parse_hm(self.std_in_var.get())
+        b = parse_hm(self.grace_upto_var.get())
+        if a < 0 or b < a:
+            messagebox.showwarning("Invalid Time", "Enter valid HH:MM times (Cut-off >= Std IN).")
+            return
+        try:
+            g = int(self.grace_max_var.get().strip())
+            if not (0 <= g <= 31):
+                raise ValueError
+        except ValueError:
+            messagebox.showwarning("Invalid Grace", "Grace count must be 0..31.")
+            return
+        fd = parse_hm(self.full_day_var.get())
+        eg = parse_hm(self.eg_min_var.get())
+        hd = parse_hm(self.hd_min_var.get())
+        woph = parse_hm(self.woph_full_var.get())
+        if fd < 60 or hd < 30 or eg < hd or eg > fd or woph < 60:
+            messagebox.showwarning(
+                "Invalid Working Hours",
+                "Enter valid HH:MM working hours (Half Day <= Early Going <= Full Day, WO/PH >= 01:00).",
+            )
+            return
+        self.policy.std_in = a
+        self.policy.grace_upto = b
+        self.policy.grace_max = g
+        self.policy.full_day_mins = fd
+        self.policy.early_going_mins = eg
+        self.policy.half_day_mins = hd
+        self.policy.wo_ph_full_day_mins = woph
+        save_config(self.policy)
+        self._log(f"Saved policy: IN={hm(a)}, Cut-off={hm(b)}, Grace={g}, FD={hm(fd)}, EG<{hm(eg)}, HD<{hm(hd)}")
+        messagebox.showinfo("Saved", "Late-mark & working-hour rules saved.")
+
+    # ------------------------------------------------------------------
+    # Tab 4: Leave / WFH & Manual Override
+    # ------------------------------------------------------------------
+    def _build_leave_tab(self) -> None:
+        tab = ttk.Frame(self.nb, style="Card.TFrame")
+        self.nb.add(tab, text="4. Leave / WFH")
+
+        wrap = ttk.Frame(tab, style="Card.TFrame", padding=14)
+        wrap.pack(fill="both", expand=True)
+
+        today = dt_mod.date.today()
+        self.lv_file_var = tk.StringVar()
+        self.lv_search_var = tk.StringVar()
+        self.lv_status_var = tk.StringVar(value="L")
+        self.lv_mo_var = tk.StringVar(value=str(today.month))
+        self.lv_yr_var = tk.StringVar(value=str(today.year))
+        self.lv_days_var = tk.StringVar()
+        self.lv_comment_var = tk.StringVar(value="EFSR Approved Leave")
+
+        top = ttk.Frame(wrap, style="Card.TFrame")
+        top.pack(fill="x", pady=(0, 8))
+        top.columnconfigure(1, weight=1)
+        ttk.Label(top, text="Attendance File:", style="Card.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Entry(top, textvariable=self.lv_file_var).grid(row=0, column=1, sticky="ew", padx=8)
+        ttk.Button(top, text="Browse...", style="Secondary.TButton", command=self._pick_lv_file).grid(row=0, column=2, padx=(0, 4))
+        ttk.Button(top, text="Load Employees", style="Secondary.TButton", command=self._load_lv_employees).grid(row=0, column=3)
+
+        mid = ttk.Frame(wrap, style="Card.TFrame")
+        mid.pack(fill="both", expand=True)
+        mid.columnconfigure(0, weight=1)
+        mid.columnconfigure(1, weight=1)
+        mid.rowconfigure(1, weight=1)
+
+        srch_frm = ttk.Frame(mid, style="Card.TFrame")
+        srch_frm.grid(row=0, column=0, sticky="ew", padx=(0, 10))
+        ttk.Label(srch_frm, text="Search Emp:", style="Card.TLabel").pack(side="left")
+        ttk.Entry(srch_frm, textvariable=self.lv_search_var).pack(side="left", fill="x", expand=True, padx=6)
+        self.lv_search_var.trace_add("write", lambda *_: self._schedule_lv_filter())
+        self.lv_sel_lbl = ttk.Label(srch_frm, text="Checked: 0", style="Muted.TLabel")
+        self.lv_sel_lbl.pack(side="right", padx=(4, 0))
+        ttk.Button(srch_frm, text="Clear", style="Secondary.TButton", command=lambda: self._toggle_all_lv(False)).pack(side="right", padx=2)
+        ttk.Button(srch_frm, text="Select All", style="Secondary.TButton", command=lambda: self._toggle_all_lv(True)).pack(side="right", padx=2)
+
+        lst_frm = ttk.Frame(mid, style="Card.TFrame")
+        lst_frm.grid(row=1, column=0, sticky="nsew", padx=(0, 10), pady=6)
+        self.lv_tree = ttk.Treeview(
+            lst_frm, columns=("sel", "id", "name", "dept"), show="headings", style="Modern.Treeview", selectmode="browse",
+        )
+        self.lv_tree.heading("sel", text=CHECK_OFF)
+        self.lv_tree.heading("id", text="ID")
+        self.lv_tree.heading("name", text="Name")
+        self.lv_tree.heading("dept", text="Department")
+        self.lv_tree.column("sel", width=36, anchor="center", stretch=False)
+        self.lv_tree.column("id", width=65, anchor="w", stretch=False)
+        self.lv_tree.column("name", width=165, anchor="w")
+        self.lv_tree.column("dept", width=110, anchor="w")
+        sb = ttk.Scrollbar(lst_frm, orient="vertical", command=self.lv_tree.yview)
+        self.lv_tree.configure(yscrollcommand=sb.set)
+        self.lv_tree.pack(side="left", fill="both", expand=True)
+        self.lv_tree.bind("<Button-1>", self._on_lv_tree_click)
+        sb.pack(side="right", fill="y")
+
+        opts = ttk.LabelFrame(mid, text="Apply Status & Sandwich Policy", style="Card.TLabelframe")
+        opts.grid(row=0, column=1, rowspan=2, sticky="nsew", pady=6)
+        opts.columnconfigure(1, weight=1)
+
+        ttk.Label(opts, text="Status:", style="Card.TLabel").grid(row=0, column=0, sticky="w", padx=10, pady=8)
+        st_cb = ttk.Combobox(opts, textvariable=self.lv_status_var, values=ALL_STATUS_CODES, state="readonly", width=14)
+        st_cb.grid(row=0, column=1, sticky="w", padx=8)
+        st_cb.bind("<<ComboboxSelected>>", self._on_lv_status_change)
+
+        my_frm = ttk.Frame(opts, style="Card.TFrame")
+        my_frm.grid(row=1, column=1, sticky="w", padx=8, pady=6)
+        ttk.Label(opts, text="Month / Year:", style="Card.TLabel").grid(row=1, column=0, sticky="w", padx=10, pady=6)
+        ttk.Label(my_frm, text="Mo (1-12):", style="Card.TLabel").pack(side="left")
+        ttk.Entry(my_frm, textvariable=self.lv_mo_var, width=5).pack(side="left", padx=(4, 10))
+        ttk.Label(my_frm, text="Year:", style="Card.TLabel").pack(side="left")
+        ttk.Entry(my_frm, textvariable=self.lv_yr_var, width=7).pack(side="left", padx=4)
+
+        ttk.Label(opts, text="Day(s) (e.g. 5,8-10):", style="Card.TLabel").grid(row=2, column=0, sticky="w", padx=10, pady=8)
+        ttk.Entry(opts, textvariable=self.lv_days_var).grid(row=2, column=1, sticky="ew", padx=8)
+
+        ttk.Label(opts, text="Comment:", style="Card.TLabel").grid(row=3, column=0, sticky="w", padx=10, pady=8)
+        ttk.Entry(opts, textvariable=self.lv_comment_var).grid(row=3, column=1, sticky="ew", padx=8)
+
+        self.lv_apply_btn = ttk.Button(
+            opts, text="Apply to Selected Employee(s)", style="Primary.TButton", command=self._run_apply_leave,
+        )
+        self.lv_apply_btn.grid(row=4, column=0, columnspan=2, pady=(16, 10))
+
+        ttk.Separator(opts, orient="horizontal").grid(row=5, column=0, columnspan=2, sticky="ew", padx=10, pady=8)
+
+        bulk_lv_frm = ttk.Frame(opts, style="Card.TFrame")
+        bulk_lv_frm.grid(row=6, column=0, columnspan=2, sticky="ew", padx=10, pady=(4, 10))
+        ttk.Label(
+            bulk_lv_frm,
+            text="Bulk Leave / WFH / Override via Excel:",
+            style="Muted.TLabel",
+        ).pack(anchor="w", pady=(0, 6))
+        bulk_lv_btns = ttk.Frame(bulk_lv_frm, style="Card.TFrame")
+        bulk_lv_btns.pack(fill="x")
+        ttk.Button(
+            bulk_lv_btns, text="Download Format (.xlsx)", style="Secondary.TButton",
+            command=self._download_bulk_leave_template,
+        ).pack(side="left", padx=(0, 8))
+        self.lv_bulk_btn = ttk.Button(
+            bulk_lv_btns, text="Bulk Upload (.xlsx)", style="Primary.TButton",
+            command=self._run_bulk_leave_upload,
+        )
+        self.lv_bulk_btn.pack(side="left")
+
+    def _on_lv_status_change(self, _evt=None) -> None:
+        st = self.lv_status_var.get()
+        if st == "L":
+            self.lv_comment_var.set("EFSR Approved Leave")
+        elif st == "WFH":
+            self.lv_comment_var.set("Mail Received with Approval")
+        elif st == "CIN":
+            self.lv_comment_var.set("In / Out Punch Missing")
+
+    def _pick_lv_file(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Select Attendance File",
+            filetypes=[("Excel files", "*.xlsx *.xlsm"), ("All files", "*.*")],
+        )
+        if path:
+            self.lv_file_var.set(path)
+            self._load_lv_employees()
+
+    def _load_lv_employees(self) -> None:
+        path = self.lv_file_var.get().strip()
+        if not path or not os.path.exists(path):
+            messagebox.showwarning("Missing File", "Select a valid .xlsx/.xlsm attendance file.")
+            return
+        try:
+            self.sheet_employees = load_sheet_employees_multi(path)
+            self.lv_checked_rows.clear()
+            self._filter_lv_employees()
+            self._log(f"Loaded {len(self.sheet_employees)} employees from {Path(path).name}.")
+        except Exception as exc:
+            messagebox.showerror("Error", str(exc))
+
+    def _schedule_lv_filter(self) -> None:
+        if self._lv_search_after is not None:
+            self.after_cancel(self._lv_search_after)
+        self._lv_search_after = self.after(120, self._filter_lv_employees)
+
+    def _filter_lv_employees(self) -> None:
+        self._lv_search_after = None
+        term = self.lv_search_var.get().strip().lower().split()
+        for item in self.lv_tree.get_children():
+            self.lv_tree.delete(item)
+        self.filtered_sheet_employees = []
+        for sh_title, row, emp_id, name, dept, comp in self.sheet_employees:
+            hay = f"{emp_id} {name} {dept} {comp} {sh_title}".lower()
+            if all(w in hay for w in term):
+                self.filtered_sheet_employees.append((sh_title, row, emp_id, name, dept, comp))
+                iid = f"{sh_title}::{row}"
+                chk = CHECK_ON if iid in self.lv_checked_rows else CHECK_OFF
+                self.lv_tree.insert("", "end", iid=iid, values=(chk, emp_id, name, dept))
+        self._update_lv_sel_label()
+
+    def _on_lv_tree_click(self, event) -> str | None:
+        region = self.lv_tree.identify("region", event.x, event.y)
+        if region == "heading" and self.lv_tree.identify_column(event.x) == "#1":
+            items = self.lv_tree.get_children()
+            all_on = items and all(i in self.lv_checked_rows for i in items)
+            self._toggle_all_lv(not all_on)
+            return "break"
+        iid = self.lv_tree.identify_row(event.y)
+        if not iid:
+            return None
+        vals = list(self.lv_tree.item(iid, "values"))
+        if iid in self.lv_checked_rows:
+            self.lv_checked_rows.remove(iid)
+            vals[0] = CHECK_OFF
+        else:
+            self.lv_checked_rows.add(iid)
+            vals[0] = CHECK_ON
+        self.lv_tree.item(iid, values=vals)
+        self._update_lv_sel_label()
+        return "break"
+
+    def _toggle_all_lv(self, state: bool) -> None:
+        for iid in self.lv_tree.get_children():
+            vals = list(self.lv_tree.item(iid, "values"))
+            if state:
+                self.lv_checked_rows.add(iid)
+                vals[0] = CHECK_ON
+            else:
+                self.lv_checked_rows.discard(iid)
+                vals[0] = CHECK_OFF
+            self.lv_tree.item(iid, values=vals)
+        self._update_lv_sel_label()
+
+    def _update_lv_sel_label(self) -> None:
+        self.lv_sel_lbl.configure(text=f"Checked: {len(self.lv_checked_rows)}")
+        items = self.lv_tree.get_children()
+        all_on = bool(items) and all(i in self.lv_checked_rows for i in items)
+        self.lv_tree.heading("sel", text=CHECK_ON if all_on else CHECK_OFF)
+
+    def _run_apply_leave(self) -> None:
+        path = self.lv_file_var.get().strip()
+        if not path or not os.path.exists(path):
+            messagebox.showwarning("Missing File", "Select a valid attendance file.")
+            return
+        if not self.lv_checked_rows:
+            messagebox.showwarning("No Selection", "Check one or more employees from the list.")
+            return
+        days_str = self.lv_days_var.get().strip()
+        if not days_str:
+            messagebox.showwarning("Missing Days", "Enter day(s), e.g. 5 or 5-10,15.")
+            return
+        try:
+            mo = int(self.lv_mo_var.get().strip())
+            yr = int(self.lv_yr_var.get().strip())
+            if not (1 <= mo <= 12) or yr < 2000:
+                raise ValueError
+        except ValueError:
+            messagebox.showwarning("Invalid Date", "Enter valid Month (1-12) and Year (e.g. 2026).")
+            return
+        rows: list[tuple[str, int]] = []
+        for iid in sorted(self.lv_checked_rows):
+            sh_title, r_str = iid.split("::", 1)
+            rows.append((sh_title, int(r_str)))
+        st = self.lv_status_var.get().strip()
+        cmt = self.lv_comment_var.get().strip()
+
+        self.lv_apply_btn.configure(state="disabled")
+        self._set_busy(True, f"Applying {st} to {len(rows)} employee(s)...")
+
+        def worker() -> None:
+            try:
+                res = apply_leave_or_override(
+                    path, rows, st, days_str, cmt, self.policy, log_cb=self._log, month=mo, year=yr
+                )
+                self.after(
+                    0,
+                    lambda: messagebox.showinfo(
+                        "Updated",
+                        f"Updated {res['updated_cells']} cell(s) across {res['employees']} employee(s) to {st}.\n"
+                        f"Sandwich policy re-evaluated.\nBackup: {res['backup_path']}",
+                    ),
+                )
+            except Exception as exc:
+                self._log(f"ERROR: {exc}")
+                self.after(0, lambda: messagebox.showerror("Error", str(exc)))
+            finally:
+                self._set_busy(False, "Ready")
+                self.after(0, lambda: self.lv_apply_btn.configure(state="normal"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+
+
+
+
+    def _download_bulk_leave_template(self) -> None:
+        try:
+            mo = int(self.lv_mo_var.get().strip())
+            yr = int(self.lv_yr_var.get().strip())
+        except ValueError:
+            today = dt_mod.date.today()
+            mo, yr = today.month, today.year
+        path = filedialog.asksaveasfilename(
+            title="Save Bulk Leave / Override Template",
+            initialfile="Bulk_Leave_Override_Template.xlsx",
+            defaultextension=".xlsx",
+            filetypes=[("Excel Workbook", "*.xlsx")],
+        )
+        if not path:
+            return
+        try:
+            download_bulk_leave_template(path, default_mo=mo, default_yr=yr, policy=self.policy)
+            self._log(f"Saved bulk leave template: {path}")
+            if messagebox.askyesno("Template Saved", f"Template saved to:\n{path}\n\nOpen it now?"):
+                self._open_path(path, folder_only=False)
+        except Exception as exc:
+            self._log(f"ERROR: {exc}")
+            messagebox.showerror("Error", str(exc))
+
+    def _run_bulk_leave_upload(self) -> None:
+        sheet_path = self.lv_file_var.get().strip()
+        if not sheet_path or not os.path.exists(sheet_path):
+            messagebox.showwarning("Missing Attendance File", "Please select the Attendance File at the top of Tab 4 first.")
+            return
+        try:
+            mo = int(self.lv_mo_var.get().strip())
+            yr = int(self.lv_yr_var.get().strip())
+            if not (1 <= mo <= 12) or yr < 2000:
+                raise ValueError
+        except ValueError:
+            messagebox.showwarning("Invalid Date", "Enter valid default Month (1-12) and Year (e.g. 2026).")
+            return
+        bulk_path = filedialog.askopenfilename(
+            title="Select Filled Bulk Leave / Override File (.xlsx)",
+            filetypes=[("Excel files", "*.xlsx"), ("All files", "*.*")],
+        )
+        if not bulk_path:
+            return
+        if not messagebox.askyesno(
+            "Confirm Bulk Leave Upload",
+            f"Apply bulk Leave / WFH / Overrides from:\n{Path(bulk_path).name}\n\n"
+            f"Target Attendance File:\n{sheet_path}\n(Creates _backup automatically)",
+        ):
+            return
+
+        self.lv_bulk_btn.configure(state="disabled")
+        self._set_busy(True, "Processing bulk Leave / Override file...")
+
+        def worker() -> None:
+            try:
+                res = process_bulk_leave_file(
+                    bulk_path, sheet_path, self.policy, mo, yr, log_cb=self._log
+                )
+                errs = res["errors"]
+                msg = (
+                    f"Bulk Leave / Override Complete:\n"
+                    f"Updated {res['updated_cells']} cell(s) across {res['employees']} employee(s).\n"
+                    f"Sandwich policy re-evaluated.\nBackup: {res['backup_path']}"
+                )
+                if errs:
+                    preview = "\n".join(errs[:8])
+                    if len(errs) > 8:
+                        preview += f"\n... and {len(errs) - 8} more"
+                    msg += f"\n\nWarnings / Skipped ({len(errs)}):\n{preview}"
+                self.after(0, lambda: messagebox.showinfo("Bulk Leave Upload Result", msg))
+            except Exception as exc:
+                self._log(f"ERROR: {exc}")
+                self.after(0, lambda: messagebox.showerror("Error", str(exc)))
+            finally:
+                self._set_busy(False, "Ready")
+                self.after(0, lambda: self.lv_bulk_btn.configure(state="normal"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+
+
+
+
+    # ------------------------------------------------------------------
+    # Tab 5: Employee & LEFT Manager
+    # ------------------------------------------------------------------
+    def _build_left_manager_tab(self) -> None:
+        tab = ttk.Frame(self.nb, style="Card.TFrame")
+        self.nb.add(tab, text="5. Employees & LEFT")
+
+        wrap = ttk.Frame(tab, style="Card.TFrame", padding=14)
+        wrap.pack(fill="both", expand=True)
+
+        self.mst_search_var = tk.StringVar()
+        self.mst_sheet_var = tk.StringVar()
+
+        top = ttk.Frame(wrap, style="Card.TFrame")
+        top.pack(fill="x", pady=(0, 8))
+        ttk.Label(top, text="Search (ID / Name / Dept):", style="Card.TLabel").pack(side="left")
+        ttk.Entry(top, textvariable=self.mst_search_var, width=28).pack(side="left", padx=8)
+        self.mst_search_var.trace_add("write", lambda *_: self._schedule_mst_filter())
+        self.mst_sel_lbl = ttk.Label(top, text="Checked: 0", style="Muted.TLabel")
+        self.mst_sel_lbl.pack(side="left", padx=(4, 6))
+        ttk.Button(top, text="Clear", style="Secondary.TButton", command=lambda: self._toggle_all_mst(False)).pack(side="left", padx=2)
+        ttk.Button(top, text="+ Add New Employee", style="Primary.TButton", command=self._open_add_employee_dialog).pack(side="right")
+        ttk.Button(top, text="Edit Selected", style="Secondary.TButton", command=self._open_edit_employee_dialog).pack(side="right", padx=(0, 6))
+
+        cols = ("sel", "id", "name", "dept", "comp", "region", "email", "status")
+        tree_frm = ttk.Frame(wrap, style="Card.TFrame")
+        tree_frm.pack(fill="both", expand=True, pady=4)
+        self.mst_tree = ttk.Treeview(
+            tree_frm, columns=cols, show="headings", selectmode="browse", style="Modern.Treeview",
+        )
+        for col, title, w, anc, stc in (
+            ("sel", CHECK_OFF, 36, "center", False),
+            ("id", "Emp ID", 76, "w", False),
+            ("name", "Name", 190, "w", True),
+            ("dept", "Department", 130, "w", True),
+            ("comp", "Company", 78, "w", False),
+            ("region", "Region", 100, "w", False),
+            ("email", "E-mail", 180, "w", True),
+            ("status", "Status", 115, "w", False),
+        ):
+            self.mst_tree.heading(col, text=title)
+            self.mst_tree.column(col, width=w, anchor=anc, stretch=stc)
+
+        self.mst_tree.tag_configure("odd", background="#F8FAFC")
+        self.mst_tree.tag_configure("even", background="#FFFFFF")
+        self.mst_tree.tag_configure("left_row", foreground="#B91C1C")
+
+        sb = ttk.Scrollbar(tree_frm, orient="vertical", command=self.mst_tree.yview)
+        self.mst_tree.configure(yscrollcommand=sb.set)
+        self.mst_tree.pack(side="left", fill="both", expand=True)
+        self.mst_tree.bind("<Button-1>", self._on_mst_tree_click)
+        self.mst_tree.bind("<Double-1>", lambda _e: self._open_edit_employee_dialog())
+        sb.pack(side="right", fill="y")
+
+        bot = ttk.Frame(wrap, style="Card.TFrame")
+        bot.pack(fill="x", pady=(8, 0))
+        bot.columnconfigure(1, weight=1)
+        ttk.Label(bot, text="Attendance Sheet (optional for Add/Edit/LEFT/Bulk):", style="Card.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Entry(bot, textvariable=self.mst_sheet_var).grid(row=0, column=1, sticky="ew", padx=8)
+        ttk.Button(bot, text="Browse...", style="Secondary.TButton", command=self._pick_mst_sheet).grid(row=0, column=2, padx=(0, 6))
+        ttk.Button(bot, text="Mark Selected LEFT", style="Danger.TButton", command=self._run_mark_left).grid(row=0, column=3, padx=3)
+        ttk.Button(bot, text="Undo Custom LEFT", style="Secondary.TButton", command=self._run_undo_left).grid(row=0, column=4, padx=3)
+
+        bulk_frm = ttk.Frame(wrap, style="Card.TFrame")
+        bulk_frm.pack(fill="x", pady=(8, 0))
+        ttk.Label(bulk_frm, text="Bulk Operations (Add / Update / Left via Excel):", style="Muted.TLabel").pack(side="left")
+        ttk.Button(
+            bulk_frm, text="Bulk Upload (.xlsx)", style="Primary.TButton", command=self._run_bulk_upload,
+        ).pack(side="right", padx=(6, 0))
+        ttk.Button(
+            bulk_frm, text="Download Bulk Template (.xlsx)", style="Secondary.TButton", command=self._download_bulk_template,
+        ).pack(side="right")
+        ttk.Button(
+            bulk_frm, text="Download Master & LEFT (.xlsx)", style="Secondary.TButton", command=self._download_master_and_left,
+        ).pack(side="right", padx=(0, 6))
+
+        self._refresh_master_tree()
+
+    def _open_add_employee_dialog(self) -> None:
+        dlg = tk.Toplevel(self)
+        dlg.title("Add New Employee")
+        dlg.configure(bg=BG_CARD)
+        self._setup_modal_dialog(dlg)
+
+        v_id = tk.StringVar()
+        v_mis = tk.StringVar()
+        v_dept = tk.StringVar()
+        v_essl = tk.StringVar()
+        v_region = tk.StringVar()
+        v_email = tk.StringVar()
+        v_comp = tk.StringVar(value="KIAM")
+        v_type = tk.StringVar(value="ESSL")
+        sheet_path = self.mst_sheet_var.get().strip()
+        v_add_sheet = tk.BooleanVar(value=bool(sheet_path))
+
+        frm = ttk.Frame(dlg, style="Card.TFrame", padding=16)
+        frm.pack(fill="both", expand=True)
+        frm.columnconfigure(1, weight=1)
+
+        fields = [
+            ("Emp ID *:", v_id),
+            ("MIS Name *:", v_mis),
+            ("Department:", v_dept),
+            ("ESSL Name (optional):", v_essl),
+            ("Region:", v_region),
+            ("E-mail (optional):", v_email),
+        ]
+        for idx, (lbl, var) in enumerate(fields):
+            ttk.Label(frm, text=lbl, style="Card.TLabel").grid(row=idx, column=0, sticky="w", pady=5)
+            ttk.Entry(frm, textvariable=var).grid(row=idx, column=1, sticky="ew", padx=8, pady=5)
+
+        ttk.Label(frm, text="Company:", style="Card.TLabel").grid(row=6, column=0, sticky="w", pady=5)
+        ttk.Combobox(frm, textvariable=v_comp, values=["IESG", "IAM", "KIAM"], state="readonly").grid(
+            row=6, column=1, sticky="w", padx=8, pady=5
+        )
+        ttk.Label(frm, text="Type:", style="Card.TLabel").grid(row=7, column=0, sticky="w", pady=5)
+        ttk.Combobox(frm, textvariable=v_type, values=["ESSL", "EFSR", "ESSL+EFSR", "CMS", "RCP"], state="readonly").grid(
+            row=7, column=1, sticky="w", padx=8, pady=5
+        )
+
+        chk = ttk.Checkbutton(
+            frm,
+            text=f"Also add row to sheet: {Path(sheet_path).name}" if sheet_path else "Also add row to sheet (none selected)",
+            variable=v_add_sheet,
+            style="Card.TCheckbutton",
+            state="normal" if sheet_path else "disabled",
+        )
+        chk.grid(row=8, column=0, columnspan=2, sticky="w", pady=(10, 6))
+
+        def on_save() -> None:
+            eid = v_id.get().strip()
+            mis = v_mis.get().strip()
+            if not eid or not mis:
+                messagebox.showwarning("Required", "Emp ID and MIS Name are required.", parent=dlg)
+                return
+            if is_left_id(eid, self.policy):
+                if not messagebox.askyesno("LEFT Employee", f"ID {eid} is on the LEFT list. Add anyway?", parent=dlg):
+                    return
+                self.policy.custom_left_ids.pop(norm_id(eid), None)
+            try:
+                target_sheet = sheet_path if (v_add_sheet.get() and sheet_path) else None
+                res = add_employee_to_sheet(
+                    eid, mis, v_dept.get(), v_essl.get(), v_comp.get(), v_type.get(),
+                    self.policy, sheet_path=target_sheet, log_cb=self._log,
+                    region=v_region.get(),
+                )
+                em = v_email.get().strip()
+                if em:
+                    self.policy.emp_emails[norm_id(eid)] = em
+                save_config(self.policy)
+                self._refresh_master_tree()
+                self.stats_lbl.configure(text=self._stats_text())
+                msg = f"Saved {res['emp_id']} - {res['name']} to Master."
+                if res["new_row"]:
+                    msg += f"\nAdded at row {res['new_row']} on sheet."
+                messagebox.showinfo("Employee Added", msg, parent=dlg)
+                dlg.destroy()
+            except Exception as exc:
+                self._log(f"ERROR: {exc}")
+                messagebox.showerror("Error", str(exc), parent=dlg)
+
+        btns = ttk.Frame(frm, style="Card.TFrame")
+        btns.grid(row=8, column=0, columnspan=2, pady=(14, 4))
+        ttk.Button(btns, text="Add Employee", style="Primary.TButton", command=on_save).pack(side="left", padx=6)
+        ttk.Button(btns, text="Cancel", style="Secondary.TButton", command=dlg.destroy).pack(side="left", padx=6)
+
+        dlg.update_idletasks()
+        w = max(480, dlg.winfo_reqwidth() + 20)
+        h = dlg.winfo_reqheight() + 12
+        dlg.geometry(f"{w}x{h}")
+        dlg.minsize(w, h)
+
+    def _open_edit_employee_dialog(self) -> None:
+        if len(self.mst_checked_ids) >= 2:
+            self._open_bulk_edit_employees_dialog()
+            return
+        sel = self.mst_tree.selection()
+        if not sel:
+            if len(self.mst_checked_ids) == 1:
+                only_nid = next(iter(self.mst_checked_ids))
+                for iid in self.mst_tree.get_children():
+                    if norm_id(self.mst_tree.item(iid, "values")[1]) == only_nid:
+                        self.mst_tree.selection_set(iid)
+                        sel = (iid,)
+                        break
+            if not sel:
+                messagebox.showwarning("No Selection", "Select an employee row to edit (or check multiple rows to bulk-edit).")
+                return
+        vals = self.mst_tree.item(sel[0], "values")
+        eid = str(vals[1])
+        nid = norm_id(eid)
+        rec = merged_master(self.policy).get(nid)
+        if rec:
+            cur_mis, cur_dept, cur_essl, cur_raw, cur_type, cur_comp, cur_region = rec
+        else:
+            cur_raw = eid
+            cur_mis = str(vals[2])
+            cur_dept = "" if str(vals[3]) == "-" else str(vals[3])
+            cur_essl = cur_mis
+            cur_comp = "" if str(vals[4]) == "-" else str(vals[4])
+            cur_region = "" if str(vals[5]) == "-" else str(vals[5])
+            cur_type = "ESSL"
+
+        dlg = tk.Toplevel(self)
+        dlg.title(f"Edit Employee - {cur_raw}")
+        dlg.configure(bg=BG_CARD)
+        self._setup_modal_dialog(dlg)
+
+        v_id = tk.StringVar(value=cur_raw)
+        v_mis = tk.StringVar(value=cur_mis)
+        v_dept = tk.StringVar(value=cur_dept)
+        v_essl = tk.StringVar(value=cur_essl)
+        v_region = tk.StringVar(value=cur_region)
+        v_email = tk.StringVar(value=get_employee_email(cur_raw, self.policy))
+        v_comp = tk.StringVar(value=cur_comp or "KIAM")
+        v_type = tk.StringVar(value=cur_type or "ESSL")
+        sheet_path = self.mst_sheet_var.get().strip()
+        v_upd_sheet = tk.BooleanVar(value=bool(sheet_path))
+
+        frm = ttk.Frame(dlg, style="Card.TFrame", padding=16)
+        frm.pack(fill="both", expand=True)
+        frm.columnconfigure(1, weight=1)
+
+        ttk.Label(frm, text="Emp ID:", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=5)
+        ttk.Entry(frm, textvariable=v_id, state="readonly").grid(row=0, column=1, sticky="ew", padx=8, pady=5)
+
+        for idx, (lbl, var) in enumerate(
+            [("MIS Name *:", v_mis), ("Department:", v_dept), ("ESSL Name:", v_essl), ("Region:", v_region), ("E-mail:", v_email)], start=1
+        ):
+            ttk.Label(frm, text=lbl, style="Card.TLabel").grid(row=idx, column=0, sticky="w", pady=5)
+            ttk.Entry(frm, textvariable=var).grid(row=idx, column=1, sticky="ew", padx=8, pady=5)
+
+        ttk.Label(frm, text="Company:", style="Card.TLabel").grid(row=6, column=0, sticky="w", pady=5)
+        ttk.Combobox(frm, textvariable=v_comp, values=["IESG", "IAM", "KIAM"], state="readonly").grid(
+            row=6, column=1, sticky="w", padx=8, pady=5
+        )
+        ttk.Label(frm, text="Type:", style="Card.TLabel").grid(row=7, column=0, sticky="w", pady=5)
+        ttk.Combobox(frm, textvariable=v_type, values=["ESSL", "EFSR", "ESSL+EFSR", "CMS", "RCP"], state="readonly").grid(
+            row=7, column=1, sticky="w", padx=8, pady=5
+        )
+
+        chk = ttk.Checkbutton(
+            frm,
+            text=f"Also update row on sheet: {Path(sheet_path).name}" if sheet_path else "Also update row on sheet (none selected)",
+            variable=v_upd_sheet,
+            style="Card.TCheckbutton",
+            state="normal" if sheet_path else "disabled",
+        )
+        chk.grid(row=8, column=0, columnspan=2, sticky="w", pady=(10, 6))
+
+        def on_save() -> None:
+            mis = v_mis.get().strip()
+            if not mis:
+                messagebox.showwarning("Required", "MIS Name is required.", parent=dlg)
+                return
+            try:
+                target_sheet = sheet_path if (v_upd_sheet.get() and sheet_path) else None
+                res = update_employee_details(
+                    cur_raw, mis, v_dept.get(), v_essl.get(), v_comp.get(), v_type.get(),
+                    self.policy, sheet_path=target_sheet, log_cb=self._log,
+                    region=v_region.get(),
+                )
+                em = v_email.get().strip()
+                if em:
+                    self.policy.emp_emails[nid] = em
+                else:
+                    self.policy.emp_emails.pop(nid, None)
+                save_config(self.policy)
+                self._refresh_master_tree()
+                self.stats_lbl.configure(text=self._stats_text())
+                msg = f"Updated {res['emp_id']} - {res['name']} in Master."
+                if res["updated_rows"]:
+                    msg += f"\nUpdated {res['updated_rows']} row(s) on sheet."
+                messagebox.showinfo("Employee Updated", msg, parent=dlg)
+                dlg.destroy()
+            except Exception as exc:
+                self._log(f"ERROR: {exc}")
+                messagebox.showerror("Error", str(exc), parent=dlg)
+
+        btns = ttk.Frame(frm, style="Card.TFrame")
+        btns.grid(row=8, column=0, columnspan=2, pady=(14, 4))
+        ttk.Button(btns, text="Save Changes", style="Primary.TButton", command=on_save).pack(side="left", padx=6)
+        ttk.Button(btns, text="Cancel", style="Secondary.TButton", command=dlg.destroy).pack(side="left", padx=6)
+
+        dlg.update_idletasks()
+        w = max(480, dlg.winfo_reqwidth() + 20)
+        h = dlg.winfo_reqheight() + 12
+        dlg.geometry(f"{w}x{h}")
+        dlg.minsize(w, h)
+
+    def _open_bulk_edit_employees_dialog(self) -> None:
+        checked_nids = sorted(self.mst_checked_ids)
+        if not checked_nids:
+            return
+        dlg = tk.Toplevel(self)
+        dlg.title(f"Bulk Edit {len(checked_nids)} Checked Employee(s)")
+        dlg.configure(bg=BG_CARD)
+        self._setup_modal_dialog(dlg)
+
+        v_dept = tk.StringVar()
+        v_comp = tk.StringVar(value="(Keep Existing)")
+        v_type = tk.StringVar(value="(Keep Existing)")
+        v_email = tk.StringVar()
+        sheet_path = self.mst_sheet_var.get().strip()
+        v_upd_sheet = tk.BooleanVar(value=bool(sheet_path))
+
+        frm = ttk.Frame(dlg, style="Card.TFrame", padding=16)
+        frm.pack(fill="both", expand=True)
+        frm.columnconfigure(1, weight=1)
+
+        ttk.Label(
+            frm,
+            text=f"Updating {len(checked_nids)} checked employee(s). Leave a field blank / Keep Existing to leave it unchanged.",
+            style="Muted.TLabel",
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
+
+        ttk.Label(frm, text="Department:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=5)
+        ttk.Entry(frm, textvariable=v_dept).grid(row=1, column=1, sticky="ew", padx=8, pady=5)
+
+        ttk.Label(frm, text="Company:", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=5)
+        ttk.Combobox(frm, textvariable=v_comp, values=["(Keep Existing)", "IESG", "IAM", "KIAM"], state="readonly").grid(
+            row=2, column=1, sticky="w", padx=8, pady=5
+        )
+
+        ttk.Label(frm, text="Type:", style="Card.TLabel").grid(row=3, column=0, sticky="w", pady=5)
+        ttk.Combobox(frm, textvariable=v_type, values=["(Keep Existing)", "ESSL", "EFSR", "ESSL+EFSR", "CMS", "RCP"], state="readonly").grid(
+            row=3, column=1, sticky="w", padx=8, pady=5
+        )
+
+        ttk.Label(frm, text="E-mail or @domain:", style="Card.TLabel").grid(row=4, column=0, sticky="w", pady=5)
+        ttk.Entry(frm, textvariable=v_email).grid(row=4, column=1, sticky="ew", padx=8, pady=5)
+        ttk.Label(
+            frm,
+            text="Tip: Enter '@company.com' to auto-set first.last@company.com, or a specific email.",
+            style="Muted.TLabel",
+        ).grid(row=5, column=1, sticky="w", padx=8, pady=(0, 6))
+
+        chk = ttk.Checkbutton(
+            frm,
+            text=f"Also update rows on sheet: {Path(sheet_path).name}" if sheet_path else "Also update rows on sheet (none selected)",
+            variable=v_upd_sheet,
+            style="Card.TCheckbutton",
+            state="normal" if sheet_path else "disabled",
+        )
+        chk.grid(row=6, column=0, columnspan=2, sticky="w", pady=(6, 6))
+
+        def on_apply() -> None:
+            new_dept = v_dept.get().strip()
+            new_comp = "" if v_comp.get() == "(Keep Existing)" else v_comp.get().strip()
+            new_type = "" if v_type.get() == "(Keep Existing)" else v_type.get().strip()
+            new_email = v_email.get().strip()
+            if not any((new_dept, new_comp, new_type, new_email)):
+                messagebox.showwarning("Nothing to Update", "Specify at least one field to update.", parent=dlg)
+                return
+
+            mst = merged_master(self.policy)
+            target_sheet = sheet_path if (v_upd_sheet.get() and sheet_path) else None
+            updated_cnt = 0
+            for nid in checked_nids:
+                rec = mst.get(nid)
+                if not rec:
+                    continue
+                cur_mis, cur_dept, cur_essl, cur_raw, cur_type, cur_comp = rec
+                fin_dept = new_dept or cur_dept
+                fin_comp = new_comp or cur_comp
+                fin_type = new_type or cur_type
+                if new_dept or new_comp or new_type:
+                    update_employee_details(
+                        cur_raw, cur_mis, fin_dept, cur_essl, fin_comp, fin_type,
+                        self.policy, sheet_path=target_sheet, log_cb=None,
+                    )
+                if new_email:
+                    if new_email.startswith("@"):
+                        parts = [p for p in (cur_mis or cur_essl).lower().split() if p.isalnum()]
+                        local = ".".join(parts[:2]) if len(parts) >= 2 else (parts[0] if parts else nid)
+                        self.policy.emp_emails[nid] = f"{local}{new_email}"
+                    else:
+                        self.policy.emp_emails[nid] = new_email
+                updated_cnt += 1
+
+            save_config(self.policy)
+            self._refresh_master_tree()
+            self.stats_lbl.configure(text=self._stats_text())
+            self._log(f"Bulk-updated {updated_cnt} checked employee(s).")
+            messagebox.showinfo("Bulk Update Complete", f"Updated {updated_cnt} employee(s).", parent=dlg)
+            dlg.destroy()
+
+        btns = ttk.Frame(frm, style="Card.TFrame")
+        btns.grid(row=7, column=0, columnspan=2, pady=(12, 4))
+        ttk.Button(btns, text=f"Update {len(checked_nids)} Employee(s)", style="Primary.TButton", command=on_apply).pack(side="left", padx=6)
+        ttk.Button(btns, text="Cancel", style="Secondary.TButton", command=dlg.destroy).pack(side="left", padx=6)
+
+        dlg.update_idletasks()
+        w = max(540, dlg.winfo_reqwidth() + 20)
+        h = dlg.winfo_reqheight() + 14
+        dlg.geometry(f"{w}x{h}")
+        dlg.minsize(w, h)
+
+    def _pick_mst_sheet(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Select Attendance Sheet (Optional)",
+            filetypes=[("Excel files", "*.xlsx *.xlsm"), ("All files", "*.*")],
+        )
+        if path:
+            self.mst_sheet_var.set(path)
+
+    def _schedule_mst_filter(self) -> None:
+        if self._mst_search_after is not None:
+            self.after_cancel(self._mst_search_after)
+        self._mst_search_after = self.after(120, self._refresh_master_tree)
+
+    def _refresh_master_tree(self) -> None:
+        self._mst_search_after = None
+        for item in self.mst_tree.get_children():
+            self.mst_tree.delete(item)
+        term = self.mst_search_var.get().strip().lower().split()
+
+        rows: list[tuple[str, str, str, str, str, str, str]] = []
+        seen: set[str] = set()
+        for nid, rec in merged_master(self.policy).items():
+            seen.add(nid)
+            name = rec[0] or rec[2]
+            essl_nm = rec[2] or ""
+            dept, comp, reg = rec[1], rec[5], rec[6]
+            if nid in LEFT_DATA:
+                st = "LEFT (Built-in)"
+            elif nid in self.policy.custom_left_ids:
+                st = "LEFT (Custom)"
+            elif nid in self.policy.exclude_ids:
+                st = "Excluded"
+            elif nid in self.policy.custom_master:
+                from master_data import MASTER_DATA
+                st = "Active (Updated)" if nid in MASTER_DATA else "Active (Custom)"
+            else:
+                st = "Active"
+            rows.append((rec[3], name, dept, comp, reg, st, essl_nm))
+
+        for nid, name in LEFT_DATA.items():
+            if nid not in seen:
+                seen.add(nid)
+                rows.append((nid, name, "-", "-", "-", "LEFT (Built-in)", ""))
+        for nid, name in self.policy.custom_left_ids.items():
+            if nid not in seen:
+                seen.add(nid)
+                rows.append((nid, name, "-", "-", "-", "LEFT (Custom)", ""))
+
+        row_idx = 0
+        for eid, name, dept, comp, reg, st, essl_nm in rows:
+            em = get_employee_email(eid, self.policy)
+            hay = f"{eid} {name} {essl_nm} {dept} {comp} {reg} {em} {st}".lower()
+            if all(w in hay for w in term):
+                tags = ["odd" if row_idx % 2 else "even"]
+                if "LEFT" in st:
+                    tags.append("left_row")
+                nid_row = norm_id(eid)
+                chk = CHECK_ON if nid_row in self.mst_checked_ids else CHECK_OFF
+                self.mst_tree.insert("", "end", values=(chk, eid, name, dept, comp, reg, em, st), tags=tuple(tags))
+                row_idx += 1
+        self._update_mst_sel_label()
+
+    def _on_mst_tree_click(self, event) -> str | None:
+        region = self.mst_tree.identify("region", event.x, event.y)
+        if region == "heading" and self.mst_tree.identify_column(event.x) == "#1":
+            items = self.mst_tree.get_children()
+            all_on = items and all(self.mst_tree.item(i, "values")[0] == CHECK_ON for i in items)
+            self._toggle_all_mst(not all_on)
+            return "break"
+        iid = self.mst_tree.identify_row(event.y)
+        if not iid:
+            return None
+        if self.mst_tree.identify_column(event.x) == "#1":
+            vals = list(self.mst_tree.item(iid, "values"))
+            nid_row = norm_id(vals[1])
+            if nid_row in self.mst_checked_ids:
+                self.mst_checked_ids.discard(nid_row)
+                vals[0] = CHECK_OFF
+            else:
+                self.mst_checked_ids.add(nid_row)
+                vals[0] = CHECK_ON
+            self.mst_tree.item(iid, values=vals)
+            self.mst_tree.selection_set(iid)
+            self._update_mst_sel_label()
+            return "break"
+        return None
+
+    def _toggle_all_mst(self, state: bool) -> None:
+        for iid in self.mst_tree.get_children():
+            vals = list(self.mst_tree.item(iid, "values"))
+            nid_row = norm_id(vals[1])
+            if state:
+                self.mst_checked_ids.add(nid_row)
+                vals[0] = CHECK_ON
+            else:
+                self.mst_checked_ids.discard(nid_row)
+                vals[0] = CHECK_OFF
+            self.mst_tree.item(iid, values=vals)
+        self._update_mst_sel_label()
+
+    def _update_mst_sel_label(self) -> None:
+        self.mst_sel_lbl.configure(text=f"Checked: {len(self.mst_checked_ids)}")
+        items = self.mst_tree.get_children()
+        all_on = bool(items) and all(self.mst_tree.item(i, "values")[0] == CHECK_ON for i in items)
+        self.mst_tree.heading("sel", text=CHECK_ON if all_on else CHECK_OFF)
+
+    def _get_mst_target_items(self) -> list[tuple[str, str]]:
+        items: list[tuple[str, str]] = []
+        for iid in self.mst_tree.get_children():
+            vals = self.mst_tree.item(iid, "values")
+            if vals[0] == CHECK_ON:
+                items.append((str(vals[1]), str(vals[2])))
+        if not items:
+            sel = self.mst_tree.selection()
+            for iid in sel:
+                vals = self.mst_tree.item(iid, "values")
+                items.append((str(vals[1]), str(vals[2])))
+        return items
+
+    def _run_mark_left(self) -> None:
+        items = self._get_mst_target_items()
+        if not items:
+            messagebox.showwarning("No Selection", "Check one or more employees to mark LEFT.")
+            return
+        sheet = self.mst_sheet_var.get().strip() or None
+        if not messagebox.askyesno(
+            "Confirm LEFT",
+            f"Mark {len(items)} employee(s) as LEFT?"
+            + (f"\n\nTheir rows will also be deleted from:\n{sheet}" if sheet else ""),
+        ):
+            return
+        try:
+            res = mark_employees_left(items, self.policy, sheet_path=sheet, log_cb=self._log)
+            save_config(self.policy)
+            self.mst_checked_ids.clear()
+            self._refresh_master_tree()
+            self.stats_lbl.configure(text=self._stats_text())
+            messagebox.showinfo(
+                "Done",
+                f"Marked {res['marked']} employee(s) as LEFT.\nRows removed from sheet: {res['removed_rows']}",
+            )
+        except Exception as exc:
+            self._log(f"ERROR: {exc}")
+            messagebox.showerror("Error", str(exc))
+
+    def _run_undo_left(self) -> None:
+        items = self._get_mst_target_items()
+        if not items:
+            return
+        removed = 0
+        for eid, _ in items:
+            nid = norm_id(eid)
+            if nid in self.policy.custom_left_ids:
+                del self.policy.custom_left_ids[nid]
+                removed += 1
+        if removed == 0:
+            messagebox.showinfo("Info", "Only 'LEFT (Custom)' entries can be undone from the GUI.")
+            return
+        save_config(self.policy)
+        self.mst_checked_ids.clear()
+        self._refresh_master_tree()
+        self.stats_lbl.configure(text=self._stats_text())
+        self._log(f"Removed {removed} custom LEFT entry(s).")
+
+    def _download_bulk_template(self) -> None:
+        path = filedialog.asksaveasfilename(
+            title="Save Bulk Employee Template",
+            initialfile="Bulk_Employee_Template.xlsx",
+            defaultextension=".xlsx",
+            filetypes=[("Excel Workbook", "*.xlsx")],
+        )
+        if not path:
+            return
+        try:
+            download_bulk_employee_template(path)
+            self._log(f"Saved bulk template: {path}")
+            if messagebox.askyesno("Template Saved", f"Template saved to:\n{path}\n\nOpen it now?"):
+                self._open_path(path, folder_only=False)
+        except Exception as exc:
+            self._log(f"ERROR: {exc}")
+            messagebox.showerror("Error", str(exc))
+
+    def _download_master_and_left(self) -> None:
+        path = filedialog.asksaveasfilename(
+            title="Save Master & LEFT List",
+            initialfile="Master_and_LEFT_Employees.xlsx",
+            defaultextension=".xlsx",
+            filetypes=[("Excel Workbook", "*.xlsx")],
+        )
+        if not path:
+            return
+        try:
+            res = export_master_and_left(path, self.policy)
+            self._log(f"Exported Master ({res['master_count']}) & LEFT ({res['left_count']}) to: {path}")
+            if messagebox.askyesno(
+                "Export Complete",
+                f"Exported {res['master_count']} Master employee(s) and {res['left_count']} LEFT employee(s) "
+                f"(separate sheets).\n\nSaved to:\n{path}\n\nOpen it now?",
+            ):
+                self._open_path(path, folder_only=False)
+        except Exception as exc:
+            self._log(f"ERROR: {exc}")
+            messagebox.showerror("Error", str(exc))
+
+    def _run_bulk_upload(self) -> None:
+        bulk_path = filedialog.askopenfilename(
+            title="Select Filled Bulk Employee File (.xlsx)",
+            filetypes=[("Excel files", "*.xlsx"), ("All files", "*.*")],
+        )
+        if not bulk_path:
+            return
+        sheet_path = self.mst_sheet_var.get().strip() or None
+        confirm_msg = f"Process bulk ADD / UPDATE / LEFT from:\n{Path(bulk_path).name}"
+        if sheet_path:
+            confirm_msg += f"\n\nAlso update attendance sheet:\n{sheet_path}"
+        else:
+            confirm_msg += "\n\n(No attendance sheet selected — updating Master / LEFT only.)"
+        if not messagebox.askyesno("Confirm Bulk Upload", confirm_msg):
+            return
+        self._set_busy(True, "Processing bulk employee file...")
+
+        def worker() -> None:
+            try:
+                res = process_bulk_employee_file(bulk_path, self.policy, sheet_path=sheet_path, log_cb=self._log)
+                save_config(self.policy)
+                self.after(0, self._refresh_master_tree)
+                self.after(0, lambda: self.stats_lbl.configure(text=self._stats_text()))
+                errs = res["errors"]
+                msg = (
+                    f"Bulk Upload Complete:\n"
+                    f"  Master Added: {res['added']}  |  Master Updated: {res['updated']}  |  Marked LEFT: {res['left_marked']}\n"
+                    f"  Sheet Added: {res['sheet_added']}  |  Sheet Updated: {res['sheet_updated']}  |  Sheet Removed: {res['sheet_removed']}"
+                )
+                if errs:
+                    preview = "\n".join(errs[:8])
+                    if len(errs) > 8:
+                        preview += f"\n... and {len(errs) - 8} more"
+                    msg += f"\n\nWarnings / Skipped ({len(errs)}):\n{preview}"
+                self.after(0, lambda: messagebox.showinfo("Bulk Upload Result", msg))
+            except Exception as exc:
+                self._log(f"ERROR: {exc}")
+                self.after(0, lambda: messagebox.showerror("Error", str(exc)))
+            finally:
+                self._set_busy(False, "Ready")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ------------------------------------------------------------------
+    # Tab 6: Send Attendance Alert Emails (Outlook / SMTP)
+    # ------------------------------------------------------------------
+    def _build_mail_tab(self) -> None:
+        tab = ttk.Frame(self.nb, style="Card.TFrame")
+        self.nb.add(tab, text="6. Send Mail")
+
+        wrap = ttk.Frame(tab, style="Card.TFrame", padding=14)
+        wrap.pack(fill="both", expand=True)
+
+        self.mail_sheet_var = tk.StringVar()
+        self.mail_day_from_var = tk.StringVar(value="1")
+        self.mail_day_to_var = tk.StringVar(value="31")
+        self.mail_month_label = "Current Month"
+        self.mail_scan_rows: list[dict[str, object]] = []
+
+        ms = self.policy.mail_settings
+        self.mail_mode_var = tk.StringVar(value=str(ms.get("mode", "outlook")))
+        self.mail_cc_var = tk.StringVar(value=str(ms.get("cc_emails", "")))
+        self.mail_subj_var = tk.StringVar(
+            value=str(ms.get("subject_tpl", "Attendance Alert ({month_year}) - {summary}"))
+        )
+        self.mail_body_tpl = str(
+            ms.get(
+                "body_tpl",
+                "Dear {name} ({emp_id}),\n\n"
+                "Please find your attendance alert summary for {month_year}:\n"
+                "Summary: {summary}\n\n"
+                "Dates:\n{details}\n\n"
+                "Please regularize / revert if any correction is required.\n\n"
+                "Regards,\nHR / Attendance Team",
+            )
+        )
+
+        top = ttk.Frame(wrap, style="Card.TFrame")
+        top.pack(fill="x", pady=(0, 6))
+        top.columnconfigure(1, weight=1)
+        ttk.Label(top, text="Attendance File:", style="Card.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Entry(top, textvariable=self.mail_sheet_var).grid(row=0, column=1, sticky="ew", padx=8)
+        ttk.Button(top, text="Browse...", style="Secondary.TButton", command=self._pick_mail_sheet).grid(row=0, column=2, padx=(0, 4))
+        ttk.Button(top, text="Scan File", style="Secondary.TButton", command=self._scan_mail_register).grid(row=0, column=3, padx=(0, 4))
+        ttk.Button(top, text="Import Register(s) to DB...", style="Secondary.TButton", command=self._import_registers_to_db).grid(row=0, column=4)
+
+        db_row = ttk.Frame(wrap, style="Card.TFrame")
+        db_row.pack(fill="x", pady=(0, 6))
+        db_row.columnconfigure(1, weight=1)
+        avail = list_available_months()
+        default_months = ", ".join(f"{m:02d}/{y}" for y, m in avail[:3])
+        self.mail_months_var = tk.StringVar(value=default_months)
+        self.mail_attach_proof_var = tk.BooleanVar(value=bool(ms.get("attach_proof", True)))
+        ttk.Label(db_row, text="DB Months (MM/YYYY):", style="Card.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Entry(db_row, textvariable=self.mail_months_var).grid(row=0, column=1, sticky="ew", padx=8)
+        ttk.Button(db_row, text="Pick Months...", style="Secondary.TButton", command=self._pick_db_months_dialog).grid(row=0, column=2, padx=(0, 4))
+        ttk.Button(db_row, text="Scan DB Proofs", style="Primary.TButton", command=self._scan_mail_db).grid(row=0, column=3, padx=(0, 8))
+        ttk.Checkbutton(
+            db_row, text="Attach Excel Proof (.xlsx)", variable=self.mail_attach_proof_var, style="Card.TCheckbutton"
+        ).grid(row=0, column=4, sticky="w")
+
+        flt = ttk.Frame(wrap, style="Card.TFrame")
+        flt.pack(fill="x", pady=(0, 6))
+        ttk.Label(flt, text="Statuses:", style="Card.TLabel").pack(side="left")
+        self.mail_status_vars: dict[str, tk.BooleanVar] = {}
+        for code in ("LM", "EG", "A", "HD", "CIN", "LWP"):
+            v = tk.BooleanVar(value=(code in ("LM", "EG")))
+            self.mail_status_vars[code] = v
+            ttk.Checkbutton(flt, text=code, variable=v, style="Card.TCheckbutton").pack(side="left", padx=4)
+        ttk.Label(flt, text="Extra:", style="Card.TLabel").pack(side="left", padx=(8, 2))
+        self.mail_extra_status_var = tk.StringVar()
+        ttk.Entry(flt, textvariable=self.mail_extra_status_var, width=10).pack(side="left", padx=(0, 8))
+        ttk.Label(flt, text="Days:", style="Card.TLabel").pack(side="left")
+        ttk.Entry(flt, textvariable=self.mail_day_from_var, width=4).pack(side="left", padx=2)
+        ttk.Label(flt, text="to", style="Card.TLabel").pack(side="left")
+        ttk.Entry(flt, textvariable=self.mail_day_to_var, width=4).pack(side="left", padx=2)
+        ttk.Label(flt, text="Search:", style="Card.TLabel").pack(side="left", padx=(10, 4))
+        self.mail_search_var = tk.StringVar()
+        ttk.Entry(flt, textvariable=self.mail_search_var, width=20).pack(side="left", padx=(0, 6))
+        self.mail_search_var.trace_add("write", lambda *_: self._schedule_mail_filter())
+        ttk.Button(flt, text="Edit Selected E-mail", style="Secondary.TButton", command=self._edit_mail_recipient_email).pack(side="right")
+
+        cols = ("sel", "id", "name", "dept", "email", "issues")
+        tree_frm = ttk.Frame(wrap, style="Card.TFrame")
+        tree_frm.pack(fill="both", expand=True, pady=4)
+        self.mail_tree = ttk.Treeview(
+            tree_frm, columns=cols, show="headings", selectmode="browse", style="Modern.Treeview",
+        )
+        for col, title, w, anc, stc in (
+            ("sel", CHECK_OFF, 36, "center", False),
+            ("id", "Emp ID", 72, "w", False),
+            ("name", "Name", 180, "w", True),
+            ("dept", "Department", 130, "w", True),
+            ("email", "E-mail", 190, "w", True),
+            ("issues", "Matched Issues", 190, "w", True),
+        ):
+            self.mail_tree.heading(col, text=title)
+            self.mail_tree.column(col, width=w, anchor=anc, stretch=stc)
+
+        sb = ttk.Scrollbar(tree_frm, orient="vertical", command=self.mail_tree.yview)
+        self.mail_tree.configure(yscrollcommand=sb.set)
+        self.mail_tree.pack(side="left", fill="both", expand=True)
+        self.mail_tree.bind("<Button-1>", lambda e: self._on_check_tree_click(e, self.mail_tree))
+        self.mail_tree.bind("<Double-1>", lambda _e: self._edit_mail_recipient_email())
+        sb.pack(side="right", fill="y")
+
+        bot = ttk.Frame(wrap, style="Card.TFrame")
+        bot.pack(fill="x", pady=(6, 0))
+        bot.columnconfigure(3, weight=1)
+        ttk.Label(bot, text="Send Via:", style="Card.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Radiobutton(bot, text="Outlook", variable=self.mail_mode_var, value="outlook").grid(row=0, column=1, sticky="w", padx=4)
+        ttk.Radiobutton(bot, text="SMTP", variable=self.mail_mode_var, value="smtp").grid(row=0, column=2, sticky="w", padx=4)
+        ttk.Label(bot, text="CC:", style="Card.TLabel").grid(row=0, column=3, sticky="e", padx=(8, 4))
+        ttk.Entry(bot, textvariable=self.mail_cc_var, width=28).grid(row=0, column=4, sticky="ew", padx=(0, 6))
+        ttk.Button(bot, text="SMTP Settings...", style="Secondary.TButton", command=self._open_smtp_settings_dialog).grid(row=0, column=5, padx=2)
+        ttk.Button(bot, text="Template / Preview...", style="Secondary.TButton", command=self._open_mail_template_dialog).grid(row=0, column=6, padx=2)
+
+        bot2 = ttk.Frame(wrap, style="Card.TFrame")
+        bot2.pack(fill="x", pady=(6, 0))
+        bot2.columnconfigure(1, weight=1)
+        ttk.Label(bot2, text="Subject:", style="Card.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Entry(bot2, textvariable=self.mail_subj_var).grid(row=0, column=1, sticky="ew", padx=8)
+        self.mail_send_btn = ttk.Button(bot2, text="Send Selected Emails", style="Primary.TButton", command=self._send_selected_emails)
+        self.mail_send_btn.grid(row=0, column=2)
+
+        body_frm = ttk.Frame(wrap, style="Card.TFrame")
+        body_frm.pack(fill="x", pady=(6, 0))
+        body_hdr = ttk.Frame(body_frm, style="Card.TFrame")
+        body_hdr.pack(fill="x")
+        ttk.Label(
+            body_hdr,
+            text="Mail Body Draft (placeholders: {name}, {emp_id}, {dept}, {month_year}, {summary}, {details}):",
+            style="Muted.TLabel",
+        ).pack(side="left")
+        self.mail_body_box = scrolledtext.ScrolledText(body_frm, height=4, font=("Segoe UI", 9), bg="#FAFBFD")
+        self.mail_body_box.pack(fill="x", pady=(2, 0))
+        self.mail_body_box.insert("1.0", self.mail_body_tpl)
+
+    def _pick_mail_sheet(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Select Attendance Register (.xlsx / .xlsm)",
+            filetypes=[("Excel files", "*.xlsx *.xlsm"), ("All files", "*.*")],
+        )
+        if path:
+            self.mail_sheet_var.set(path)
+
+    def _import_registers_to_db(self) -> None:
+        paths = filedialog.askopenfilenames(
+            title="Select Attendance Register(s) to Import into DB",
+            filetypes=[("Excel files", "*.xlsx *.xlsm"), ("All files", "*.*")],
+        )
+        if not paths:
+            return
+        total_rec = 0
+        imported_months: list[str] = []
+        for p in paths:
+            try:
+                res = import_register_to_db(p, log_cb=self._log)
+                total_rec += int(res["records"])
+                imported_months.append(f"{int(res['month']):02d}/{res['year']}")
+            except Exception as exc:
+                self._log(f"ERROR importing {Path(p).name}: {exc}")
+                messagebox.showerror("Import Error", f"{Path(p).name}:\n{exc}")
+        avail = list_available_months()
+        if avail and not self.mail_months_var.get().strip():
+            self.mail_months_var.set(", ".join(f"{m:02d}/{y}" for y, m in avail[:3]))
+        if imported_months:
+            messagebox.showinfo(
+                "DB Import Complete",
+                f"Imported {total_rec} record(s) for: {', '.join(imported_months)}",
+            )
+
+    def _pick_db_months_dialog(self) -> None:
+        avail = list_available_months()
+        if not avail:
+            messagebox.showinfo("No DB Data", "No months stored in the attendance DB yet.\nGenerate/Update an attendance file or click 'Import Register(s) to DB...'.")
+            return
+        cur_set: set[tuple[int, int]] = set()
+        try:
+            cur_set = set(parse_months_input(self.mail_months_var.get()))
+        except ValueError:
+            cur_set = set()
+
+        dlg = tk.Toplevel(self)
+        dlg.title("Select Months from Attendance DB")
+        dlg.configure(bg=BG_CARD)
+        self._setup_modal_dialog(dlg)
+        frm = ttk.Frame(dlg, style="Card.TFrame", padding=14)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text="Select months to include in email proofs:", style="Card.TLabel").pack(anchor="w", pady=(0, 8))
+        vars_list: list[tuple[tuple[int, int], tk.BooleanVar]] = []
+        for yr, mo in avail:
+            lbl = f"{dt_mod.date(yr, mo, 1):%B %Y} ({mo:02d}/{yr})"
+            v = tk.BooleanVar(value=((yr, mo) in cur_set))
+            vars_list.append(((yr, mo), v))
+            ttk.Checkbutton(frm, text=lbl, variable=v, style="Card.TCheckbutton").pack(anchor="w", pady=2)
+
+        def on_ok() -> None:
+            chosen = [ym for ym, v in vars_list if v.get()]
+            self.mail_months_var.set(", ".join(f"{m:02d}/{y}" for y, m in chosen))
+            dlg.destroy()
+
+        btns = ttk.Frame(frm, style="Card.TFrame")
+        btns.pack(pady=(10, 0))
+        ttk.Button(btns, text="Apply", style="Primary.TButton", command=on_ok).pack(side="left", padx=4)
+        ttk.Button(btns, text="Cancel", style="Secondary.TButton", command=dlg.destroy).pack(side="left", padx=4)
+
+    def _scan_mail_db(self) -> None:
+        try:
+            months = parse_months_input(self.mail_months_var.get())
+        except ValueError as exc:
+            messagebox.showwarning("Invalid Months", str(exc))
+            return
+        if not months:
+            messagebox.showwarning("No Months", "Enter months (e.g. 10/2026, 11/2026) or click 'Pick Months...'.")
+            return
+        wanted = [code for code, var in self.mail_status_vars.items() if var.get()]
+        extra = [x.strip().upper() for x in self.mail_extra_status_var.get().split(",") if x.strip()]
+        wanted.extend(extra)
+        if not wanted:
+            messagebox.showwarning("No Statuses", "Select at least one status (e.g. LM, EG, A).")
+            return
+        try:
+            d_from = int(self.mail_day_from_var.get().strip() or "1")
+            d_to = int(self.mail_day_to_var.get().strip() or "31")
+        except ValueError:
+            messagebox.showwarning("Invalid Days", "Enter valid numeric day range (1..31).")
+            return
+        try:
+            res = query_db_for_emails(months, self.policy, wanted, day_from=d_from, day_to=d_to)
+            self.mail_month_label = str(res["month_label"])
+            self.mail_scan_rows = list(res["rows"])
+            self._populate_mail_tree()
+            self._log(f"DB Scan: {len(self.mail_scan_rows)} employee(s) with {', '.join(wanted)} for {self.mail_month_label}.")
+        except Exception as exc:
+            self._log(f"ERROR: {exc}")
+            messagebox.showerror("DB Scan Error", str(exc))
+
+    def _schedule_mail_filter(self) -> None:
+        if self._mail_search_after is not None:
+            self.after_cancel(self._mail_search_after)
+        self._mail_search_after = self.after(120, self._populate_mail_tree)
+
+    def _populate_mail_tree(self) -> None:
+        self._mail_search_after = None
+        checked_ids: set[str] = set()
+        for item in self.mail_tree.get_children():
+            vals = self.mail_tree.item(item, "values")
+            if vals and vals[0] == CHECK_ON:
+                checked_ids.add(str(vals[1]))
+            self.mail_tree.delete(item)
+        self.mail_tree.heading("sel", text=CHECK_OFF)
+        term = self.mail_search_var.get().strip().lower().split()
+        for row in self.mail_scan_rows:
+            hay = f"{row.get('emp_id', '')} {row.get('name', '')} {row.get('dept', '')} {row.get('company', '')} {row.get('email', '')}".lower()
+            if all(w in hay for w in term):
+                chk = CHECK_ON if str(row["emp_id"]) in checked_ids else CHECK_OFF
+                self.mail_tree.insert(
+                    "", "end",
+                    values=(chk, row["emp_id"], row["name"], row["dept"], row["email"], row["summary"]),
+                )
+
+    def _scan_mail_register(self) -> None:
+        path = self.mail_sheet_var.get().strip()
+        if not path or not os.path.exists(path):
+            messagebox.showwarning("Missing File", "Please select an Attendance Register file first.")
+            return
+        wanted = [code for code, var in self.mail_status_vars.items() if var.get()]
+        extra = [x.strip().upper() for x in self.mail_extra_status_var.get().split(",") if x.strip()]
+        wanted.extend(extra)
+        if not wanted:
+            messagebox.showwarning("No Statuses", "Select at least one status (e.g. LM, EG, A).")
+            return
+        try:
+            d_from = int(self.mail_day_from_var.get().strip() or "1")
+            d_to = int(self.mail_day_to_var.get().strip() or "31")
+        except ValueError:
+            messagebox.showwarning("Invalid Days", "Enter valid numeric day range (1..31).")
+            return
+        try:
+            res = scan_attendance_for_emails(path, self.policy, wanted, day_from=d_from, day_to=d_to)
+            self.mail_month_label = str(res["month_label"])
+            self.mail_scan_rows = list(res["rows"])
+            self._populate_mail_tree()
+            self._log(f"Scanned {len(self.mail_scan_rows)} employee(s) with {', '.join(wanted)} in {self.mail_month_label}.")
+        except Exception as exc:
+            self._log(f"ERROR: {exc}")
+            messagebox.showerror("Scan Error", str(exc))
+
+    def _edit_mail_recipient_email(self) -> None:
+        sel = self.mail_tree.selection()
+        if not sel:
+            messagebox.showwarning("No Selection", "Select a row to edit its E-mail.")
+            return
+        iid = sel[0]
+        vals = list(self.mail_tree.item(iid, "values"))
+        eid = str(vals[1])
+        nm = str(vals[2])
+        cur_em = str(vals[4])
+
+        dlg = tk.Toplevel(self)
+        dlg.title(f"Edit E-mail - {eid}")
+        dlg.configure(bg=BG_CARD)
+        self._setup_modal_dialog(dlg)
+        v_em = tk.StringVar(value=cur_em)
+        frm = ttk.Frame(dlg, style="Card.TFrame", padding=14)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text=f"{eid} - {nm}", style="Card.TLabel").pack(anchor="w", pady=(0, 6))
+        ent = ttk.Entry(frm, textvariable=v_em, width=40)
+        ent.pack(fill="x", pady=4)
+        ent.focus_set()
+
+        def on_ok() -> None:
+            new_em = v_em.get().strip()
+            nid = norm_id(eid)
+            if new_em:
+                self.policy.emp_emails[nid] = new_em
+            else:
+                self.policy.emp_emails.pop(nid, None)
+            save_config(self.policy)
+            vals[4] = new_em
+            if new_em:
+                vals[0] = CHECK_ON
+            self.mail_tree.item(iid, values=vals)
+            for r in self.mail_scan_rows:
+                if str(r["emp_id"]) == eid:
+                    r["email"] = new_em
+            self._refresh_master_tree()
+            dlg.destroy()
+
+        btns = ttk.Frame(frm, style="Card.TFrame")
+        btns.pack(pady=(10, 0))
+        ttk.Button(btns, text="Save E-mail", style="Primary.TButton", command=on_ok).pack(side="left", padx=4)
+        ttk.Button(btns, text="Cancel", style="Secondary.TButton", command=dlg.destroy).pack(side="left", padx=4)
+
+    def _open_smtp_settings_dialog(self) -> None:
+        dlg = tk.Toplevel(self)
+        dlg.title("SMTP Server Settings")
+        dlg.configure(bg=BG_CARD)
+        self._setup_modal_dialog(dlg)
+        ms = self.policy.mail_settings
+        v_host = tk.StringVar(value=str(ms.get("host", "smtp.office365.com")))
+        v_port = tk.StringVar(value=str(ms.get("port", "587")))
+        v_user = tk.StringVar(value=str(ms.get("user", "")))
+        v_pass = tk.StringVar(value=str(ms.get("password", "")))
+        v_from = tk.StringVar(value=str(ms.get("from_email", "")))
+        v_tls = tk.BooleanVar(value=bool(ms.get("use_tls", True)))
+
+        frm = ttk.Frame(dlg, style="Card.TFrame", padding=14)
+        frm.pack(fill="both", expand=True)
+        frm.columnconfigure(1, weight=1)
+        for idx, (lbl, var, show) in enumerate([
+            ("SMTP Host:", v_host, ""),
+            ("Port (587/465):", v_port, ""),
+            ("Username / Email:", v_user, ""),
+            ("Password / App Pass:", v_pass, "*"),
+            ("From Email (optional):", v_from, ""),
+        ]):
+            ttk.Label(frm, text=lbl, style="Card.TLabel").grid(row=idx, column=0, sticky="w", pady=4)
+            ttk.Entry(frm, textvariable=var, width=32, show=show).grid(row=idx, column=1, sticky="ew", padx=8, pady=4)
+        ttk.Checkbutton(frm, text="Use STARTTLS", variable=v_tls, style="Card.TCheckbutton").grid(row=5, column=1, sticky="w", padx=8, pady=4)
+
+        def on_save() -> None:
+            try:
+                port_i = int(v_port.get().strip() or "587")
+            except ValueError:
+                messagebox.showwarning("Invalid Port", "Port must be a number.", parent=dlg)
+                return
+            self.policy.mail_settings.update({
+                "host": v_host.get().strip(),
+                "port": port_i,
+                "user": v_user.get().strip(),
+                "password": v_pass.get(),
+                "from_email": v_from.get().strip(),
+                "use_tls": bool(v_tls.get()),
+            })
+            save_config(self.policy)
+            self._log("Saved SMTP settings.")
+            dlg.destroy()
+
+        btns = ttk.Frame(frm, style="Card.TFrame")
+        btns.grid(row=6, column=0, columnspan=2, pady=(10, 0))
+        ttk.Button(btns, text="Save", style="Primary.TButton", command=on_save).pack(side="left", padx=4)
+        ttk.Button(btns, text="Cancel", style="Secondary.TButton", command=dlg.destroy).pack(side="left", padx=4)
+
+    def _open_mail_template_dialog(self) -> None:
+        dlg = tk.Toplevel(self)
+        dlg.title("Email Body Template & Preview")
+        dlg.configure(bg=BG_CARD)
+        self._setup_modal_dialog(dlg)
+        frm = ttk.Frame(dlg, style="Card.TFrame", padding=14)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(
+            frm,
+            text="Placeholders: {name}, {emp_id}, {dept}, {month_year}, {summary}, {details}",
+            style="Muted.TLabel",
+        ).pack(anchor="w", pady=(0, 6))
+        txt = scrolledtext.ScrolledText(frm, width=64, height=14, font=("Consolas", 9))
+        txt.pack(fill="both", expand=True)
+        txt.insert("1.0", self.mail_body_box.get("1.0", "end-1c"))
+
+        def on_save() -> None:
+            self.mail_body_tpl = txt.get("1.0", "end-1c")
+            self.mail_body_box.delete("1.0", "end")
+            self.mail_body_box.insert("1.0", self.mail_body_tpl)
+            self.policy.mail_settings["body_tpl"] = self.mail_body_tpl
+            save_config(self.policy)
+            dlg.destroy()
+
+        btns = ttk.Frame(frm, style="Card.TFrame")
+        btns.pack(pady=(8, 0))
+        ttk.Button(btns, text="Save Template", style="Primary.TButton", command=on_save).pack(side="left", padx=4)
+        ttk.Button(btns, text="Cancel", style="Secondary.TButton", command=dlg.destroy).pack(side="left", padx=4)
+
+    def _send_selected_emails(self) -> None:
+        checked_ids = {str(v) for v in self._checked_tree_values(self.mail_tree, col_idx=1)}
+        if not checked_ids:
+            messagebox.showwarning("No Selection", "Check one or more employees to send emails.")
+            return
+        recs = [
+            {
+                "emp_id": str(r["emp_id"]),
+                "name": str(r["name"]),
+                "dept": str(r["dept"]),
+                "email": str(r["email"]),
+                "summary": str(r["summary"]),
+                "details": str(r["details"]),
+                "proof_rows": r.get("proof_rows", []),
+            }
+            for r in self.mail_scan_rows
+            if str(r["emp_id"]) in checked_ids
+        ]
+        mode = self.mail_mode_var.get().strip().lower()
+        cc_s = self.mail_cc_var.get().strip()
+        subj = self.mail_subj_var.get().strip()
+        body = self.mail_body_box.get("1.0", "end-1c")
+        self.mail_body_tpl = body
+        attach_proof = bool(self.mail_attach_proof_var.get())
+        self.policy.mail_settings["mode"] = mode
+        self.policy.mail_settings["cc_emails"] = cc_s
+        self.policy.mail_settings["subject_tpl"] = subj
+        self.policy.mail_settings["body_tpl"] = body
+        self.policy.mail_settings["attach_proof"] = attach_proof
+        save_config(self.policy)
+
+        missing_em = [f"{r['emp_id']} ({r['name']})" for r in recs if not r["email"].strip()]
+        if missing_em:
+            messagebox.showwarning(
+                "Missing E-mail",
+                "The following checked employee(s) have no E-mail address:\n\n"
+                + "\n".join(missing_em[:10])
+                + (f"\n... and {len(missing_em) - 10} more" if len(missing_em) > 10 else "")
+                + "\n\nDouble-click a row to add their E-mail or uncheck them.",
+            )
+            return
+
+        if not self._confirm_mail_recipients_dialog(recs, mode, cc_s, subj, body):
+            return
+
+        self.mail_send_btn.configure(state="disabled")
+        self._set_busy(True, f"Sending {len(recs)} email(s)...")
+
+        def worker() -> None:
+            try:
+                res = send_attendance_emails(
+                    recs,
+                    self.mail_month_label,
+                    subj,
+                    body,
+                    mode=mode,
+                    smtp_cfg=self.policy.mail_settings,
+                    cc_emails=cc_s,
+                    attach_proof_excel=attach_proof,
+                    log_cb=self._log,
+                )
+                errs = res["errors"]
+                msg = f"Emails sent: {res['sent']}\nErrors: {len(errs)}"
+                if errs:
+                    msg += "\n\n" + "\n".join(errs[:6])
+                self.after(0, lambda: messagebox.showinfo("Mail Result", msg))
+            except Exception as exc:
+                self._log(f"ERROR: {exc}")
+                self.after(0, lambda: messagebox.showerror("Mail Error", str(exc)))
+            finally:
+                self._set_busy(False, "Ready")
+                self.after(0, lambda: self.mail_send_btn.configure(state="normal"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+
+    def _confirm_mail_recipients_dialog(
+        self,
+        recs: list[dict[str, str]],
+        mode: str,
+        cc_s: str,
+        subj: str,
+        body_tpl: str,
+    ) -> bool:
+        """Show a confirmation dialog listing all recipients before sending any mail."""
+        dlg = tk.Toplevel(self)
+        dlg.title(f"Confirm Recipients ({len(recs)} employee(s))")
+        dlg.configure(bg=BG_CARD)
+        self._setup_modal_dialog(dlg)
+
+        confirmed = {"ok": False}
+        frm = ttk.Frame(dlg, style="Card.TFrame", padding=14)
+        frm.pack(fill="both", expand=True)
+
+        ttk.Label(
+            frm,
+            text=f"Please confirm the {len(recs)} employee(s) who will receive an email via {mode.upper()}:",
+            style="Card.TLabel",
+            font=("Segoe UI", 10, "bold"),
+        ).pack(anchor="w", pady=(0, 6))
+
+        info_txt = f"Subject: {subj}" + (f"   |   CC: {cc_s}" if cc_s else "")
+        ttk.Label(frm, text=info_txt, style="Muted.TLabel").pack(anchor="w", pady=(0, 8))
+
+        cols = ("id", "name", "email", "issues")
+        tree_frm = ttk.Frame(frm, style="Card.TFrame")
+        tree_frm.pack(fill="both", expand=True, pady=(0, 8))
+        tv = ttk.Treeview(tree_frm, columns=cols, show="headings", height=min(10, max(4, len(recs))), style="Modern.Treeview")
+        for col, title, w in (
+            ("id", "Emp ID", 75),
+            ("name", "Employee Name", 180),
+            ("email", "E-mail", 210),
+            ("issues", "Matched Issues", 160),
+        ):
+            tv.heading(col, text=title)
+            tv.column(col, width=w, anchor="w")
+        for r in recs:
+            tv.insert("", "end", values=(r["emp_id"], r["name"], r["email"], r["summary"]))
+        sb = ttk.Scrollbar(tree_frm, orient="vertical", command=tv.yview)
+        tv.configure(yscrollcommand=sb.set)
+        tv.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        sample = recs[0]
+        try:
+            sample_body = body_tpl.format(
+                name=sample["name"],
+                emp_id=sample["emp_id"],
+                dept=sample["dept"],
+                month_year=self.mail_month_label,
+                summary=sample["summary"],
+                details=sample["details"],
+            )
+        except Exception:
+            sample_body = body_tpl
+        ttk.Label(frm, text=f"Sample Preview ({sample['name']}):", style="Muted.TLabel").pack(anchor="w")
+        prev = scrolledtext.ScrolledText(frm, height=6, font=("Consolas", 9), bg="#FAFBFD")
+        prev.pack(fill="x", pady=(2, 10))
+        prev.insert("1.0", sample_body)
+        prev.configure(state="disabled")
+
+        def on_confirm() -> None:
+            confirmed["ok"] = True
+            dlg.destroy()
+
+        btns = ttk.Frame(frm, style="Card.TFrame")
+        btns.pack(fill="x")
+        ttk.Button(btns, text=f"Confirm & Send ({len(recs)})", style="Primary.TButton", command=on_confirm).pack(side="right", padx=(6, 0))
+        ttk.Button(btns, text="Cancel", style="Secondary.TButton", command=dlg.destroy).pack(side="right")
+
+        dlg.update_idletasks()
+        w = max(680, dlg.winfo_reqwidth() + 20)
+        h = max(460, dlg.winfo_reqheight() + 16)
+        dlg.geometry(f"{w}x{h}")
+        self.wait_window(dlg)
+        return confirmed["ok"]
+
+    # ------------------------------------------------------------------
+    # Tab 7: Deviations & Completion Tracker
+    # ------------------------------------------------------------------
+    def _build_deviations_tab(self) -> None:
+        tab = ttk.Frame(self.nb, style="Card.TFrame")
+        self.nb.add(tab, text="7. Deviations")
+
+        wrap = ttk.Frame(tab, style="Card.TFrame", padding=14)
+        wrap.pack(fill="both", expand=True)
+
+        avail = list_available_months()
+        if avail:
+            def_mo = f"{avail[0][1]:02d}/{avail[0][0]}"
+        else:
+            today = dt_mod.date.today()
+            def_mo = f"{today.month:02d}/{today.year}"
+
+        self.dev_month_var = tk.StringVar(value=def_mo)
+        self.dev_comp_var = tk.StringVar(value="ALL")
+        self.dev_filter_var = tk.StringVar(value="All")
+        self.dev_search_var = tk.StringVar()
+
+        top = ttk.Frame(wrap, style="Card.TFrame")
+        top.pack(fill="x", pady=(0, 6))
+        ttk.Label(top, text="Month (MM/YYYY):", style="Card.TLabel").pack(side="left")
+        ttk.Entry(top, textvariable=self.dev_month_var, width=9).pack(side="left", padx=(4, 4))
+        ttk.Button(top, text="Load", style="Primary.TButton", command=self._refresh_deviations_tree).pack(side="left", padx=2)
+        ttk.Button(top, text="Sync from DB", style="Secondary.TButton", command=self._sync_deviations_from_db).pack(side="left", padx=4)
+        ttk.Label(top, text="Company:", style="Card.TLabel").pack(side="left", padx=(6, 3))
+        comp_cb = ttk.Combobox(top, textvariable=self.dev_comp_var, values=["ALL", "IESG", "IAM", "KIAM"], state="readonly", width=7)
+        comp_cb.pack(side="left")
+        comp_cb.bind("<<ComboboxSelected>>", lambda _e: self._refresh_deviations_tree())
+        ttk.Label(top, text="Status:", style="Card.TLabel").pack(side="left", padx=(6, 3))
+        cb = ttk.Combobox(top, textvariable=self.dev_filter_var, values=["All", "Pending", "Complete"], state="readonly", width=9)
+        cb.pack(side="left")
+        cb.bind("<<ComboboxSelected>>", lambda _e: self._refresh_deviations_tree())
+        ttk.Label(top, text="Search:", style="Card.TLabel").pack(side="left", padx=(6, 3))
+        ttk.Entry(top, textvariable=self.dev_search_var, width=14).pack(side="left")
+        self.dev_search_var.trace_add("write", lambda *_: self._refresh_deviations_tree())
+        ttk.Button(top, text="+ Mark Deviation", style="Primary.TButton", command=self._open_add_deviation_dialog).pack(side="right")
+
+        cols = ("sel", "dev_id", "emp_id", "name", "comp", "date", "status", "days", "comp_off", "note", "state", "completed_at")
+        tree_frm = ttk.Frame(wrap, style="Card.TFrame")
+        tree_frm.pack(fill="both", expand=True, pady=4)
+        tree_frm.rowconfigure(0, weight=1)
+        tree_frm.columnconfigure(0, weight=1)
+        self.dev_tree = ttk.Treeview(
+            tree_frm, columns=cols, show="headings", selectmode="browse", style="Modern.Treeview",
+        )
+        for col, title, w, anc, stc in (
+            ("sel", CHECK_OFF, 36, "center", False),
+            ("dev_id", "#", 42, "center", False),
+            ("emp_id", "Emp ID", 76, "w", False),
+            ("name", "Name", 170, "w", True),
+            ("comp", "Company", 84, "center", False),
+            ("date", "Date / Month", 115, "w", False),
+            ("status", "Code", 72, "center", False),
+            ("days", "Days", 58, "center", False),
+            ("comp_off", "Comp Off", 82, "center", False),
+            ("note", "Deviation Note", 210, "w", True),
+            ("state", "Completion", 96, "center", False),
+            ("completed_at", "Completed At", 145, "w", False),
+        ):
+            self.dev_tree.heading(col, text=title)
+            self.dev_tree.column(col, width=w, minwidth=w, anchor=anc, stretch=stc)
+
+        sb = ttk.Scrollbar(tree_frm, orient="vertical", command=self.dev_tree.yview)
+        sb_x = ttk.Scrollbar(tree_frm, orient="horizontal", command=self.dev_tree.xview)
+        self.dev_tree.configure(yscrollcommand=sb.set, xscrollcommand=sb_x.set)
+        self.dev_tree.grid(row=0, column=0, sticky="nsew")
+        sb.grid(row=0, column=1, sticky="ns")
+        sb_x.grid(row=1, column=0, sticky="ew")
+        self.dev_tree.bind("<Button-1>", lambda e: self._on_check_tree_click(e, self.dev_tree))
+        self.dev_tree.bind("<Double-1>", lambda _e: self._edit_deviation_note())
+
+        bot = ttk.Frame(wrap, style="Card.TFrame")
+        bot.pack(fill="x", pady=(6, 0))
+        ttk.Button(bot, text="Mark Complete", style="Primary.TButton", command=lambda: self._set_deviations_completion(True)).pack(side="left", padx=(0, 6))
+        ttk.Button(bot, text="Reopen (Pending)", style="Secondary.TButton", command=lambda: self._set_deviations_completion(False)).pack(side="left", padx=(0, 6))
+        ttk.Button(bot, text="Add / Edit Note", style="Secondary.TButton", command=self._edit_deviation_note).pack(side="left", padx=(0, 6))
+        ttk.Button(bot, text="Delete Checked", style="Danger.TButton", command=self._delete_checked_deviations).pack(side="left")
+        ttk.Button(bot, text="Export Deviations (.xlsx)", style="Secondary.TButton", command=self._export_deviations_excel).pack(side="right")
+
+        self._refresh_deviations_tree()
+
+    def _parse_dev_month(self) -> tuple[int, int] | None:
+        try:
+            parsed = parse_months_input(self.dev_month_var.get())
+        except ValueError as exc:
+            messagebox.showwarning("Invalid Month", str(exc))
+            return None
+        if not parsed:
+            messagebox.showwarning("Month Required", "Enter a month in MM/YYYY format (e.g. 12/2026).")
+            return None
+        return parsed[0]
+
+    def _refresh_deviations_tree(self) -> None:
+        try:
+            parsed = parse_months_input(self.dev_month_var.get())
+        except ValueError:
+            return
+        if not parsed:
+            return
+        yr, mo = parsed[0]
+        rows = list_deviations(
+            yr, mo,
+            completion_filter=self.dev_filter_var.get(),
+            company_filter=self.dev_comp_var.get(),
+        )
+        term = self.dev_search_var.get().strip().lower().split()
+
+        for item in self.dev_tree.get_children():
+            self.dev_tree.delete(item)
+        self.dev_tree.heading("sel", text=CHECK_OFF)
+
+        mst = merged_master(self.policy)
+        for r in rows:
+            comp_disp = str(r.get("company") or "").strip()
+            if not comp_disp:
+                rec_m = mst.get(norm_id(r["raw_emp_id"]))
+                comp_disp = rec_m[5] if rec_m else ""
+            hay = f"{r['raw_emp_id']} {r['emp_name']} {comp_disp} {r['att_date']} {r['status']} {r['note']} {r['completion_status']}".lower()
+            if all(w in hay for w in term):
+                dc = float(r.get("days_count", 1.0))
+                co = float(r.get("comp_off_days", 0.0))
+                self.dev_tree.insert(
+                    "", "end",
+                    values=(
+                        CHECK_OFF,
+                        r["id"],
+                        r["raw_emp_id"],
+                        r["emp_name"],
+                        comp_disp,
+                        r["att_date"],
+                        r["status"],
+                        f"{dc:g}" if dc > 0 else "-",
+                        f"{co:g}" if co > 0 else "-",
+                        r["note"],
+                        r["completion_status"],
+                        r["completed_at"],
+                    ),
+                )
+
+    def _sync_deviations_from_db(self) -> None:
+        ym = self._parse_dev_month()
+        if not ym:
+            return
+        yr, mo = ym
+        added = sync_deviations_from_attendance(yr, mo, ["LM", "EG", "A", "HD", "CIN", "LWP"])
+        self._refresh_deviations_tree()
+        self._log(f"Synced {added} new deviation(s) from Attendance DB for {mo:02d}/{yr}.")
+        messagebox.showinfo("Sync Complete", f"Added {added} new deviation(s) for {mo:02d}/{yr}.")
+
+    def _open_add_deviation_dialog(self) -> None:
+        ym = self._parse_dev_month()
+        if not ym:
+            return
+        yr, mo = ym
+        dlg = tk.Toplevel(self)
+        dlg.title(f"Mark Deviation ({mo:02d}/{yr})")
+        dlg.configure(bg=BG_CARD)
+        self._setup_modal_dialog(dlg)
+
+        mst = merged_master(self.policy)
+        emp_choices = sorted(f"{rec[3]} - {rec[0] or rec[2]}" for rec in mst.values())
+        v_emp = tk.StringVar()
+        v_days = tk.StringVar(value="1")
+        v_status = tk.StringVar(value="LM")
+        v_co_days_input = tk.StringVar(value="1")
+        v_co_type = tk.StringVar(value="CO")
+        v_co_allot = tk.StringVar(value="1.0")
+        days_in_mo = calendar.monthrange(yr, mo)[1]
+
+        frm = ttk.Frame(dlg, style="Card.TFrame", padding=14)
+        frm.pack(fill="both", expand=True)
+        frm.columnconfigure(1, weight=1)
+        ttk.Label(frm, text="Employee *:", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=4)
+        emp_ent = ttk.Entry(frm, textvariable=v_emp, width=38)
+        emp_ent.grid(row=0, column=1, sticky="ew", padx=8, pady=4)
+        emp_ent.focus_set()
+
+        lb_frm = ttk.Frame(frm, style="Card.TFrame")
+        lb_frm.grid(row=1, column=1, sticky="ew", padx=8, pady=(0, 6))
+        emp_lb = tk.Listbox(lb_frm, height=5, font=("Segoe UI", 9), exportselection=False)
+        emp_sb = ttk.Scrollbar(lb_frm, orient="vertical", command=emp_lb.yview)
+        emp_lb.configure(yscrollcommand=emp_sb.set)
+        emp_lb.pack(side="left", fill="both", expand=True)
+        emp_sb.pack(side="right", fill="y")
+
+        _suppress_trace = {"flag": False}
+
+        def refresh_emp_lb(*_args) -> None:
+            if _suppress_trace["flag"]:
+                return
+            tokens = v_emp.get().strip().lower().split()
+            emp_lb.delete(0, "end")
+            matches = [ch for ch in emp_choices if all(t in ch.lower() for t in tokens)] if tokens else emp_choices
+            for ch in matches:
+                emp_lb.insert("end", ch)
+
+        def pick_from_lb(_e=None) -> None:
+            sel = emp_lb.curselection()
+            if not sel:
+                return
+            chosen = emp_lb.get(sel[0])
+            _suppress_trace["flag"] = True
+            v_emp.set(chosen)
+            _suppress_trace["flag"] = False
+            emp_ent.icursor("end")
+
+        v_emp.trace_add("write", refresh_emp_lb)
+        emp_lb.bind("<<ListboxSelect>>", pick_from_lb)
+        emp_lb.bind("<Double-1>", pick_from_lb)
+        emp_ent.bind("<Down>", lambda _e: (emp_lb.focus_set(), emp_lb.selection_set(0)) if emp_lb.size() else None)
+        emp_lb.bind("<Return>", lambda _e: (pick_from_lb(), emp_ent.focus_set()))
+        refresh_emp_lb()
+
+        dev_nb = ttk.Notebook(frm)
+        dev_nb.grid(row=2, column=0, columnspan=2, sticky="nsew", pady=(4, 0))
+        frm.rowconfigure(2, weight=1)
+
+        # Tab 1: Deviation & Days
+        t_dev = ttk.Frame(dev_nb, style="Card.TFrame", padding=10)
+        dev_nb.add(t_dev, text="Deviation & Days")
+        t_dev.columnconfigure(1, weight=1)
+        ttk.Label(t_dev, text="Days (e.g. 5, 5-7):", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Entry(t_dev, textvariable=v_days, width=22).grid(row=0, column=1, sticky="w", padx=8, pady=4)
+        ttk.Label(t_dev, text="Status / Type:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Combobox(t_dev, textvariable=v_status, values=ALL_STATUS_CODES, width=14).grid(row=1, column=1, sticky="w", padx=8, pady=4)
+        ttk.Label(t_dev, text="Deviation Note *:", style="Card.TLabel").grid(row=2, column=0, sticky="nw", pady=4)
+        txt_dev = scrolledtext.ScrolledText(t_dev, width=40, height=4, font=("Segoe UI", 9))
+        txt_dev.grid(row=2, column=1, sticky="ew", padx=8, pady=4)
+
+        # Tab 2: Allot Comp Off
+        t_co = ttk.Frame(dev_nb, style="Card.TFrame", padding=10)
+        dev_nb.add(t_co, text="Allot Comp Off")
+        t_co.columnconfigure(1, weight=1)
+        ttk.Label(t_co, text="Worked Days (e.g. 13, 14):", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Entry(t_co, textvariable=v_co_days_input, width=22).grid(row=0, column=1, sticky="w", padx=8, pady=4)
+        ttk.Label(t_co, text="Comp Off Type:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Combobox(t_co, textvariable=v_co_type, values=["CO", "COHD"], state="readonly", width=12).grid(row=1, column=1, sticky="w", padx=8, pady=4)
+        ttk.Label(t_co, text="Comp Off Allotted (Days):", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=4)
+        ttk.Entry(t_co, textvariable=v_co_allot, width=12).grid(row=2, column=1, sticky="w", padx=8, pady=4)
+        ttk.Label(t_co, text="Reason / Note *:", style="Card.TLabel").grid(row=3, column=0, sticky="nw", pady=4)
+        txt_co = scrolledtext.ScrolledText(t_co, width=40, height=3, font=("Segoe UI", 9))
+        txt_co.grid(row=3, column=1, sticky="ew", padx=8, pady=4)
+
+        # Tab 3: Hold Salary
+        v_hold_month = tk.StringVar(value=f"{mo:02d}/{yr}")
+        v_hold_status = tk.StringVar(value="HOLD")
+        t_hs = ttk.Frame(dev_nb, style="Card.TFrame", padding=10)
+        dev_nb.add(t_hs, text="Hold Salary")
+        t_hs.columnconfigure(1, weight=1)
+        ttk.Label(t_hs, text="Hold Month (MM/YYYY):", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Entry(t_hs, textvariable=v_hold_month, width=14).grid(row=0, column=1, sticky="w", padx=8, pady=4)
+        ttk.Label(t_hs, text="Salary Status:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Combobox(t_hs, textvariable=v_hold_status, values=["HOLD", "RELEASED"], state="readonly", width=14).grid(row=1, column=1, sticky="w", padx=8, pady=4)
+        ttk.Label(t_hs, text="Reason / Note *:", style="Card.TLabel").grid(row=2, column=0, sticky="nw", pady=4)
+        txt_hs = scrolledtext.ScrolledText(t_hs, width=40, height=4, font=("Segoe UI", 9))
+        txt_hs.grid(row=2, column=1, sticky="ew", padx=8, pady=4)
+
+        def _parse_days_field(raw_d: str) -> tuple[str, float] | None:
+            s = raw_d.strip()
+            if not s:
+                messagebox.showwarning("Days Required", "Enter day(s) e.g. 5, 5-7, or YYYY-MM-DD.", parent=dlg)
+                return None
+            if len(s) == 10 and s[4] == "-" and s[7] == "-":
+                return s, 1.0
+            try:
+                days_list = parse_date_list(s, days_in_mo)
+                if len(days_list) == 1:
+                    return f"{yr:04d}-{mo:02d}-{days_list[0]:02d}", 1.0
+                return f"{mo:02d}/{yr}: {','.join(str(d) for d in days_list)}", float(len(days_list))
+            except Exception as exc:
+                messagebox.showwarning("Invalid Days", str(exc), parent=dlg)
+                return None
+
+        def on_save() -> None:
+            raw = v_emp.get().strip()
+            if not raw:
+                messagebox.showwarning("Required", "Select or enter an Employee.", parent=dlg)
+                return
+            if " - " not in raw and norm_id(raw) not in mst:
+                tokens = raw.lower().split()
+                matches = [ch for ch in emp_choices if all(t in ch.lower() for t in tokens)]
+                if len(matches) == 1:
+                    raw = matches[0]
+                    v_emp.set(raw)
+                elif len(matches) > 1:
+                    messagebox.showinfo("Multiple Matches", f"{len(matches)} employees match '{raw}'. Please click one in the list above.", parent=dlg)
+                    return
+                else:
+                    messagebox.showwarning("Not Found", f"No employee matches '{raw}'.", parent=dlg)
+                    return
+            eid = norm_id(raw.split(" - ", 1)[0].strip())
+            if not eid:
+                messagebox.showwarning("Required", "Select or enter an Employee.", parent=dlg)
+                return
+            rec = mst.get(eid)
+            raw_id = rec[3] if rec else eid
+            nm = (rec[0] or rec[2]) if rec else (raw.split(" - ", 1)[1].strip() if " - " in raw else "")
+            dept = rec[1] if rec else ""
+            comp = rec[5] if rec else ""
+
+            tab_idx = dev_nb.index(dev_nb.select())
+            if tab_idx == 0:
+                parsed_d = _parse_days_field(v_days.get())
+                if not parsed_d:
+                    return
+                att_date_str, d_cnt = parsed_d
+                st_code = v_status.get().strip() or "OTHER"
+                note = txt_dev.get("1.0", "end-1c").strip()
+                add_deviation(
+                    eid, raw_id, nm, dept, yr, mo, att_date_str, st_code, note,
+                    company=comp, days_count=d_cnt, comp_off_days=0.0,
+                )
+                self._log(f"Marked deviation ({d_cnt:g} day(s)) for {raw_id} ({nm}) [{att_date_str}].")
+            elif tab_idx == 1:
+                parsed_d = _parse_days_field(v_co_days_input.get())
+                if not parsed_d:
+                    return
+                att_date_str, d_cnt = parsed_d
+                try:
+                    co_val = float(v_co_allot.get().strip() or "0")
+                    if co_val <= 0:
+                        raise ValueError
+                except ValueError:
+                    messagebox.showwarning("Invalid Comp Off", "Enter a positive number of Comp Off days (e.g. 1 or 0.5).", parent=dlg)
+                    return
+                st_code = v_co_type.get().strip() or "CO"
+                note = txt_co.get("1.0", "end-1c").strip() or f"Comp Off allotted ({co_val:g} day(s))"
+                add_deviation(
+                    eid, raw_id, nm, dept, yr, mo, att_date_str, st_code, note,
+                    company=comp, days_count=d_cnt, comp_off_days=co_val,
+                )
+                self._log(f"Allotted {co_val:g} Comp Off day(s) for {raw_id} ({nm}) [{att_date_str}].")
+            else:
+                try:
+                    hm_parsed = parse_months_input(v_hold_month.get())
+                    if not hm_parsed:
+                        raise ValueError("Enter Hold Month as MM/YYYY.")
+                except ValueError as exc:
+                    messagebox.showwarning("Invalid Hold Month", str(exc), parent=dlg)
+                    return
+                h_yr, h_mo = hm_parsed[0]
+                h_st = v_hold_status.get().strip() or "HOLD"
+                note = txt_hs.get("1.0", "end-1c").strip() or f"Salary {h_st} for {h_mo:02d}/{h_yr}"
+                add_deviation(
+                    eid, raw_id, nm, dept, h_yr, h_mo, f"Salary {h_mo:02d}/{h_yr}", h_st, note,
+                    company=comp, days_count=0.0, comp_off_days=0.0,
+                )
+                self.dev_month_var.set(f"{h_mo:02d}/{h_yr}")
+                self._log(f"Marked Salary {h_st} for {raw_id} ({nm}) [{h_mo:02d}/{h_yr}].")
+
+            self._refresh_deviations_tree()
+            dlg.destroy()
+
+        btns = ttk.Frame(frm, style="Card.TFrame")
+        btns.grid(row=3, column=0, columnspan=2, pady=(10, 0))
+        ttk.Button(btns, text="Save Deviation", style="Primary.TButton", command=on_save).pack(side="left", padx=4)
+        ttk.Button(btns, text="Cancel", style="Secondary.TButton", command=dlg.destroy).pack(side="left", padx=4)
+
+    def _edit_deviation_note(self) -> None:
+        sel = self.dev_tree.selection()
+        if not sel:
+            messagebox.showwarning("No Selection", "Select a deviation row to edit its note.")
+            return
+        vals = self.dev_tree.item(sel[0], "values")
+        dev_id = int(vals[1])
+        cur_note = str(vals[9])
+
+        dlg = tk.Toplevel(self)
+        dlg.title(f"Edit Deviation Note (#{dev_id})")
+        dlg.configure(bg=BG_CARD)
+        self._setup_modal_dialog(dlg)
+        frm = ttk.Frame(dlg, style="Card.TFrame", padding=14)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text=f"{vals[2]} - {vals[3]} ({vals[4]}) | {vals[5]} ({vals[6]})", style="Card.TLabel").pack(anchor="w", pady=(0, 6))
+        txt = scrolledtext.ScrolledText(frm, width=50, height=5, font=("Segoe UI", 9))
+        txt.pack(fill="both", expand=True)
+        txt.insert("1.0", cur_note)
+
+        def on_save() -> None:
+            update_deviation_note(dev_id, txt.get("1.0", "end-1c"))
+            self._refresh_deviations_tree()
+            self._log(f"Updated note for deviation #{dev_id}.")
+            dlg.destroy()
+
+        btns = ttk.Frame(frm, style="Card.TFrame")
+        btns.pack(pady=(8, 0))
+        ttk.Button(btns, text="Save Note", style="Primary.TButton", command=on_save).pack(side="left", padx=4)
+        ttk.Button(btns, text="Cancel", style="Secondary.TButton", command=dlg.destroy).pack(side="left", padx=4)
+
+    def _set_deviations_completion(self, complete: bool) -> None:
+        checked_ids = [int(v) for v in self._checked_tree_values(self.dev_tree, col_idx=1)]
+        if not checked_ids:
+            messagebox.showwarning("No Selection", "Check one or more deviation rows.")
+            return
+        cnt = mark_deviations_complete(checked_ids, complete=complete)
+        self._refresh_deviations_tree()
+        lbl = "Complete (date & time recorded)" if complete else "Pending"
+        self._log(f"Marked {cnt} deviation(s) as {lbl}.")
+
+    def _delete_checked_deviations(self) -> None:
+        checked_ids = [int(v) for v in self._checked_tree_values(self.dev_tree, col_idx=1)]
+        if not checked_ids:
+            messagebox.showwarning("No Selection", "Check one or more deviation rows to delete.")
+            return
+        if not messagebox.askyesno("Delete Deviations", f"Delete {len(checked_ids)} checked deviation(s)?"):
+            return
+        cnt = delete_deviations(checked_ids)
+        self._refresh_deviations_tree()
+        self._log(f"Deleted {cnt} deviation(s).")
+
+    def _export_deviations_excel(self) -> None:
+        ym = self._parse_dev_month()
+        if not ym:
+            return
+        yr, mo = ym
+        comp_f = self.dev_comp_var.get()
+        rows = list_deviations(yr, mo, completion_filter=self.dev_filter_var.get(), company_filter=comp_f)
+        if not rows:
+            messagebox.showinfo("No Data", f"No deviations found for {mo:02d}/{yr} ({comp_f}).")
+            return
+        comp_sfx = f"_{comp_f}" if comp_f != "ALL" else ""
+        path = filedialog.asksaveasfilename(
+            title="Export Deviations",
+            initialfile=f"Deviations{comp_sfx}_{mo:02d}_{yr}.xlsx",
+            defaultextension=".xlsx",
+            filetypes=[("Excel Workbook", "*.xlsx")],
+        )
+        if not path:
+            return
+        import openpyxl
+        from openpyxl.styles import Font, PatternFill
+
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = f"Deviations_{mo:02d}_{yr}"
+        headers = ["ID", "Emp ID", "Name", "Department", "Company", "Date / Days", "Status", "Days", "Comp Off", "Deviation Note", "Completion", "Completed At", "Created At"]
+        hdr_fill = PatternFill(start_color="1F4E79", end_color="1F4E79", fill_type="solid")
+        hdr_font = Font(bold=True, color="FFFFFF")
+        for idx, h in enumerate(headers, start=1):
+            c = ws.cell(row=1, column=idx, value=h)
+            c.fill = hdr_fill
+            c.font = hdr_font
+        for r_idx, r in enumerate(rows, start=2):
+            ws.cell(row=r_idx, column=1, value=r["id"])
+            ws.cell(row=r_idx, column=2, value=r["raw_emp_id"])
+            ws.cell(row=r_idx, column=3, value=r["emp_name"])
+            ws.cell(row=r_idx, column=4, value=r["dept"])
+            ws.cell(row=r_idx, column=5, value=r["company"])
+            ws.cell(row=r_idx, column=6, value=r["att_date"])
+            ws.cell(row=r_idx, column=7, value=r["status"])
+            ws.cell(row=r_idx, column=8, value=r.get("days_count", 1.0))
+            ws.cell(row=r_idx, column=9, value=r.get("comp_off_days", 0.0))
+            ws.cell(row=r_idx, column=10, value=r["note"])
+            ws.cell(row=r_idx, column=11, value=r["completion_status"])
+            ws.cell(row=r_idx, column=12, value=r["completed_at"])
+            ws.cell(row=r_idx, column=13, value=r["created_at"])
+        wb.save(path)
+        self._log(f"Exported {len(rows)} deviation(s) to {path}")
+        messagebox.showinfo("Exported", f"Saved {len(rows)} deviation(s) to:\n{path}")
+
+    def _setup_modal_dialog(self, dlg: tk.Toplevel) -> None:
+        """Attach transient + grab_set safely so minimizing/restoring never freezes."""
+        self._active_modal = dlg
+        dlg.transient(self)
+        dlg.grab_set()
+
+        def on_destroy(event) -> None:
+            if event.widget is dlg and self._active_modal is dlg:
+                self._active_modal = None
+
+        dlg.bind("<Destroy>", on_destroy, add="+")
+
+    def _on_root_unmap(self, _event=None) -> None:
+        dlg = self._active_modal
+        if dlg is not None and dlg.winfo_exists() and self.state() == "iconic":
+            try:
+                dlg.grab_release()
+            except tk.TclError:
+                pass
+
+    def _on_root_map(self, _event=None) -> None:
+        dlg = self._active_modal
+        if dlg is not None and dlg.winfo_exists() and self.state() != "iconic":
+            try:
+                dlg.deiconify()
+                dlg.lift()
+                dlg.grab_set()
+                dlg.focus_force()
+            except tk.TclError:
+                pass
+
+    @staticmethod
+    def _bind_combobox_partial_search(cb: ttk.Combobox, all_values: list[str]) -> None:
+        """Filter a ttk.Combobox's dropdown values live as the user types partial text."""
+        def on_key(event) -> None:
+            if event.keysym in ("Up", "Down", "Left", "Right", "Return", "Escape", "Tab", "Shift_L", "Shift_R", "Control_L", "Control_R"):
+                return
+            typed = cb.get().strip().lower()
+            if not typed:
+                cb.configure(values=all_values)
+                return
+            tokens = typed.split()
+            filtered = [v for v in all_values if all(t in v.lower() for t in tokens)]
+            cb.configure(values=filtered if filtered else all_values)
+
+        cb.bind("<KeyRelease>", on_key)
+
+
+def main() -> None:
+    app = AttendanceApp()
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()

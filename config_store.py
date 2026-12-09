@@ -1,0 +1,185 @@
+"""Persistent JSON configuration for AttendanceGen (policy, exclusions, public holidays)."""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+@dataclass
+class PolicyConfig:
+    """Late-mark, working-hours, and mail policy with persistent lists."""
+
+    std_in: int = 570        # 09:30
+    grace_upto: int = 585    # 09:45
+    grace_max: int = 3
+    full_day_mins: int = 510       # 08:30
+    half_day_mins: int = 210       # 03:30 (below -> Absent)
+    early_going_mins: int = 360    # 06:00 (below -> Half Day)
+    wo_ph_full_day_mins: int = 420 # 07:00
+    exclude_ids: dict[str, str] = field(default_factory=dict)
+    dept_rules: dict[str, dict[str, object]] = field(default_factory=dict)
+    type_rules: dict[str, dict[str, object]] = field(default_factory=dict)
+    emp_rules: dict[str, dict[str, object]] = field(default_factory=dict)
+    custom_left_ids: dict[str, str] = field(default_factory=dict)
+    custom_master: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    emp_emails: dict[str, str] = field(default_factory=dict)
+    public_holidays: list[str] = field(default_factory=list)  # YYYY-MM-DD
+    status_colors: dict[str, str] = field(default_factory=dict)  # code -> RRGGBB hex
+    mail_settings: dict[str, object] = field(default_factory=dict)
+
+
+def _parse_rule_dict(raw: object) -> dict[str, dict[str, object]]:
+    """Parse dept/type/employee rule mappings from JSON."""
+    parsed: dict[str, dict[str, object]] = {}
+    if not isinstance(raw, dict):
+        return parsed
+    for key, vals in raw.items():
+        k_str = str(key).strip()
+        if not k_str or not isinstance(vals, dict):
+            continue
+        entry: dict[str, object] = {}
+        if "std_in" in vals and vals["std_in"] is not None:
+            s_in = int(vals["std_in"])
+            g_up = int(vals.get("grace_upto", s_in))
+            if 1 <= s_in <= 1439 and s_in <= g_up <= 1439:
+                entry["std_in"] = s_in
+                entry["grace_upto"] = g_up
+        if "no_late" in vals:
+            entry["no_late"] = bool(vals.get("no_late", False))
+        for fld in ("full_day_mins", "half_day_mins", "early_going_mins"):
+            if fld in vals and vals[fld] is not None:
+                v = int(vals[fld])
+                if 30 <= v <= 1440:
+                    entry[fld] = v
+        sat_mode = str(vals.get("sat_wo_mode", "")).strip().lower()
+        if sat_mode in ("default", "all_sat", "no_sat"):
+            entry["sat_wo_mode"] = sat_mode
+        if entry:
+            parsed[k_str] = entry
+    return parsed
+
+
+def config_path() -> Path:
+    """Return the user config file path under %APPDATA%\\AttenGen."""
+    appdata = os.environ.get("APPDATA") or str(Path.home())
+    return Path(appdata) / "AttenGen" / "config.json"
+
+
+def policy_from_dict(data: object) -> PolicyConfig:
+    """Build a PolicyConfig from a JSON-compatible dictionary."""
+    cfg = PolicyConfig()
+    if not isinstance(data, dict):
+        return cfg
+    try:
+        std_in = int(data.get("std_in", 570))
+        grace_upto = int(data.get("grace_upto", 585))
+        grace_max = int(data.get("grace_max", 3))
+        if 1 <= std_in <= 1439:
+            cfg.std_in = std_in
+        if cfg.std_in <= grace_upto <= 1439:
+            cfg.grace_upto = grace_upto
+        else:
+            cfg.grace_upto = max(cfg.std_in, 585)
+        if 0 <= grace_max <= 31:
+            cfg.grace_max = grace_max
+
+        fd = int(data.get("full_day_mins", 510))
+        hd = int(data.get("half_day_mins", 210))
+        eg = int(data.get("early_going_mins", 360))
+        woph = int(data.get("wo_ph_full_day_mins", 420))
+        if 60 <= fd <= 1440:
+            cfg.full_day_mins = fd
+        if 30 <= hd <= cfg.full_day_mins:
+            cfg.half_day_mins = hd
+        if cfg.half_day_mins <= eg <= cfg.full_day_mins:
+            cfg.early_going_mins = eg
+        if 60 <= woph <= 1440:
+            cfg.wo_ph_full_day_mins = woph
+
+        excl = data.get("exclude_ids", {})
+        if isinstance(excl, dict):
+            cfg.exclude_ids = {str(k): str(v) for k, v in excl.items() if str(k).strip()}
+
+        cfg.dept_rules = _parse_rule_dict(data.get("dept_rules", {}))
+        cfg.type_rules = _parse_rule_dict(data.get("type_rules", {}))
+        cfg.emp_rules = _parse_rule_dict(data.get("emp_rules", {}))
+
+        c_left = data.get("custom_left_ids", {})
+        if isinstance(c_left, dict):
+            cfg.custom_left_ids = {str(k): str(v) for k, v in c_left.items() if str(k).strip()}
+        c_mst = data.get("custom_master", {})
+        if isinstance(c_mst, dict):
+            parsed_mst: dict[str, tuple[str, str, str, str, str, str, str]] = {}
+            for k, v in c_mst.items():
+                if isinstance(v, (list, tuple)) and len(v) >= 6:
+                    reg = str(v[6]).strip() if len(v) >= 7 else ""
+                    parsed_mst[str(k)] = (str(v[0]), str(v[1]), str(v[2]), str(v[3]), str(v[4]), str(v[5]), reg)
+            cfg.custom_master = parsed_mst
+
+        emails = data.get("emp_emails", {})
+        if isinstance(emails, dict):
+            cfg.emp_emails = {str(k).strip(): str(v).strip() for k, v in emails.items() if str(k).strip() and str(v).strip()}
+
+        phs = data.get("public_holidays", [])
+        if isinstance(phs, list):
+            cfg.public_holidays = sorted({str(x).strip() for x in phs if str(x).strip()})
+        sc = data.get("status_colors", {})
+        if isinstance(sc, dict):
+            parsed_sc: dict[str, str] = {}
+            for k, v in sc.items():
+                hx = str(v).strip().lstrip("#").upper()
+                if len(hx) == 6 and all(ch in "0123456789ABCDEF" for ch in hx):
+                    parsed_sc[str(k).strip().upper()] = hx
+            cfg.status_colors = parsed_sc
+        ms = data.get("mail_settings", {})
+        if isinstance(ms, dict):
+            cfg.mail_settings = dict(ms)
+    except Exception:
+        return PolicyConfig()
+    return cfg
+
+
+def policy_to_dict(cfg: PolicyConfig) -> dict[str, object]:
+    """Serialize a PolicyConfig to a JSON-compatible dictionary."""
+    return {
+        "std_in": cfg.std_in,
+        "grace_upto": cfg.grace_upto,
+        "grace_max": cfg.grace_max,
+        "full_day_mins": cfg.full_day_mins,
+        "half_day_mins": cfg.half_day_mins,
+        "early_going_mins": cfg.early_going_mins,
+        "wo_ph_full_day_mins": cfg.wo_ph_full_day_mins,
+        "exclude_ids": cfg.exclude_ids,
+        "dept_rules": cfg.dept_rules,
+        "type_rules": cfg.type_rules,
+        "emp_rules": cfg.emp_rules,
+        "custom_left_ids": cfg.custom_left_ids,
+        "custom_master": {k: list(v) for k, v in cfg.custom_master.items()},
+        "emp_emails": cfg.emp_emails,
+        "public_holidays": sorted(set(cfg.public_holidays)),
+        "status_colors": cfg.status_colors,
+        "mail_settings": cfg.mail_settings,
+    }
+
+
+def load_config() -> PolicyConfig:
+    """Load config from %APPDATA%\\AttenGen\\config.json."""
+    p = config_path()
+    try:
+        if not p.exists():
+            return PolicyConfig()
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return policy_from_dict(data)
+    except Exception:
+        return PolicyConfig()
+
+
+def save_config(cfg: PolicyConfig) -> None:
+    """Persist config to %APPDATA%\\AttenGen\\config.json."""
+    payload = policy_to_dict(cfg)
+    p = config_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(payload, indent=2), encoding="utf-8")

@@ -1,0 +1,3115 @@
+"""Core attendance calculation, Form J parsing, and Excel generation/update engine."""
+
+from __future__ import annotations
+
+import calendar
+import datetime as dt_mod
+import os
+import re
+import shutil
+import smtplib
+import ssl
+import tempfile
+from email.message import EmailMessage
+from pathlib import Path
+from typing import Callable
+
+import openpyxl
+from openpyxl.comments import Comment
+from openpyxl.formatting.rule import CellIsRule
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.datavalidation import DataValidation
+
+from attendance_db import (
+    list_available_months,
+    parse_months_input,
+    query_proofs_for_months,
+    upsert_attendance_rows,
+    upsert_master_employees,
+)
+from config_store import PolicyConfig
+from efsr_engine import EFSRDataset, evaluate_efsr_day, load_efsr_dataset, time_str_to_mins
+from master_data import LEFT_DATA, MASTER_DATA
+
+FULL_DAY = 510
+EG_MIN = 360
+HD_MIN = 210
+EG_LATE_MIN = 420
+POST_GRACE_LATE_MIN = 575   # 09:35
+WO_PH_FULL_DAY = 420        # 7:00 hrs
+
+MONTH_NAMES = [
+    "january", "february", "march", "april", "may", "june",
+    "july", "august", "september", "october", "november", "december",
+]
+
+STATUS_COLORS: dict[str, str] = {
+    "P": "C6EFCE",
+    "PW": "66B2FF",
+    "HW": "FFA500",
+    "LM": "FFEB9C",
+    "EG": "FFCC99",
+    "HD": "FF9999",
+    "A": "FFC7CE",
+    "WO": "D9D9D9",
+    "PH": "CCE5FF",
+    "L": "006400",
+    "WFH": "90EE90",
+    "CIN": "E6BEFF",
+    "LWP": "FF6969",
+    "CO": "B0E0E6",
+    "COHD": "D2EBF0",
+    "P-NT": "FFD966",
+    "L_NA": "FCE4D6",
+    "HD_NA": "F8CBAD",
+    "QD": "FFF2CC",
+    "LR": "F4CCCC",
+}
+
+STATUS_FILLS: dict[str, PatternFill] = {
+    code: PatternFill(start_color=hx, end_color=hx, fill_type="solid")
+    for code, hx in STATUS_COLORS.items()
+}
+DEFAULT_FILL = PatternFill(start_color="FFFFFF", end_color="FFFFFF", fill_type="solid")
+NO_TASK_ALLOC_FILL = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
+
+
+def get_status_colors(policy: PolicyConfig | None = None) -> dict[str, str]:
+    """Return effective status color map (defaults + user overrides)."""
+    colors = dict(STATUS_COLORS)
+    if policy is not None and policy.status_colors:
+        for k, v in policy.status_colors.items():
+            hx = str(v).strip().lstrip("#").upper()
+            if len(hx) == 6:
+                colors[k.strip().upper()] = hx
+    return colors
+
+
+def get_status_fills(policy: PolicyConfig | None = None) -> dict[str, PatternFill]:
+    """Return PatternFill map for the effective status colors."""
+    if policy is None or not policy.status_colors:
+        return STATUS_FILLS
+    return {
+        code: PatternFill(start_color=hx, end_color=hx, fill_type="solid")
+        for code, hx in get_status_colors(policy).items()
+    }
+
+ALL_STATUS_CODES = [
+    "P", "LM", "EG", "HD", "A", "WO", "PW", "HW", "PH", "L", "WFH",
+    "CIN", "LWP", "CO", "COHD", "P-NT", "L_NA", "HD_NA", "QD", "LR",
+]
+
+RD_IDS: set[str] = {k for k, v in MASTER_DATA.items() if v[1].strip().lower() == "r & d"}
+RCP_IDS: set[str] = {k for k, v in MASTER_DATA.items() if v[4].strip().lower() == "rcp"}
+
+
+def norm_id(s: object) -> str:
+    """Normalize an employee ID (trim, strip whitespace/NBSP, strip leading zeros)."""
+    if s is None:
+        return ""
+    txt = str(s).strip()
+    for ch in ("\xa0", "\n", "\r", "\t", " "):
+        txt = txt.replace(ch, "")
+    while len(txt) > 1 and txt.startswith("0"):
+        txt = txt[1:]
+    return txt
+
+
+def key_id(s: object) -> str:
+    """Canonical uppercase key for ID matching (strips trailing .0)."""
+    txt = norm_id(s)
+    if len(txt) > 2 and txt.endswith(".0"):
+        txt = txt[:-2]
+    return txt.upper()
+
+
+def extract_id(s: object) -> str:
+    """Extract ID after the last ':' in a Form J InTime label."""
+    txt = str(s or "").strip()
+    idx = txt.rfind(":")
+    if idx >= 0:
+        txt = txt[idx + 1:].strip()
+    return txt
+
+
+def is_left_id(emp_id: str, policy: PolicyConfig | None = None) -> bool:
+    nid = norm_id(emp_id)
+    if nid in LEFT_DATA:
+        return True
+    if policy is not None and nid in policy.custom_left_ids:
+        return True
+    return False
+
+
+def _norm_master_rec(rec: tuple[str, ...]) -> tuple[str, str, str, str, str, str, str]:
+    """Normalize a 6-tuple or 7-tuple master record to include Region at index 6."""
+    if len(rec) >= 7:
+        return (rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], rec[6])
+    return (rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], "")
+
+
+def merged_master(policy: PolicyConfig | None = None) -> dict[str, tuple[str, str, str, str, str, str, str]]:
+    """Return built-in MASTER_DATA merged with any custom employees (7-tuples with Region)."""
+    combined: dict[str, tuple[str, str, str, str, str, str, str]] = {
+        k: _norm_master_rec(v) for k, v in MASTER_DATA.items()
+    }
+    if policy is not None and policy.custom_master:
+        for k, v in policy.custom_master.items():
+            combined[k] = _norm_master_rec(v)
+    return combined
+
+
+def sync_master_to_db(policy: PolicyConfig | None = None, db_file: Path | None = None) -> int:
+    """Sync all merged master employees (including Region) to SQLite master_employees table."""
+    m = merged_master(policy)
+    rows: list[tuple[str, str, str, str, str, str, str, str, str, int]] = []
+    for nid, rec in m.items():
+        email = get_employee_email(nid, policy) if policy is not None else ""
+        left_flag = 1 if (policy is not None and is_left_id(nid, policy)) else 0
+        rows.append((nid, rec[3], rec[0], rec[1], rec[2], rec[5], rec[4], rec[6], email, left_flag))
+    return upsert_master_employees(rows, db_file=db_file)
+
+
+def _first_day_col(ws) -> int:
+    """Detect the first day-number column (8 on legacy sheets, 9 on sheets with Region)."""
+    for c in range(8, min(ws.max_column, 20) + 1):
+        v = ws.cell(row=4, column=c).value
+        if v == 1 or str(v).strip() == "1":
+            return c
+    return 9 if _cell_text(ws, 4, 8).strip().lower() == "region" else 8
+
+
+def hm(mins: int) -> str:
+    if mins < 0:
+        return "--"
+    return f"{mins // 60:02d}:{mins % 60:02d}"
+
+
+def parse_hm(s: str) -> int:
+    """Parse HH:MM, HH:MM:SS, or 12-hour AM/PM time string into minutes from midnight."""
+    s = s.strip().upper()
+    if not s or ":" not in s:
+        return -1
+    ampm = ""
+    if s.endswith("AM") or s.endswith("PM"):
+        ampm = s[-2:]
+        s = s[:-2].strip()
+    parts = s.split(":")
+    if len(parts) < 2 or len(parts) > 3:
+        return -1
+    p0, p1 = parts[0].strip(), parts[1].strip()
+    if not (p0.isdigit() and p1.isdigit()):
+        return -1
+    if len(parts) == 3 and not parts[2].strip().isdigit():
+        return -1
+    h, m = int(p0), int(p1)
+    if ampm:
+        if not (1 <= h <= 12 and 0 <= m <= 59):
+            return -1
+        if ampm == "AM":
+            h = 0 if h == 12 else h
+        else:
+            h = 12 if h == 12 else h + 12
+    elif not (0 <= h <= 23 and 0 <= m <= 59):
+        return -1
+    return h * 60 + m
+
+
+def describe_punches(in_m: int, out_m: int) -> str:
+    s = f"In: {hm(in_m) if in_m >= 0 else '--'} | Out: {hm(out_m) if out_m >= 0 else '--'}"
+    if in_m >= 0 and out_m > in_m:
+        s += f" | Total: {hm(out_m - in_m)}"
+    return s
+
+
+def to_minutes(v: object) -> int:
+    """Convert Excel time/datetime/fraction/string to minutes from midnight (-1 if empty/invalid)."""
+    if v is None or v == "":
+        return -1
+    if isinstance(v, dt_mod.datetime):
+        return v.hour * 60 + v.minute
+    if isinstance(v, dt_mod.time):
+        return v.hour * 60 + v.minute
+    if isinstance(v, (int, float)):
+        if 0 <= v < 1:
+            return int(round(v * 1440))
+        return -1
+    if isinstance(v, str):
+        m = parse_hm(v)
+        if m >= 0:
+            return m
+    return -1
+
+
+def is_weekly_off(d: dt_mod.date) -> bool:
+    """Sunday or 2nd Saturday (day 8..14)."""
+    if d.weekday() == 6:  # Sunday
+        return True
+    if d.weekday() == 5 and 8 <= d.day <= 14:  # 2nd Saturday
+        return True
+    return False
+
+
+def get_employee_email(emp_id: str, policy: PolicyConfig | None) -> str:
+    """Return configured email for an employee ID (normalized lookup)."""
+    if policy is None or not policy.emp_emails:
+        return ""
+    nid = norm_id(emp_id)
+    if nid in policy.emp_emails:
+        return policy.emp_emails[nid].strip()
+    raw = str(emp_id).strip()
+    return policy.emp_emails.get(raw, "").strip()
+
+
+def resolve_emp_rules(
+    emp_code: str,
+    policy: PolicyConfig | None,
+    master_map: dict[str, tuple[str, str, str, str, str, str]] | None = None,
+    dept_rules_map: dict[str, dict[str, object]] | None = None,
+    type_rules_map: dict[str, dict[str, object]] | None = None,
+) -> dict[str, object]:
+    """Resolve effective IN, grace, working-hour, and Saturday-WO rules for an employee."""
+    cfg = policy or PolicyConfig()
+    nid = norm_id(emp_code)
+    if master_map is None:
+        master_map = merged_master(cfg)
+    if dept_rules_map is None:
+        dept_rules_map = {k.strip().lower(): v for k, v in cfg.dept_rules.items()}
+    if type_rules_map is None:
+        type_rules_map = {k.strip().lower(): v for k, v in cfg.type_rules.items()}
+
+    rec_m = master_map.get(nid)
+    dept_key = rec_m[1].strip().lower() if rec_m else ""
+    type_key = rec_m[4].strip().lower() if rec_m else ""
+    is_rd = (nid in RD_IDS) or (dept_key == "r & d")
+    is_rcp = (nid in RCP_IDS) or (type_key == "rcp")
+
+    std_in = cfg.std_in
+    grace_upto = cfg.grace_upto
+    post_grace = POST_GRACE_LATE_MIN if (std_in == 570 and grace_upto == 585) else (
+        std_in + 5 if grace_upto > std_in else std_in
+    )
+    no_late = nid == "1209"
+    full_day = 420 if nid == "1124" else cfg.full_day_mins
+    half_day = cfg.half_day_mins
+    early_going = cfg.early_going_mins
+    wo_ph_full = cfg.wo_ph_full_day_mins
+    sat_wo_mode = "all_sat" if nid == "1679" else "default"
+
+    if is_rcp:
+        std_in = grace_upto = post_grace = 600
+    if is_rd:
+        std_in = grace_upto = post_grace = 615
+
+    def _apply_layer(layer: dict[str, object] | None) -> None:
+        nonlocal std_in, grace_upto, post_grace, no_late, full_day, half_day, early_going, sat_wo_mode
+        if not layer:
+            return
+        if "std_in" in layer and layer["std_in"] is not None:
+            std_in = int(layer["std_in"])
+            grace_upto = int(layer.get("grace_upto", std_in))
+            post_grace = std_in + 5 if grace_upto > std_in else std_in
+        if "no_late" in layer:
+            no_late = bool(layer["no_late"])
+        if "full_day_mins" in layer and layer["full_day_mins"] is not None:
+            full_day = int(layer["full_day_mins"])
+        if "half_day_mins" in layer and layer["half_day_mins"] is not None:
+            half_day = int(layer["half_day_mins"])
+        if "early_going_mins" in layer and layer["early_going_mins"] is not None:
+            early_going = int(layer["early_going_mins"])
+        if "sat_wo_mode" in layer and str(layer["sat_wo_mode"]).strip():
+            sat_wo_mode = str(layer["sat_wo_mode"]).strip().lower()
+
+    if dept_key and dept_key in dept_rules_map:
+        _apply_layer(dept_rules_map[dept_key])
+    if type_key and type_key in type_rules_map:
+        _apply_layer(type_rules_map[type_key])
+
+    ovr = late_override_mins(emp_code)
+    if ovr > 0:
+        std_in = grace_upto = post_grace = ovr
+
+    er = cfg.emp_rules.get(nid)
+    if er is not None:
+        _apply_layer(er)
+
+    return {
+        "std_in": std_in,
+        "grace_upto": grace_upto,
+        "post_grace": post_grace,
+        "no_late": no_late,
+        "full_day_mins": full_day,
+        "half_day_mins": half_day,
+        "early_going_mins": early_going,
+        "wo_ph_full_day_mins": wo_ph_full,
+        "sat_wo_mode": sat_wo_mode,
+    }
+
+
+def is_wo_for_emp(
+    emp_code: str,
+    d: dt_mod.date,
+    policy: PolicyConfig | None = None,
+    master_map: dict[str, tuple[str, str, str, str, str, str]] | None = None,
+    dept_rules_map: dict[str, dict[str, object]] | None = None,
+) -> bool:
+    if d.weekday() == 6:  # Sunday
+        return True
+    if d.weekday() == 5:
+        if policy is None:
+            if 8 <= d.day <= 14:
+                return True
+            return norm_id(emp_code) == "1679"
+        eff = resolve_emp_rules(emp_code, policy, master_map=master_map, dept_rules_map=dept_rules_map)
+        mode = str(eff["sat_wo_mode"])
+        if mode == "all_sat":
+            return True
+        if mode == "no_sat":
+            return False
+        return 8 <= d.day <= 14
+    return False
+
+
+def late_override_mins(emp_code: str) -> int:
+    nid = norm_id(emp_code)
+    if nid in ("1671", "1451", "1261"):
+        return 660  # 11:00
+    if nid in ("1360", "1283", "1502"):
+        return 600  # 10:00
+    return -1
+
+
+def names_share_word(a: str, b: str) -> bool:
+    def words(s: str) -> set[str]:
+        cleaned = re.sub(r"[.,]", " ", s.lower()).split()
+        return {w for w in cleaned if len(w) >= 3}
+
+    wa, wb = words(a), words(b)
+    if not wa or not wb:
+        return True
+    return bool(wa & wb)
+
+
+def _open_workbook_with_xls_support(path: str, data_only: bool = True) -> tuple[openpyxl.Workbook, str | None]:
+    """Open .xlsx/.xlsm directly, or convert .xls via Excel COM to a temporary .xlsx."""
+    ext = Path(path).suffix.lower()
+    if ext != ".xls":
+        return openpyxl.load_workbook(path, data_only=data_only), None
+
+    try:
+        import win32com.client  # type: ignore
+    except ImportError as exc:
+        raise RuntimeError("Cannot read .xls files without pywin32/Excel installed.") from exc
+
+    tmp_dir = tempfile.mkdtemp(prefix="attengen_")
+    tmp_xlsx = os.path.join(tmp_dir, Path(path).stem + ".xlsx")
+    excel = win32com.client.DispatchEx("Excel.Application")
+    excel.Visible = False
+    excel.DisplayAlerts = False
+    wb = None
+    try:
+        wb = excel.Workbooks.Open(os.path.abspath(path), UpdateLinks=0, ReadOnly=True)
+        wb.SaveAs(tmp_xlsx, FileFormat=51)  # xlOpenXMLWorkbook
+    finally:
+        if wb is not None:
+            wb.Close(SaveChanges=False)
+        excel.Quit()
+    return openpyxl.load_workbook(tmp_xlsx, data_only=data_only), tmp_dir
+
+
+def _cell_text(ws, r: int, c: int) -> str:
+    v = ws.cell(row=r, column=c).value
+    return "" if v is None else str(v)
+
+
+def find_month_year(ws, hdr_row: int) -> tuple[int, int] | None:
+    # First pass: look for 'month ending'
+    for r in range(1, hdr_row + 1):
+        for c in range(1, min(ws.max_column, 150) + 1):
+            t = _cell_text(ws, r, c).lower()
+            if "month ending" in t:
+                mo = 0
+                for idx, mname in enumerate(MONTH_NAMES, start=1):
+                    if mname in t:
+                        mo = idx
+                        break
+                clean_t = t.replace("\xa0", " ")
+                yr_m = re.search(r"(?<!\d)(\d{4})(?!\d)", clean_t)
+                yr = int(yr_m.group(1)) if yr_m else 0
+                if mo > 0 and yr > 0:
+                    return mo, yr
+    # Second pass: any header cell containing a month name + 4-digit year
+    for r in range(1, hdr_row + 1):
+        for c in range(1, min(ws.max_column, 150) + 1):
+            t = _cell_text(ws, r, c).lower().replace("\xa0", " ")
+            if not t:
+                continue
+            mo = 0
+            for idx, mname in enumerate(MONTH_NAMES, start=1):
+                if mname in t:
+                    mo = idx
+                    break
+            if mo > 0:
+                yr_m = re.search(r"(?<!\d)(20\d{2})(?!\d)", t)
+                if yr_m:
+                    return mo, int(yr_m.group(1))
+    return None
+
+
+def parse_report(
+    ws,
+    default_mo: int | None = None,
+    default_yr: int | None = None,
+) -> tuple[int, int, int, int, dict[int, int], int]:
+    """Parse Form J header, month/year, employee column, and day columns."""
+    hdr_row = 0
+    for r in range(1, min(ws.max_row, 60) + 1):
+        if _cell_text(ws, r, 1).strip().lower().startswith("sr no"):
+            hdr_row = r
+            break
+    if hdr_row == 0:
+        raise ValueError("Could not find the 'Sr No.' header row in Form J.")
+
+    my = find_month_year(ws, hdr_row)
+    if my:
+        mo, yr = my
+    elif default_mo and default_yr and 1 <= default_mo <= 12 and default_yr >= 2000:
+        mo, yr = default_mo, default_yr
+    else:
+        raise ValueError("Could not read the month / year ('Month Ending ...') from Form J.")
+
+    last_col = ws.max_column
+    name_col = 4
+    for c in range(1, last_col + 1):
+        if "employee" in _cell_text(ws, hdr_row, c).lower():
+            name_col = c
+            break
+
+    day_col: dict[int, int] = {}
+    max_day = 0
+    for c in range(name_col + 2, last_col + 1):
+        t = _cell_text(ws, hdr_row, c).replace("\n", " ").replace("\r", " ").strip()
+        if 0 < len(t) <= 8:
+            tok = t.split(" ")[0]
+            if tok.isdigit():
+                d = int(tok)
+                if 1 <= d <= 31:
+                    day_col.setdefault(d, c)
+                    if d > max_day:
+                        max_day = d
+
+    if max_day == 0:
+        raise ValueError("No day columns (1..31) found in Form J.")
+    return hdr_row, name_col, mo, yr, day_col, max_day
+
+
+def read_block(ws, r: int, day_col: dict[int, int], max_day: int) -> tuple[dict[int, int], dict[int, int]]:
+    in_a: dict[int, int] = {}
+    out_a: dict[int, int] = {}
+    for d in range(1, 32):
+        if d <= max_day and d in day_col:
+            col = day_col[d]
+            in_a[d] = to_minutes(ws.cell(row=r + 1, column=col).value)
+            out_a[d] = to_minutes(ws.cell(row=r + 2, column=col).value)
+        else:
+            in_a[d] = -1
+            out_a[d] = -1
+    return in_a, out_a
+
+
+def evaluate_day(
+    emp_code: str,
+    d: dt_mod.date,
+    in_m: int,
+    out_m: int,
+    late_used: int,
+    policy: PolicyConfig,
+    ph_set: set[str],
+    master_map: dict[str, tuple[str, str, str, str, str, str]] | None = None,
+    dept_rules_map: dict[str, dict[str, object]] | None = None,
+) -> tuple[str, str, int]:
+    eff = resolve_emp_rules(emp_code, policy, master_map=master_map, dept_rules_map=dept_rules_map)
+    late_std_in = int(eff["std_in"])
+    late_cutoff = int(eff["grace_upto"])
+    post_grace_late = int(eff["post_grace"])
+    no_late = bool(eff["no_late"])
+    p_threshold = int(eff["full_day_mins"])
+    hd_min = int(eff["half_day_mins"])
+    eg_min = int(eff["early_going_mins"])
+    wo_ph_full = int(eff["wo_ph_full_day_mins"])
+
+    is_ph = d.strftime("%Y-%m-%d") in ph_set
+
+    if is_wo_for_emp(emp_code, d, policy=policy, master_map=master_map, dept_rules_map=dept_rules_map) or is_ph:
+        kind = "Public Holiday" if is_ph else "Weekly Off"
+        if in_m >= 0 and out_m > in_m:
+            dur = out_m - in_m
+            if dur >= wo_ph_full:
+                return "PW", f"Present (full day) on {kind}. {describe_punches(in_m, out_m)}", late_used
+            return "HW", f"Half day worked on {kind}. {describe_punches(in_m, out_m)}", late_used
+        if in_m >= 0 or out_m >= 0:
+            return "HW", f"Punch missing on {kind}. {describe_punches(in_m, out_m)}", late_used
+        return ("PH" if is_ph else "WO"), "", late_used
+
+    if in_m < 0 and out_m < 0:
+        return "A", "", late_used
+    if in_m < 0 or out_m < 0:
+        return "HD", f"Punch missing. {describe_punches(in_m, out_m)}", late_used
+
+    dur = out_m - in_m
+    if dur <= 0:
+        return "HD", f"Invalid punches. {describe_punches(in_m, out_m)}", late_used
+    if dur < hd_min:
+        return "A", f"Less than {hm(hd_min)} hrs worked. {describe_punches(in_m, out_m)}", late_used
+    if dur < eg_min:
+        return "HD", describe_punches(in_m, out_m), late_used
+
+    note = ""
+    if not no_late and in_m > late_std_in:
+        if in_m <= late_cutoff:
+            if in_m > post_grace_late:
+                if late_used < policy.grace_max:
+                    late_used += 1
+                    note = f"Grace late {late_used}/{policy.grace_max}. {describe_punches(in_m, out_m)}"
+                else:
+                    note = f"Within {hm(late_cutoff)} cut-off, grace exhausted ({policy.grace_max} used). {describe_punches(in_m, out_m)}"
+        else:
+            if EG_LATE_MIN <= dur < p_threshold:
+                return "EG", f"EG - {describe_punches(in_m, out_m)}", late_used
+            return "LM", f"Late mark. {describe_punches(in_m, out_m)}", late_used
+
+    if dur >= p_threshold:
+        return "P", note, late_used
+    return "EG", (f"EG - {describe_punches(in_m, out_m)}" if not note else f"{note} | EG"), late_used
+
+
+def compute_month(
+    emp_code: str,
+    yr: int,
+    mo: int,
+    max_day: int,
+    day_col: dict[int, int],
+    in_a: dict[int, int],
+    out_a: dict[int, int],
+    lo: int,
+    hi: int,
+    ext_st: dict[int, str],
+    policy: PolicyConfig,
+    ph_set: set[str],
+    master_map: dict[str, tuple[str, str, str, str, str, str]] | None = None,
+    dept_rules_map: dict[str, dict[str, int]] | None = None,
+) -> tuple[dict[int, str], dict[int, str], int]:
+    st_a: dict[int, str] = {}
+    note_a: dict[int, str] = {}
+    late_used = 0
+    days_in_mo = calendar.monthrange(yr, mo)[1]
+    if master_map is None:
+        master_map = merged_master(policy)
+    if dept_rules_map is None:
+        dept_rules_map = {k.strip().lower(): v for k, v in policy.dept_rules.items()}
+
+    for d in range(1, max_day + 1):
+        if d in day_col:
+            st, note, late_used = evaluate_day(
+                emp_code, dt_mod.date(yr, mo, d), in_a[d], out_a[d], late_used, policy, ph_set,
+                master_map=master_map, dept_rules_map=dept_rules_map,
+            )
+            st_a[d] = st
+            note_a[d] = note
+
+    def nbr(day_num: int) -> str:
+        return st_a.get(day_num, "") if lo <= day_num <= hi else ext_st.get(day_num, "")
+
+    for d in range(lo, hi + 1):
+        if 1 <= d <= max_day:
+            if st_a.get(d) == "WO" and in_a[d] < 0 and out_a[d] < 0:
+                if is_weekly_off(dt_mod.date(yr, mo, d)):
+                    p = d - 1
+                    while p >= 1 and is_wo_for_emp(emp_code, dt_mod.date(yr, mo, p), policy=policy, master_map=master_map, dept_rules_map=dept_rules_map):
+                        p -= 1
+                    n = d + 1
+                    while n <= max_day and is_wo_for_emp(emp_code, dt_mod.date(yr, mo, n), policy=policy, master_map=master_map, dept_rules_map=dept_rules_map):
+                        n += 1
+                    if p >= 1 and n <= max_day:
+                        if nbr(p) == "A" and nbr(n) == "A":
+                            st_a[d] = "A"
+                            p_str = dt_mod.date(yr, mo, p).strftime("%d-%b")
+                            n_str = dt_mod.date(yr, mo, n).strftime("%d-%b")
+                            note_a[d] = f"WO treated as Absent - absent on {p_str} and {n_str}"
+    return st_a, note_a, late_used
+
+
+def _apply_status_cell(
+    cel,
+    st: str,
+    note: str,
+    paint: bool = True,
+    fills: dict[str, PatternFill] | None = None,
+    custom_fill: PatternFill | None = None,
+) -> None:
+    cel.value = st
+    if paint:
+        if custom_fill is not None:
+            cel.fill = custom_fill
+        else:
+            fmap = fills if fills is not None else STATUS_FILLS
+            cel.fill = fmap.get(st.upper(), DEFAULT_FILL)
+    if note:
+        cel.comment = Comment(note, "AttendanceGen")
+    else:
+        cel.comment = None
+
+
+def _write_summary_formulas(
+    ws,
+    r: int,
+    first_day_col: int,
+    last_day_col: int,
+    col_sum: int,
+    has_efsr: bool = False,
+) -> None:
+    rng = f"{get_column_letter(first_day_col)}{r}:{get_column_letter(last_day_col)}{r}"
+    ws.cell(row=r, column=col_sum).value = f'=COUNTIF({rng},"P")+COUNTIF({rng},"PW")+COUNTIF({rng},"WFH")'
+    ws.cell(row=r, column=col_sum + 1).value = f'=COUNTIF({rng},"LM")'
+    ws.cell(row=r, column=col_sum + 2).value = f'=COUNTIF({rng},"EG")'
+    ws.cell(row=r, column=col_sum + 3).value = f'=COUNTIF({rng},"HD")+COUNTIF({rng},"HW")'
+    ws.cell(row=r, column=col_sum + 4).value = f'=COUNTIF({rng},"A")+COUNTIF({rng},"L")'
+    ws.cell(row=r, column=col_sum + 5).value = f'=COUNTIF({rng},"WO")'
+    ws.cell(row=r, column=col_sum + 7).value = f'=COUNTIF({rng},"PH")'
+    ws.cell(row=r, column=col_sum + 8).value = f'=COUNTIF({rng},"L")'
+    ws.cell(row=r, column=col_sum + 9).value = f'=COUNTIF({rng},"WFH")'
+    if has_efsr:
+        ws.cell(row=r, column=col_sum + 10).value = f'=COUNTIF({rng},"P-NT")'
+
+
+def _iter_form_j_sheets(
+    wb_src: openpyxl.Workbook,
+    default_mo: int | None = None,
+    default_yr: int | None = None,
+    log_cb: Callable[[str], None] | None = None,
+) -> tuple[int, int, dict[int, int], int, list[tuple[object, int, int, dict[int, int], int]]]:
+    """Parse all Form J worksheets in a workbook."""
+    mo = 0
+    yr = 0
+    all_day_col: dict[int, int] = {}
+    max_day = 0
+    parsed_sheets: list[tuple[object, int, int, dict[int, int], int]] = []
+    first_err: ValueError | None = None
+
+    for ws in wb_src.worksheets:
+        try:
+            hdr_row, name_col, s_mo, s_yr, s_day_col, s_max_day = parse_report(
+                ws,
+                default_mo=mo or default_mo,
+                default_yr=yr or default_yr,
+            )
+        except ValueError as exc:
+            if first_err is None:
+                first_err = exc
+            if log_cb:
+                log_cb(f"Skipping sheet '{ws.title}': {exc}")
+            continue
+
+        if mo == 0:
+            mo, yr = s_mo, s_yr
+        all_day_col.update(s_day_col)
+        if s_max_day > max_day:
+            max_day = s_max_day
+        parsed_sheets.append((ws, hdr_row, name_col, s_day_col, s_max_day))
+
+    if not parsed_sheets:
+        raise first_err or ValueError("No valid Form J worksheets found.")
+    return mo, yr, all_day_col, max_day, parsed_sheets
+
+
+def _evaluate_efsr_day_with_policy(
+    emp_code: str,
+    dt_cur: dt_mod.date,
+    efsr_emp,
+    late_used: int,
+    policy: PolicyConfig,
+    ph_set: set[str],
+    master_map: dict[str, tuple[str, str, str, str, str, str]],
+    dept_rules_map: dict[str, dict[str, object]],
+) -> tuple[str, str, PatternFill | None, int, bool, float]:
+    """Evaluate one EFSR day with full PolicyConfig rules (LM/EG/HD/Grace/PW/HW)."""
+    is_woph = (
+        is_wo_for_emp(emp_code, dt_cur, policy=policy, master_map=master_map, dept_rules_map=dept_rules_map)
+        or (dt_cur.strftime("%Y-%m-%d") in ph_set)
+    )
+    ef_res = evaluate_efsr_day(efsr_emp, dt_cur, is_wo_or_ph=is_woph)
+    ef_in_m = time_str_to_mins(ef_res.check_in)
+    ef_out_m = time_str_to_mins(ef_res.check_out)
+    st = ef_res.status
+    pol_note = ""
+    if (ef_in_m >= 0 or ef_out_m >= 0) and st not in ("CIN", "L", "L_NA", "LR", "HD_NA", "QD"):
+        pol_st, pol_note, late_used = evaluate_day(
+            emp_code, dt_cur, ef_in_m, ef_out_m, late_used, policy, ph_set,
+            master_map=master_map, dept_rules_map=dept_rules_map,
+        )
+        if st != "P-NT":
+            st = pol_st
+    ef_lines = [ln for ln in ef_res.comment.splitlines() if ln.strip()] if ef_res.comment else []
+    top_lines = [ln for ln in ef_lines if ln.startswith(("Local ", "Outstation "))]
+    rest_lines = [ln for ln in ef_lines if not ln.startswith(("Local ", "Outstation "))]
+    note_parts = top_lines + ([pol_note] if pol_note else []) + rest_lines
+    if st == "P":
+        note = ""
+    else:
+        note = "\n".join(note_parts)
+    c_fill = NO_TASK_ALLOC_FILL if (ef_res.no_task_allocated and st != "P-NT") else None
+    return st, note, c_fill, late_used, ef_res.is_outstation, ef_res.extra_days
+
+
+def _apply_wo_sandwich_to_map(
+    emp_code: str,
+    yr: int,
+    mo: int,
+    lo: int,
+    hi: int,
+    st_map: dict[int, str],
+    note_map: dict[int, str],
+    policy: PolicyConfig,
+    master_map: dict[str, tuple[str, str, str, str, str, str]],
+    dept_rules_map: dict[str, dict[str, object]],
+) -> None:
+    """Mark WO days between two Absent days (within 1..hi) as Absent."""
+    for d in range(lo, hi + 1):
+        if st_map.get(d) == "WO" and is_weekly_off(dt_mod.date(yr, mo, d)):
+            p = d - 1
+            while p >= 1 and is_wo_for_emp(emp_code, dt_mod.date(yr, mo, p), policy=policy, master_map=master_map, dept_rules_map=dept_rules_map):
+                p -= 1
+            n = d + 1
+            while n <= hi and is_wo_for_emp(emp_code, dt_mod.date(yr, mo, n), policy=policy, master_map=master_map, dept_rules_map=dept_rules_map):
+                n += 1
+            if p >= 1 and n <= hi and st_map.get(p) == "A" and st_map.get(n) == "A":
+                st_map[d] = "A"
+                p_str = dt_mod.date(yr, mo, p).strftime("%d-%b")
+                n_str = dt_mod.date(yr, mo, n).strftime("%d-%b")
+                sw_note = f"WO treated as Absent - absent on {p_str} and {n_str}"
+                note_map[d] = f"{sw_note}\n{note_map[d]}" if note_map.get(d) else sw_note
+
+
+def _write_attendance_sheet(
+    ws,
+    sheet_blocks: list[dict[str, object]],
+    comp_label: str,
+    yr: int,
+    mo: int,
+    max_day: int,
+    days_in_mo: int,
+    day_col: dict[int, int],
+    policy: PolicyConfig,
+    ph_set: set[str],
+    master_map: dict[str, tuple[str, str, str, str, str, str]],
+    dept_rules_map: dict[str, dict[str, object]],
+    fills: dict[str, PatternFill],
+    not_in_master: list[str],
+    efsr_ds: EFSRDataset | None = None,
+) -> None:
+    """Populate and format a single attendance register worksheet."""
+    has_efsr = efsr_ds is not None
+    sum_col_count = 13 if has_efsr else 10
+    dt_first = dt_mod.date(yr, mo, 1)
+    ws["A1"] = f"ATTENDANCE REGISTER - {comp_label} - {dt_first.strftime('%B %Y').upper()}"
+    ws["A1"].font = Font(bold=True, size=14)
+    ws["A2"] = (
+        f"Company: {comp_label} | IN {hm(policy.std_in)} | Grace up to {hm(policy.grace_upto)} "
+        f"({policy.grace_max} times) | LM after 09:35 post-grace | R&D: 10:15 | RCP: 10:00 | "
+        "WO = Sun + 2nd Sat | WO/PH work: full(>=7:00)=PW / partial=HW"
+    )
+    ws["A2"].font = Font(italic=True)
+
+    headers = ["Sr No", "Emp ID", "Department", "MIS Name", "ESSL Name", "Company", "Type", "Region"]
+    for idx, h in enumerate(headers, start=1):
+        ws.cell(row=4, column=idx, value=h)
+
+    first_day_col = 9
+    last_day_col = 8 + days_in_mo
+    for d in range(1, days_in_mo + 1):
+        dt_cur = dt_mod.date(yr, mo, d)
+        c_day = 8 + d
+        ws.cell(row=4, column=c_day, value=d)
+        ws.cell(row=5, column=c_day, value=dt_cur.strftime("%a"))
+        if is_weekly_off(dt_cur):
+            fill = PatternFill(start_color="D9D9D9", end_color="D9D9D9", fill_type="solid")
+            ws.cell(row=4, column=c_day).fill = fill
+            ws.cell(row=5, column=c_day).fill = fill
+        elif dt_cur.strftime("%Y-%m-%d") in ph_set:
+            fill = PatternFill(start_color="CCE5FF", end_color="CCE5FF", fill_type="solid")
+            ws.cell(row=4, column=c_day).fill = fill
+            ws.cell(row=5, column=c_day).fill = fill
+
+    col_sum = last_day_col + 1
+    sum_headers = ["P", "LM", "EG", "HD", "A", "WO", "Grace Late Used", "PH", "L", "WFH"]
+    if has_efsr:
+        sum_headers.extend(["P-NT", "Outstation Days", "Extra Days"])
+    for offset, sh in enumerate(sum_headers):
+        ws.cell(row=4, column=col_sum + offset, value=sh)
+
+    out_row = 6
+    thin_side = Side(style="thin", color="A6A6A6")
+    thin_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+    for idx, b in enumerate(sheet_blocks, start=1):
+        emp_code = str(b["code"])
+        st_a, note_a, late_used = compute_month(
+            emp_code, yr, mo, max_day, day_col,
+            b["in_a"], b["out_a"], 1, max_day, {}, policy, ph_set,
+            master_map=master_map, dept_rules_map=dept_rules_map,
+        )
+        ws.cell(row=out_row, column=1, value=idx)
+        id_cell = ws.cell(row=out_row, column=2, value=emp_code)
+        id_cell.number_format = "@"
+
+        rec = b["rec"]
+        emp_type = rec[4].strip().upper() if rec else ""
+        if rec:
+            ws.cell(row=out_row, column=3, value=rec[1])
+            ws.cell(row=out_row, column=4, value=rec[0])
+            ws.cell(row=out_row, column=5, value=rec[2])
+            ws.cell(row=out_row, column=6, value=rec[5])
+            ws.cell(row=out_row, column=7, value=rec[4])
+            ws.cell(row=out_row, column=8, value=rec[6])
+        else:
+            not_in_master.append(emp_code)
+            ws.cell(row=out_row, column=3, value="Not in master")
+            ws.cell(row=out_row, column=4, value="")
+            ws.cell(row=out_row, column=5, value=str(b["name"]))
+            ws.cell(row=out_row, column=6, value="")
+            ws.cell(row=out_row, column=7, value="")
+            ws.cell(row=out_row, column=8, value="")
+
+        efsr_emp = (
+            efsr_ds.get_emp(
+                emp_code,
+                rec[0] if rec else str(b["name"]),
+                rec[2] if rec else "",
+            )
+            if efsr_ds is not None
+            else None
+        )
+        outstation_days = 0
+        extra_days_total = 0.0
+        final_st: dict[int, str] = {}
+        final_note: dict[int, str] = {}
+        final_fill: dict[int, PatternFill | None] = {}
+        efsr_applied = False
+
+        for d in range(1, max_day + 1):
+            dt_cur = dt_mod.date(yr, mo, d)
+            st = st_a.get(d, "")
+            note = note_a.get(d, "")
+            c_fill: PatternFill | None = None
+
+            if efsr_emp is not None and emp_type in ("EFSR", "ESSL+EFSR", ""):
+                has_fj_punch = b["in_a"].get(d, -1) >= 0 or b["out_a"].get(d, -1) >= 0
+                has_ef_day = (
+                    dt_cur in efsr_emp.days
+                    or dt_cur in efsr_emp.checkins
+                    or dt_cur in efsr_emp.tasks
+                    or dt_cur in efsr_emp.distances
+                    or dt_cur in efsr_emp.leaves
+                )
+                if has_ef_day:
+                    if emp_type == "ESSL+EFSR" and has_fj_punch and not (
+                        dt_cur in efsr_emp.days and str(efsr_emp.days[dt_cur].get("actual", "")).strip().upper() in ("L", "L_NA")
+                    ):
+                        # Keep ESSL status; enrich comment and count distance extra days
+                        ef_res = evaluate_efsr_day(
+                            efsr_emp, dt_cur,
+                            is_wo_or_ph=is_wo_for_emp(emp_code, dt_cur, policy=policy, master_map=master_map, dept_rules_map=dept_rules_map) or (dt_cur.strftime("%Y-%m-%d") in ph_set),
+                        )
+                        if st != "P" and ef_res.comment:
+                            note = f"{note}\n[EFSR] {ef_res.comment}" if note else f"[EFSR] {ef_res.comment}"
+                        if ef_res.is_outstation:
+                            outstation_days += 1
+                        extra_days_total += ef_res.extra_days
+                    else:
+                        efsr_applied = True
+                        st, ef_note, c_fill, late_used, is_out, ex_d = _evaluate_efsr_day_with_policy(
+                            emp_code, dt_cur, efsr_emp, late_used, policy, ph_set, master_map, dept_rules_map,
+                        )
+                        if ef_note:
+                            note = ef_note
+                        if is_out:
+                            outstation_days += 1
+                        extra_days_total += ex_d
+
+            final_st[d] = st
+            final_note[d] = note
+            final_fill[d] = c_fill
+
+        # Apply WO sandwich rule across EFSR-evaluated days within 1..max_day
+        if efsr_applied:
+            _apply_wo_sandwich_to_map(
+                emp_code, yr, mo, 1, max_day, final_st, final_note, policy, master_map, dept_rules_map,
+            )
+
+        for d in range(1, max_day + 1):
+            st = final_st.get(d, "")
+            if st:
+                _apply_status_cell(
+                    ws.cell(row=out_row, column=8 + d),
+                    st,
+                    final_note.get(d, ""),
+                    paint=True,
+                    fills=fills,
+                    custom_fill=final_fill.get(d),
+                )
+
+        if max_day >= 1:
+            apply_sandwich_to_row(
+                ws, out_row, first_day_col, first_day_col + max_day - 1,
+                yr, mo, ph_set, fills=fills, policy=policy,
+            )
+
+        _write_summary_formulas(ws, out_row, first_day_col, last_day_col, col_sum, has_efsr=has_efsr)
+        ws.cell(row=out_row, column=col_sum + 6, value=late_used)
+        if has_efsr:
+            ws.cell(row=out_row, column=col_sum + 11, value=outstation_days)
+            ws.cell(row=out_row, column=col_sum + 12, value=extra_days_total)
+        out_row += 1
+
+    last_emp_row = out_row - 1
+    hdr_fill = PatternFill(start_color="1F4E79", end_color="1F4E79", fill_type="solid")
+    sum_fill = PatternFill(start_color="DDEBF7", end_color="DDEBF7", fill_type="solid")
+    center = Alignment(horizontal="center", vertical="center")
+
+    for r in range(4, 6):
+        for c in range(1, col_sum + sum_col_count):
+            cell = ws.cell(row=r, column=c)
+            cell.font = Font(bold=True, color="FFFFFF" if (r == 4 and c <= 8) else "000000")
+            cell.alignment = center
+            if r == 4 and c <= 8:
+                cell.fill = hdr_fill
+            elif c >= col_sum:
+                cell.fill = sum_fill
+
+    for r in range(4, max(5, last_emp_row) + 1):
+        for c in range(1, col_sum + sum_col_count):
+            cell = ws.cell(row=r, column=c)
+            cell.border = thin_border
+            if r >= 6 and c >= first_day_col:
+                cell.alignment = center
+
+    if last_emp_row >= 6:
+        rng_str = f"{get_column_letter(first_day_col)}6:{get_column_letter(last_day_col)}{last_emp_row}"
+        for code in ALL_STATUS_CODES:
+            ws.conditional_formatting.add(
+                rng_str, CellIsRule(operator="equal", formula=[f'"{code}"'], fill=fills[code])
+            )
+
+        dv = DataValidation(type="list", formula1=f'"{",".join(ALL_STATUS_CODES)}"', allow_blank=True)
+        dv.showErrorMessage = False
+        ws.add_data_validation(dv)
+        dv.add(rng_str)
+
+    widths = {1: 6, 2: 9, 3: 20, 4: 28, 5: 28, 6: 10, 7: 12, 8: 14}
+    for c, w in widths.items():
+        ws.column_dimensions[get_column_letter(c)].width = w
+    for c in range(first_day_col, last_day_col + 1):
+        ws.column_dimensions[get_column_letter(c)].width = 4.5
+    for c in range(col_sum, col_sum + 6):
+        ws.column_dimensions[get_column_letter(c)].width = 5
+    ws.column_dimensions[get_column_letter(col_sum + 6)].width = 15
+    for c in range(col_sum + 7, col_sum + sum_col_count):
+        ws.column_dimensions[get_column_letter(c)].width = 12 if c >= col_sum + 11 else 6
+
+    ws.freeze_panes = "I6"
+    ws.page_setup.orientation = ws.ORIENTATION_LANDSCAPE
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+
+
+def _write_out_sheets(
+    wb_out: openpyxl.Workbook,
+    blocks: list[dict[str, object]],
+    company: str,
+    yr: int,
+    mo: int,
+    max_day: int,
+    days_in_mo: int,
+    day_col: dict[int, int],
+    policy: PolicyConfig,
+    ph_set: set[str],
+    master_map: dict[str, tuple[str, str, str, str, str, str]],
+    dept_rules_map: dict[str, dict[str, object]],
+    fills: dict[str, PatternFill],
+    efsr_ds: EFSRDataset | None = None,
+) -> list[str]:
+    """Write either 3 company sheets (IAM, KIAM, IESG) for ALL or a single sheet."""
+    not_in_master: list[str] = []
+    if company == "ALL":
+        company_order = ["IAM", "KIAM", "IESG"]
+        grouped: dict[str, list[dict[str, object]]] = {c: [] for c in company_order}
+        extra: list[dict[str, object]] = []
+        for b in blocks:
+            rec = b["rec"]
+            c_tag = rec[5].strip().upper() if rec else ""
+            if c_tag in grouped:
+                grouped[c_tag].append(b)
+            else:
+                extra.append(b)
+
+        for idx, comp_name in enumerate(company_order):
+            ws = wb_out.active if idx == 0 else wb_out.create_sheet(comp_name)
+            ws.title = comp_name
+            _write_attendance_sheet(
+                ws, grouped[comp_name], comp_name, yr, mo, max_day, days_in_mo,
+                day_col, policy, ph_set, master_map, dept_rules_map, fills, not_in_master,
+                efsr_ds=efsr_ds,
+            )
+        if extra:
+            ws_extra = wb_out.create_sheet("NOT_IN_MASTER")
+            _write_attendance_sheet(
+                ws_extra, extra, "NOT_IN_MASTER", yr, mo, max_day, days_in_mo,
+                day_col, policy, ph_set, master_map, dept_rules_map, fills, not_in_master,
+                efsr_ds=efsr_ds,
+            )
+    else:
+        dt_first = dt_mod.date(yr, mo, 1)
+        ws = wb_out.active
+        ws.title = f"Attendance {dt_first.strftime('%b-%Y')}"
+        _write_attendance_sheet(
+            ws, blocks, company, yr, mo, max_day, days_in_mo,
+            day_col, policy, ph_set, master_map, dept_rules_map, fills, not_in_master,
+            efsr_ds=efsr_ds,
+        )
+    return not_in_master
+
+
+def generate_attendance(
+    form_j_path: str,
+    out_path: str,
+    company: str,
+    policy: PolicyConfig,
+    log_cb: Callable[[str], None] | None = None,
+    efsr_paths: dict[str, str] | None = None,
+    till_current_date: bool = True,
+    as_of_date: dt_mod.date | None = None,
+) -> dict[str, object]:
+    """Generate a formatted attendance register .xlsx from Form J and/or EFSR reports."""
+    def log(msg: str) -> None:
+        if log_cb:
+            log_cb(msg)
+
+    ph_set = set(policy.public_holidays)
+    excl_set = {norm_id(k) for k in policy.exclude_ids}
+    company = company.upper().strip() or "ALL"
+    master_map = merged_master(policy)
+    dept_rules_map = {k.strip().lower(): v for k, v in policy.dept_rules.items()}
+    fills = get_status_fills(policy)
+
+    efsr_ds: EFSRDataset | None = None
+    if efsr_paths and any(str(v).strip() for v in efsr_paths.values()):
+        efsr_ds = load_efsr_dataset(efsr_paths, master_map, log_cb=log)
+
+    has_form_j = bool(form_j_path and str(form_j_path).strip() and os.path.exists(form_j_path))
+    if not has_form_j and efsr_ds is None:
+        raise ValueError("Please provide a Form J report or EFSR export files.")
+
+    wb_src = None
+    tmp_dir = None
+    try:
+        blocks: list[dict[str, object]] = []
+        seen_codes: set[str] = set()
+        left_skipped = 0
+        excl_skipped = 0
+        comp_skipped = 0
+        nim_empty_skipped = 0
+        bad_blocks = 0
+        form_j_comp_counts: dict[str, int] = {}
+
+        if has_form_j:
+            log(f"Opening Form J: {form_j_path}")
+            wb_src, tmp_dir = _open_workbook_with_xls_support(form_j_path, data_only=True)
+            mo, yr, day_col, max_day, parsed_sheets = _iter_form_j_sheets(wb_src, log_cb=log)
+            days_in_mo = calendar.monthrange(yr, mo)[1]
+            log(
+                f"Parsed Form J for {dt_mod.date(yr, mo, 1).strftime('%B %Y')} "
+                f"(days 1..{max_day}, {len(parsed_sheets)} sheet(s))."
+            )
+
+            for src, hdr_row, name_col, s_day_col, s_max_day in parsed_sheets:
+                for r in range(hdr_row + 1, src.max_row + 1):
+                    t = _cell_text(src, r, name_col).strip()
+                    if t.lower().startswith("name:"):
+                        in_lbl = _cell_text(src, r + 1, name_col + 1).strip().lower()
+                        out_lbl = _cell_text(src, r + 2, name_col + 1).strip().lower()
+                        if in_lbl != "intime" or out_lbl != "outtime":
+                            bad_blocks += 1
+                            continue
+                        code = extract_id(_cell_text(src, r + 1, name_col))
+                        nid = norm_id(code)
+                        if nid in seen_codes:
+                            continue
+                        rec = master_map.get(nid)
+                        if company != "ALL":
+                            if not rec or rec[5].upper() != company:
+                                comp_skipped += 1
+                                continue
+                        if nid in excl_set:
+                            excl_skipped += 1
+                            continue
+                        if is_left_id(code, policy):
+                            left_skipped += 1
+                            continue
+                        in_a, out_a = read_block(src, r, s_day_col, s_max_day)
+                        has_any_punch = any(in_a.get(d, -1) >= 0 or out_a.get(d, -1) >= 0 for d in range(1, s_max_day + 1))
+                        if rec is None and not has_any_punch:
+                            nim_empty_skipped += 1
+                            continue
+                        c_tag = rec[5].upper() if rec else "NOT_IN_MASTER"
+                        form_j_comp_counts[c_tag] = form_j_comp_counts.get(c_tag, 0) + 1
+                        seen_codes.add(nid)
+                        blocks.append({
+                            "code": code,
+                            "name": t[5:].strip(),
+                            "in_a": in_a,
+                            "out_a": out_a,
+                            "rec": rec,
+                        })
+        else:
+            if efsr_ds is None or not efsr_ds.year or not efsr_ds.month:
+                raise ValueError("Could not determine month/year from EFSR files.")
+            yr, mo = efsr_ds.year, efsr_ds.month
+            days_in_mo = calendar.monthrange(yr, mo)[1]
+            max_day = days_in_mo
+            day_col = {d: d for d in range(1, max_day + 1)}
+            log(f"EFSR-only mode for {dt_mod.date(yr, mo, 1).strftime('%B %Y')} (days 1..{max_day}).")
+
+        master_added_no_formj = 0
+        for nid, rec in master_map.items():
+            if nid not in seen_codes and nid not in excl_set and not is_left_id(nid, policy):
+                if company == "ALL" or rec[5].upper() == company:
+                    master_added_no_formj += 1
+                    seen_codes.add(nid)
+                    blocks.append({
+                        "code": rec[3],
+                        "name": rec[2] or rec[0],
+                        "in_a": {d: -1 for d in range(1, 32)},
+                        "out_a": {d: -1 for d in range(1, 32)},
+                        "rec": rec,
+                    })
+
+        if efsr_ds is not None and company == "ALL":
+            for e_key, e_emp in efsr_ds.employees.items():
+                if e_key.startswith("NAME:") or e_key in seen_codes or e_key in excl_set or is_left_id(e_key, policy):
+                    continue
+                if e_emp.days or e_emp.checkins or e_emp.tasks:
+                    seen_codes.add(e_key)
+                    blocks.append({
+                        "code": e_key,
+                        "name": e_emp.emp_name or e_key,
+                        "in_a": {d: -1 for d in range(1, 32)},
+                        "out_a": {d: -1 for d in range(1, 32)},
+                        "rec": master_map.get(e_key),
+                    })
+
+        fj_summary = ", ".join(f"{k}: {v}" for k, v in sorted(form_j_comp_counts.items())) or "none"
+        log(
+            f"Form J blocks -> {fj_summary} | Master not in Form J: {master_added_no_formj} | "
+            f"Skipped LEFT: {left_skipped} | Skipped inactive Not-in-Master (0 punches): {nim_empty_skipped}"
+        )
+
+        if not blocks:
+            raise ValueError(f"No active employees found for company: {company}")
+
+        def sort_key(b: dict[str, object]) -> tuple[str, str]:
+            rec = b["rec"]
+            if rec:
+                dept = rec[1].strip().upper()
+                nm = (rec[0] or rec[2]).strip().upper()
+            else:
+                dept = "NOT IN MASTER"
+                nm = str(b["name"]).strip().upper()
+            return dept, nm
+
+        blocks.sort(key=sort_key)
+
+        calc_max_day = max_day
+        if till_current_date:
+            ref_dt = as_of_date or dt_mod.date.today()
+            if (yr, mo) == (ref_dt.year, ref_dt.month):
+                calc_max_day = min(max_day, ref_dt.day)
+            elif (yr, mo) > (ref_dt.year, ref_dt.month):
+                calc_max_day = 0
+            log(f"Calculating attendance till current date: day 1..{calc_max_day} (as of {ref_dt.isoformat()})")
+
+        wb_out = openpyxl.Workbook()
+        not_in_master = _write_out_sheets(
+            wb_out, blocks, company, yr, mo, calc_max_day, days_in_mo,
+            day_col, policy, ph_set, master_map, dept_rules_map, fills,
+            efsr_ds=efsr_ds,
+        )
+
+        wb_out.save(out_path)
+        try:
+            sync_master_to_db(policy)
+            import_register_to_db(out_path)
+        except Exception:
+            pass
+        log(f"Saved attendance register to: {out_path}")
+        return {
+            "employees": len(blocks),
+            "left_skipped": left_skipped,
+            "excl_skipped": excl_skipped,
+            "comp_skipped": comp_skipped,
+            "not_in_master": not_in_master,
+            "bad_blocks": bad_blocks,
+            "out_path": out_path,
+        }
+    finally:
+        if wb_src is not None:
+            wb_src.close()
+        if tmp_dir:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _find_day_header(ws, mo: int, yr: int) -> tuple[int, dict[int, int]] | None:
+    for r in range(1, min(ws.max_row, 20) + 1):
+        tmp: dict[int, int] = {}
+        prev = 0
+        inc = 0
+        for c in range(1, min(ws.max_column, 150) + 1):
+            v = ws.cell(row=r, column=c).value
+            d = 0
+            if isinstance(v, dt_mod.datetime) and v.month == mo and v.year == yr:
+                d = v.day
+            elif isinstance(v, (int, float)) and 1 <= v <= 31 and v == int(v):
+                d = int(v)
+            elif isinstance(v, str) and v.strip().isdigit():
+                val = int(v.strip())
+                if 1 <= val <= 31:
+                    d = val
+            if d > 0:
+                tmp.setdefault(d, c)
+                if d > prev:
+                    inc += 1
+                prev = d
+        if inc >= 9:
+            return r, tmp
+    return None
+
+
+def update_finalised_attendance(
+    form_j_path: str,
+    finalised_path: str,
+    lo: int,
+    hi: int,
+    policy: PolicyConfig,
+    log_cb: Callable[[str], None] | None = None,
+    month: int | None = None,
+    year: int | None = None,
+    efsr_paths: dict[str, str] | None = None,
+    till_current_date: bool = True,
+    as_of_date: dt_mod.date | None = None,
+) -> dict[str, object]:
+    """Update a finalised .xlsx/.xlsm attendance sheet for day range [lo..hi] from Form J and/or EFSR."""
+    def log(msg: str) -> None:
+        if log_cb:
+            log_cb(msg)
+
+    fin_p = Path(finalised_path)
+    if fin_p.suffix.lower() not in (".xlsx", ".xlsm"):
+        raise ValueError("Finalised file must be .xlsx or .xlsm.")
+
+    ph_set = set(policy.public_holidays)
+    excl_set = {norm_id(k) for k in policy.exclude_ids}
+    master_map = merged_master(policy)
+    dept_rules_map = {k.strip().lower(): v for k, v in policy.dept_rules.items()}
+    fills = get_status_fills(policy)
+
+    efsr_ds: EFSRDataset | None = None
+    if efsr_paths and any(str(v).strip() for v in efsr_paths.values()):
+        efsr_ds = load_efsr_dataset(efsr_paths, master_map, log_cb=log)
+
+    has_form_j = bool(form_j_path and str(form_j_path).strip() and os.path.exists(form_j_path))
+    if not has_form_j and efsr_ds is None:
+        raise ValueError("Please provide a Form J report or EFSR export files.")
+
+    wb_src = None
+    tmp_dir = None
+    try:
+        parsed_sheets: list[tuple[object, int, int, dict[int, int], int]] = []
+        if has_form_j:
+            wb_src, tmp_dir = _open_workbook_with_xls_support(form_j_path, data_only=True)
+            mo, yr, _, max_day, parsed_sheets = _iter_form_j_sheets(
+                wb_src, default_mo=month, default_yr=year, log_cb=log
+            )
+            if month and year and 1 <= month <= 12 and year >= 2000:
+                mo, yr = month, year
+            days_in_mo = calendar.monthrange(yr, mo)[1]
+        else:
+            yr = int(year or (efsr_ds.year if efsr_ds else 0) or 0)
+            mo = int(month or (efsr_ds.month if efsr_ds else 0) or 0)
+            if not (1 <= mo <= 12) or yr < 2000:
+                raise ValueError("Could not determine month/year from EFSR files.")
+            days_in_mo = calendar.monthrange(yr, mo)[1]
+            max_day = days_in_mo
+
+        eff_hi = min(hi, max_day, days_in_mo)
+        if till_current_date:
+            ref_dt = as_of_date or dt_mod.date.today()
+            if (yr, mo) == (ref_dt.year, ref_dt.month):
+                eff_hi = min(eff_hi, ref_dt.day)
+            elif (yr, mo) > (ref_dt.year, ref_dt.month):
+                eff_hi = 0
+            log(f"Updating attendance till current date: day {lo}..{eff_hi} (as of {ref_dt.isoformat()})")
+
+        if lo < 1 or hi < lo or hi > days_in_mo:
+            raise ValueError(f"Invalid day range {lo}..{hi} for {mo}/{yr} (daysInMonth={days_in_mo}).")
+
+        backup_path = str(fin_p.with_name(f"{fin_p.stem}_backup{fin_p.suffix}"))
+        shutil.copy2(finalised_path, backup_path)
+        log(f"Backup saved: {backup_path}")
+
+        keep_vba = fin_p.suffix.lower() == ".xlsm"
+        wb_fin = openpyxl.load_workbook(finalised_path, keep_vba=keep_vba)
+        fin_sheets: list[tuple[object, int, dict[int, int]]] = []
+        for ws in wb_fin.worksheets:
+            if ws.title.lower() == "change log":
+                continue
+            found_hdr = _find_day_header(ws, mo, yr)
+            if found_hdr:
+                fin_sheets.append((ws, found_hdr[0], found_hdr[1]))
+        if not fin_sheets:
+            raise ValueError("Could not find day header row in the finalised sheet.")
+
+        row_map: dict[str, tuple[object, int, dict[int, int]]] = {}
+        dup_keys: set[str] = set()
+        for ws_fin, f_hdr, f_day in fin_sheets:
+            f_code = 2
+            for r_chk in range(max(1, f_hdr - 1), f_hdr + 2):
+                for c_chk in range(1, 13):
+                    txt = _cell_text(ws_fin, r_chk, c_chk).strip().lower()
+                    if txt == "id" or "code" in txt or ("emp" in txt and "id" in txt):
+                        f_code = c_chk
+                        break
+
+            for r in range(f_hdr + 1, ws_fin.max_row + 1):
+                k = key_id(_cell_text(ws_fin, r, f_code))
+                if k:
+                    if k in row_map:
+                        dup_keys.add(k)
+                    else:
+                        row_map[k] = (ws_fin, r, f_day)
+
+        done_ids: set[str] = set()
+        updated = 0
+        off_updated = 0
+        off_kept = 0
+        filled_blank = 0
+        skipped_existing = 0
+        left_skipped = 0
+        dup_skipped = 0
+        fj_punched_days: dict[str, set[int]] = {}
+        fj_filled_absent: dict[str, set[int]] = {}
+
+        for src, hdr_row, name_col, s_day_col, s_max_day in parsed_sheets:
+            for r in range(hdr_row + 1, src.max_row + 1):
+                t = _cell_text(src, r, name_col).strip()
+                if not t.lower().startswith("name:"):
+                    continue
+                in_lbl = _cell_text(src, r + 1, name_col + 1).strip().lower()
+                out_lbl = _cell_text(src, r + 2, name_col + 1).strip().lower()
+                if in_lbl != "intime" or out_lbl != "outtime":
+                    continue
+                code = extract_id(_cell_text(src, r + 1, name_col))
+                nid = norm_id(code)
+                k = key_id(code)
+
+                if nid in excl_set or is_left_id(code, policy):
+                    left_skipped += 1
+                    continue
+                if k in dup_keys:
+                    dup_skipped += 1
+                    continue
+                if k not in row_map or k in done_ids:
+                    continue
+
+                done_ids.add(k)
+                ws_fin, f_row, f_day = row_map[k]
+                in_a, out_a = read_block(src, r, s_day_col, s_max_day)
+                fj_punched_days[k] = {d for d in range(lo, eff_hi + 1) if in_a.get(d, -1) >= 0 or out_a.get(d, -1) >= 0}
+                ext_st: dict[int, str] = {}
+                for d in range(1, days_in_mo + 1):
+                    if d in f_day:
+                        ext_st[d] = _cell_text(ws_fin, f_row, f_day[d]).strip().upper()
+
+                if eff_hi >= lo:
+                    st_a, note_a, _ = compute_month(
+                        code, yr, mo, min(s_max_day, eff_hi), s_day_col, in_a, out_a, lo, eff_hi, ext_st, policy, ph_set,
+                        master_map=master_map, dept_rules_map=dept_rules_map,
+                    )
+                else:
+                    st_a, note_a = {}, {}
+
+                for d in range(lo, eff_hi + 1):
+                    if d not in f_day:
+                        continue
+                    col_idx = f_day[d]
+                    cel = ws_fin.cell(row=f_row, column=col_idx)
+                    ex_val = _cell_text(ws_fin, f_row, col_idx).strip().upper()
+                    if ex_val in ("WO", "PH"):
+                        in_m, out_m = in_a[d], out_a[d]
+                        kind = "Public Holiday" if ex_val == "PH" else "Weekly Off"
+                        eff_r = resolve_emp_rules(code, policy, master_map=master_map, dept_rules_map=dept_rules_map)
+                        woph_full = int(eff_r["wo_ph_full_day_mins"])
+                        wk_st, wk_note = "", ""
+                        if in_m >= 0 and out_m > in_m:
+                            dur = out_m - in_m
+                            wk_st = "PW" if dur >= woph_full else "HW"
+                            lbl = "Present (full day)" if wk_st == "PW" else "Half day worked"
+                            wk_note = f"{lbl} on {kind}. {describe_punches(in_m, out_m)}"
+                        elif in_m >= 0 or out_m >= 0:
+                            wk_st = "HW"
+                            wk_note = f"Punch missing on {kind}. {describe_punches(in_m, out_m)}"
+                        if wk_st:
+                            _apply_status_cell(cel, wk_st, wk_note, paint=True, fills=fills)
+                            off_updated += 1
+                        else:
+                            off_kept += 1
+                    elif ex_val == "":
+                        st = st_a.get(d, "")
+                        if st:
+                            _apply_status_cell(cel, st, note_a.get(d, ""), paint=True, fills=fills)
+                            filled_blank += 1
+                            if st == "A" and d not in fj_punched_days[k]:
+                                fj_filled_absent.setdefault(k, set()).add(d)
+                    else:
+                        skipped_existing += 1
+                updated += 1
+
+        # Apply EFSR updates for EFSR & ESSL+EFSR employees in row_map
+        if efsr_ds is not None and eff_hi >= lo:
+            for k, (ws_fin, f_row, f_day) in row_map.items():
+                if k in dup_keys:
+                    continue
+                emp_code = _cell_text(ws_fin, f_row, 2).strip() or k
+                nid = norm_id(emp_code)
+                if nid in excl_set or is_left_id(emp_code, policy):
+                    continue
+                rec = master_map.get(nid)
+                emp_type = rec[4].strip().upper() if rec else _cell_text(ws_fin, f_row, 7).strip().upper()
+                if emp_type not in ("EFSR", "ESSL+EFSR", ""):
+                    continue
+                mis_nm = rec[0] if rec else _cell_text(ws_fin, f_row, 4).strip()
+                essl_nm = rec[2] if rec else _cell_text(ws_fin, f_row, 5).strip()
+                efsr_emp = efsr_ds.get_emp(emp_code, mis_nm, essl_nm)
+                if efsr_emp is None:
+                    continue
+
+                punched_set = fj_punched_days.get(k, set())
+                fj_abs_set = fj_filled_absent.get(k, set())
+                late_used = 0
+                ef_st_map: dict[int, str] = {}
+                ef_note_map: dict[int, str] = {}
+                ef_fill_map: dict[int, PatternFill | None] = {}
+                outstation_days = 0
+                extra_days_total = 0.0
+
+                for d in range(1, eff_hi + 1):
+                    dt_cur = dt_mod.date(yr, mo, d)
+                    has_ef_day = (
+                        dt_cur in efsr_emp.days
+                        or dt_cur in efsr_emp.checkins
+                        or dt_cur in efsr_emp.tasks
+                        or dt_cur in efsr_emp.distances
+                        or dt_cur in efsr_emp.leaves
+                    )
+                    if not has_ef_day:
+                        if d in f_day:
+                            ef_st_map[d] = _cell_text(ws_fin, f_row, f_day[d]).strip().upper()
+                        continue
+                    st, note, c_fill, late_used, is_out, ex_d = _evaluate_efsr_day_with_policy(
+                        emp_code, dt_cur, efsr_emp, late_used, policy, ph_set, master_map, dept_rules_map,
+                    )
+                    ef_st_map[d] = st
+                    ef_note_map[d] = note
+                    ef_fill_map[d] = c_fill
+                    if is_out:
+                        outstation_days += 1
+                    extra_days_total += ex_d
+
+                _apply_wo_sandwich_to_map(
+                    emp_code, yr, mo, 1, eff_hi, ef_st_map, ef_note_map, policy, master_map, dept_rules_map,
+                )
+
+                emp_touched = False
+                for d in range(lo, eff_hi + 1):
+                    if d not in f_day or d not in ef_st_map:
+                        continue
+                    if d in punched_set and ef_st_map[d] not in ("L", "L_NA"):
+                        continue
+                    col_idx = f_day[d]
+                    cel = ws_fin.cell(row=f_row, column=col_idx)
+                    ex_val = _cell_text(ws_fin, f_row, col_idx).strip().upper()
+                    new_st = ef_st_map[d]
+                    new_note = ef_note_map.get(d, "")
+                    new_fill = ef_fill_map.get(d)
+
+                    if ex_val == "" or d in fj_abs_set or (ex_val in ("WO", "PH") and new_st in ("PW", "HW")) or new_st in ("L", "L_NA"):
+                        _apply_status_cell(cel, new_st, new_note, paint=True, fills=fills, custom_fill=new_fill)
+                        if ex_val == "":
+                            filled_blank += 1
+                        elif d not in fj_abs_set:
+                            off_updated += 1
+                        emp_touched = True
+
+                # Update Outstation Days / Extra Days summary columns if present on the sheet
+                hdr_map = {
+                    _cell_text(ws_fin, 4, c).strip().lower(): c
+                    for c in range(1, ws_fin.max_column + 1)
+                }
+                if "outstation days" in hdr_map:
+                    ws_fin.cell(row=f_row, column=hdr_map["outstation days"], value=outstation_days)
+                if "extra days" in hdr_map:
+                    ws_fin.cell(row=f_row, column=hdr_map["extra days"], value=extra_days_total)
+                if emp_touched and k not in done_ids:
+                    updated += 1
+
+        # Re-evaluate Sandwich Policy (L / WFH / A across WO / PH) for all touched rows up to eff_hi
+        if eff_hi >= 1:
+            touched_keys = done_ids | set(row_map.keys() if efsr_ds is not None else ())
+            for k in touched_keys:
+                if k in dup_keys or k not in row_map:
+                    continue
+                ws_fin, f_row, f_day = row_map[k]
+                day_cols = [f_day[d] for d in range(1, eff_hi + 1) if d in f_day]
+                if day_cols:
+                    apply_sandwich_to_row(
+                        ws_fin, f_row, min(day_cols), max(day_cols),
+                        yr, mo, ph_set, fills=fills, policy=policy,
+                    )
+
+        wb_fin.save(finalised_path)
+        try:
+            import_register_to_db(finalised_path)
+        except Exception:
+            pass
+        log(f"Updated finalised file: {finalised_path}")
+        return {
+            "updated": updated,
+            "off_updated": off_updated,
+            "off_kept": off_kept,
+            "filled_blank": filled_blank,
+            "skipped_existing": skipped_existing,
+            "left_skipped": left_skipped,
+            "dup_skipped": dup_skipped,
+            "backup_path": backup_path,
+        }
+    finally:
+        if wb_src is not None:
+            wb_src.close()
+        if tmp_dir:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def parse_date_list(s: str, days_in_mo: int) -> list[int]:
+    """Parse day list like '5', '5-10', '5,8,10', or '5-10,15,20-22' into sorted days."""
+    days: set[int] = set()
+    for raw_tok in s.split(","):
+        tok = raw_tok.strip()
+        if not tok:
+            continue
+        if "-" in tok:
+            parts = tok.split("-", 1)
+            if not (parts[0].strip().isdigit() and parts[1].strip().isdigit()):
+                raise ValueError(f"Invalid range '{tok}'.")
+            lo, hi = int(parts[0].strip()), int(parts[1].strip())
+            if lo < 1 or hi > days_in_mo or hi < lo:
+                raise ValueError(f"Day range '{tok}' out of bounds (1..{days_in_mo}).")
+            for d in range(lo, hi + 1):
+                days.add(d)
+        else:
+            if not tok.isdigit():
+                raise ValueError(f"Invalid day '{tok}'.")
+            d = int(tok)
+            if d < 1 or d > days_in_mo:
+                raise ValueError(f"Day '{d}' out of bounds (1..{days_in_mo}).")
+            days.add(d)
+    if not days:
+        raise ValueError("No valid days specified.")
+    return sorted(days)
+
+
+def _sheet_month_year(ws) -> tuple[int, int]:
+    """Extract (month, year) from cell A1 title ('... - NOVEMBER 2026')."""
+    title = _cell_text(ws, 1, 1)
+    if "- " in title:
+        tail = title.rsplit("- ", 1)[-1].strip().lower()
+        for idx, mname in enumerate(MONTH_NAMES, start=1):
+            if mname in tail:
+                yr_m = re.search(r"(\d{4})", tail)
+                if yr_m:
+                    return idx, int(yr_m.group(1))
+    raise ValueError("Could not read month / year from sheet title (A1).")
+
+
+def _iter_attendance_sheets(wb) -> list[tuple[object, int, int]]:
+    """Find all attendance worksheets, header row (4), and P summary column."""
+    found: list[tuple[object, int, int]] = []
+    for ws in wb.worksheets:
+        if _cell_text(ws, 4, 1).strip().lower() != "sr no":
+            continue
+        col_sum = 0
+        for c in range(8, ws.max_column + 1):
+            if _cell_text(ws, 4, c).strip() == "P":
+                col_sum = c
+                break
+        if col_sum > 0:
+            found.append((ws, 4, col_sum))
+    return found
+
+
+def _get_attendance_sheet(wb) -> tuple[object, int, int]:
+    """Find the attendance worksheet, header row (4), and P summary column."""
+    sheets = _iter_attendance_sheets(wb)
+    for ws, hdr_r, col_sum in sheets:
+        if ws.title.lower().startswith("attendance"):
+            return ws, hdr_r, col_sum
+    if sheets:
+        return sheets[0]
+    raise ValueError("Selected sheet does not look like an attendance register (missing 'Sr No' in A4).")
+
+
+def _log_sheet_change(wb, action: str, emp_id: str, name: str, details: str) -> None:
+    """Append an audit entry to the 'Change Log' worksheet."""
+    import getpass
+
+    if "Change Log" in wb.sheetnames:
+        lg = wb["Change Log"]
+    else:
+        lg = wb.create_sheet("Change Log")
+        lg.append(["Date / Time", "User", "Action", "Emp ID", "Name", "Details"])
+        for c in range(1, 7):
+            lg.cell(row=1, column=c).font = Font(bold=True)
+
+    r = lg.max_row + 1
+    dt_cell = lg.cell(row=r, column=1, value=dt_mod.datetime.now())
+    dt_cell.number_format = "dd-mmm-yyyy hh:mm"
+    lg.cell(row=r, column=2, value=getpass.getuser())
+    lg.cell(row=r, column=3, value=action)
+    id_cell = lg.cell(row=r, column=4, value=str(emp_id))
+    id_cell.number_format = "@"
+    lg.cell(row=r, column=5, value=name)
+    lg.cell(row=r, column=6, value=details)
+
+
+def apply_sandwich_to_row(
+    ws,
+    r: int,
+    first_day_col: int,
+    last_day_col: int,
+    yr: int,
+    mo: int,
+    ph_set: set[str],
+    fills: dict[str, PatternFill] | None = None,
+    policy: PolicyConfig | None = None,
+) -> None:
+    """Re-evaluate Sandwich policy (L / WFH / A across WO / PH) for one row."""
+    emp_code = _cell_text(ws, r, 2).strip()
+
+    # Pass 1: revert previously sandwich-applied cells back to WO/PH
+    for c in range(first_day_col, last_day_col + 1):
+        d = c - first_day_col + 1
+        dt_cur = dt_mod.date(yr, mo, d)
+        cel = ws.cell(row=r, column=c)
+        cmt_txt = cel.comment.text.lower() if cel.comment is not None else ""
+        is_sand = ("sandwich policy" in cmt_txt) or ("wo treated as absent" in cmt_txt)
+        if is_sand:
+            if is_wo_for_emp(emp_code, dt_cur, policy=policy):
+                _apply_status_cell(cel, "WO", "", paint=True, fills=fills)
+            elif dt_cur.strftime("%Y-%m-%d") in ph_set:
+                _apply_status_cell(cel, "PH", "", paint=True, fills=fills)
+            else:
+                cel.comment = None
+
+    # Pass 2: re-apply sandwich where applicable
+    for c in range(first_day_col, last_day_col + 1):
+        d = c - first_day_col + 1
+        dt_cur = dt_mod.date(yr, mo, d)
+        cel = ws.cell(row=r, column=c)
+        cell_val = _cell_text(ws, r, c).strip().upper()
+        is_ph = dt_cur.strftime("%Y-%m-%d") in ph_set
+        if (cell_val == "WO" and is_wo_for_emp(emp_code, dt_cur, policy=policy)) or (cell_val == "PH" and is_ph):
+            left_val = ""
+            for i in range(c - 1, first_day_col - 1, -1):
+                lv = _cell_text(ws, r, i).strip().upper()
+                if lv and lv not in ("WO", "PH"):
+                    left_val = lv
+                    break
+            right_val = ""
+            for j in range(c + 1, last_day_col + 1):
+                rv = _cell_text(ws, r, j).strip().upper()
+                if rv and rv not in ("WO", "PH"):
+                    right_val = rv
+                    break
+
+            result_val = ""
+            if left_val in ("L", "A", "WFH") and right_val in ("L", "A", "WFH"):
+                if left_val == right_val:
+                    result_val = left_val
+                elif left_val == "A" or right_val == "A":
+                    result_val = "A"
+
+            if result_val:
+                comments_map = {
+                    "L": "EFSR Approved Leave (Sandwich policy)",
+                    "WFH": "Mail Received with Approval (Sandwich policy)",
+                    "A": "Absent (Sandwich policy)",
+                }
+                _apply_status_cell(cel, result_val, comments_map[result_val], paint=True, fills=fills)
+
+
+def load_sheet_employees_multi(sheet_path: str) -> list[tuple[str, int, str, str, str, str]]:
+    """Return list of (sheet_title, row, emp_id, name, dept, company) across all attendance sheets."""
+    wb = openpyxl.load_workbook(sheet_path, data_only=True)
+    try:
+        sheets = _iter_attendance_sheets(wb)
+        if not sheets:
+            _get_attendance_sheet(wb)
+        rows: list[tuple[str, int, str, str, str, str]] = []
+        for ws, _, _ in sheets:
+            for r in range(6, ws.max_row + 1):
+                emp_id = _cell_text(ws, r, 2).strip()
+                if not emp_id:
+                    continue
+                name = _cell_text(ws, r, 4).strip() or _cell_text(ws, r, 5).strip()
+                dept = _cell_text(ws, r, 3).strip()
+                comp = _cell_text(ws, r, 6).strip() or ws.title
+                rows.append((ws.title, r, emp_id, name, dept, comp))
+        return rows
+    finally:
+        wb.close()
+
+
+def load_sheet_employees(sheet_path: str) -> list[tuple[int, str, str, str]]:
+    """Return list of (row, emp_id, name, dept) across all attendance sheets."""
+    return [(r, emp_id, name, dept) for _, r, emp_id, name, dept, _ in load_sheet_employees_multi(sheet_path)]
+
+
+def apply_leave_or_override(
+    sheet_path: str,
+    emp_rows: list[int | tuple[str, int]],
+    status: str,
+    day_list_str: str,
+    comment: str,
+    policy: PolicyConfig,
+    log_cb: Callable[[str], None] | None = None,
+    month: int | None = None,
+    year: int | None = None,
+) -> dict[str, object]:
+    """Apply Leave / WFH / manual status across day_list_str for selected rows, with Sandwich & backup."""
+    def log(msg: str) -> None:
+        if log_cb:
+            log_cb(msg)
+
+    p = Path(sheet_path)
+    if p.suffix.lower() not in (".xlsx", ".xlsm"):
+        raise ValueError("Attendance file must be .xlsx or .xlsm.")
+    status = status.strip().upper()
+    if status not in ALL_STATUS_CODES:
+        raise ValueError(f"Invalid status '{status}'.")
+    if not emp_rows:
+        raise ValueError("No employees selected.")
+
+    backup_path = str(p.with_name(f"{p.stem}_backup{p.suffix}"))
+    shutil.copy2(sheet_path, backup_path)
+    log(f"Backup saved: {backup_path}")
+
+    keep_vba = p.suffix.lower() == ".xlsm"
+    wb = openpyxl.load_workbook(sheet_path, keep_vba=keep_vba)
+    sheets = _iter_attendance_sheets(wb)
+    if not sheets:
+        _get_attendance_sheet(wb)
+    sheet_map = {ws.title: (ws, col_sum) for ws, _, col_sum in sheets}
+    default_ws, _, default_col_sum = _get_attendance_sheet(wb)
+
+    if month and year and 1 <= month <= 12 and year >= 2000:
+        mo, yr = month, year
+    else:
+        mo, yr = _sheet_month_year(default_ws)
+    days_in_mo = calendar.monthrange(yr, mo)[1]
+    days = parse_date_list(day_list_str, days_in_mo)
+    ph_set = set(policy.public_holidays)
+    fills = get_status_fills(policy)
+
+    updated_cells = 0
+    for item in emp_rows:
+        if isinstance(item, tuple):
+            sh_title, r = item
+            ws, col_sum = sheet_map.get(sh_title, (default_ws, default_col_sum))
+        else:
+            ws, col_sum, r = default_ws, default_col_sum, int(item)
+        emp_id = _cell_text(ws, r, 2).strip()
+        name = _cell_text(ws, r, 4).strip() or _cell_text(ws, r, 5).strip()
+        fdc = _first_day_col(ws)
+        for d in days:
+            c = (fdc - 1) + d
+            if c <= col_sum - 1:
+                _apply_status_cell(ws.cell(row=r, column=c), status, comment, paint=True, fills=fills)
+                updated_cells += 1
+        apply_sandwich_to_row(ws, r, fdc, col_sum - 1, yr, mo, ph_set, fills=fills, policy=policy)
+        _log_sheet_change(wb, status, emp_id, name, f"{comment or status} on {day_list_str}")
+
+    wb.save(sheet_path)
+    try:
+        import_register_to_db(sheet_path)
+    except Exception:
+        pass
+    log(f"Updated {updated_cells} cell(s) across {len(emp_rows)} employee(s) -> {status}.")
+    return {
+        "updated_cells": updated_cells,
+        "employees": len(emp_rows),
+        "backup_path": backup_path,
+    }
+
+
+def mark_employees_left(
+    emp_items: list[tuple[str, str]],
+    policy: PolicyConfig,
+    sheet_path: str | None = None,
+    log_cb: Callable[[str], None] | None = None,
+) -> dict[str, object]:
+    """Mark employees as LEFT in config and optionally remove their rows from an attendance sheet."""
+    def log(msg: str) -> None:
+        if log_cb:
+            log_cb(msg)
+
+    if not emp_items:
+        raise ValueError("No employees selected to mark as LEFT.")
+
+    for emp_id, name in emp_items:
+        nid = norm_id(emp_id)
+        if nid:
+            policy.custom_left_ids[nid] = name or LEFT_DATA.get(nid, "")
+
+    removed_rows = 0
+    backup_path = ""
+    if sheet_path and os.path.exists(sheet_path):
+        p = Path(sheet_path)
+        if p.suffix.lower() not in (".xlsx", ".xlsm"):
+            raise ValueError("Attendance file must be .xlsx or .xlsm.")
+        backup_path = str(p.with_name(f"{p.stem}_backup{p.suffix}"))
+        shutil.copy2(sheet_path, backup_path)
+        log(f"Backup saved: {backup_path}")
+
+        keep_vba = p.suffix.lower() == ".xlsm"
+        wb = openpyxl.load_workbook(sheet_path, keep_vba=keep_vba)
+        sheets = _iter_attendance_sheets(wb)
+        if not sheets:
+            _get_attendance_sheet(wb)
+        target_keys = {key_id(eid) for eid, _ in emp_items if key_id(eid)}
+        for ws, _, _ in sheets:
+            rows_to_del = [
+                r for r in range(6, ws.max_row + 1)
+                if key_id(_cell_text(ws, r, 2)) in target_keys
+            ]
+            for r in sorted(rows_to_del, reverse=True):
+                ws.delete_rows(r, 1)
+                removed_rows += 1
+            # Renumber Sr No
+            sr = 0
+            for r in range(6, ws.max_row + 1):
+                if _cell_text(ws, r, 2).strip():
+                    sr += 1
+                    ws.cell(row=r, column=1, value=sr)
+        for emp_id, name in emp_items:
+            _log_sheet_change(wb, "LEFT", emp_id, name, "Marked LEFT via AttendanceGen")
+        wb.save(sheet_path)
+        log(f"Removed {removed_rows} row(s) from {sheet_path}.")
+
+    return {
+        "marked": len(emp_items),
+        "removed_rows": removed_rows,
+        "backup_path": backup_path,
+    }
+
+
+def add_employee_to_sheet(
+    emp_id: str,
+    mis_name: str,
+    dept: str,
+    essl_name: str,
+    company: str,
+    emp_type: str,
+    policy: PolicyConfig,
+    sheet_path: str | None = None,
+    log_cb: Callable[[str], None] | None = None,
+    region: str = "",
+) -> dict[str, object]:
+    """Add a new employee to custom master data and optionally append a row to an attendance sheet."""
+    def log(msg: str) -> None:
+        if log_cb:
+            log_cb(msg)
+
+    raw_id = emp_id.strip()
+    nid = norm_id(raw_id)
+    if not nid:
+        raise ValueError("Employee ID is required.")
+    mis_name = mis_name.strip()
+    if not mis_name:
+        raise ValueError("MIS Name is required.")
+    essl_name = essl_name.strip() or mis_name
+    dept = dept.strip()
+    company = company.strip().upper()
+    emp_type = emp_type.strip().upper() or "ESSL"
+    region = region.strip()
+
+    policy.custom_master[nid] = (mis_name, dept, essl_name, raw_id, emp_type, company, region)
+    try:
+        sync_master_to_db(policy)
+    except Exception:
+        pass
+    log(f"Saved employee {raw_id} ({mis_name}) to custom master.")
+
+    new_row = 0
+    backup_path = ""
+    if sheet_path and os.path.exists(sheet_path):
+        p = Path(sheet_path)
+        if p.suffix.lower() not in (".xlsx", ".xlsm"):
+            raise ValueError("Attendance file must be .xlsx or .xlsm.")
+        backup_path = str(p.with_name(f"{p.stem}_backup{p.suffix}"))
+        shutil.copy2(sheet_path, backup_path)
+        log(f"Backup saved: {backup_path}")
+
+        keep_vba = p.suffix.lower() == ".xlsm"
+        wb = openpyxl.load_workbook(sheet_path, keep_vba=keep_vba)
+        sheets = _iter_attendance_sheets(wb)
+        if not sheets:
+            _get_attendance_sheet(wb)
+
+        target_key = key_id(raw_id)
+        for s_ws, _, _ in sheets:
+            for r in range(6, s_ws.max_row + 1):
+                if key_id(_cell_text(s_ws, r, 2)) == target_key:
+                    raise ValueError(f"Employee ID '{raw_id}' is already on sheet '{s_ws.title}' (row {r}).")
+
+        ws, _, col_sum = sheets[0]
+        for s_ws, _, s_col_sum in sheets:
+            if s_ws.title.strip().upper() == company:
+                ws, col_sum = s_ws, s_col_sum
+                break
+
+        last_emp_row = 5
+        sr_count = 0
+        for r in range(6, ws.max_row + 1):
+            existing_id = _cell_text(ws, r, 2).strip()
+            if existing_id:
+                last_emp_row = r
+                sr_count += 1
+
+        new_row = last_emp_row + 1
+        first_day_col = _first_day_col(ws)
+        last_day_col = col_sum - 1
+        thin_side = Side(style="thin", color="A6A6A6")
+        thin_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+        center = Alignment(horizontal="center", vertical="center")
+
+        ws.cell(row=new_row, column=1, value=sr_count + 1)
+        id_cell = ws.cell(row=new_row, column=2, value=raw_id)
+        id_cell.number_format = "@"
+        ws.cell(row=new_row, column=3, value=dept)
+        ws.cell(row=new_row, column=4, value=mis_name)
+        ws.cell(row=new_row, column=5, value=essl_name)
+        ws.cell(row=new_row, column=6, value=company)
+        ws.cell(row=new_row, column=7, value=emp_type)
+        if first_day_col >= 9:
+            ws.cell(row=new_row, column=8, value=region)
+
+        try:
+            mo, yr = _sheet_month_year(ws)
+            days_in_mo = calendar.monthrange(yr, mo)[1]
+            ph_set = set(policy.public_holidays)
+            for d in range(1, days_in_mo + 1):
+                c = (first_day_col - 1) + d
+                if c <= last_day_col:
+                    dt_cur = dt_mod.date(yr, mo, d)
+                    if is_wo_for_emp(raw_id, dt_cur, policy=policy):
+                        _apply_status_cell(ws.cell(row=new_row, column=c), "WO", "", paint=True)
+                    elif dt_cur.strftime("%Y-%m-%d") in ph_set:
+                        _apply_status_cell(ws.cell(row=new_row, column=c), "PH", "", paint=True)
+        except ValueError:
+            pass
+
+        _write_summary_formulas(ws, new_row, first_day_col, last_day_col, col_sum)
+        ws.cell(row=new_row, column=col_sum + 6, value=0)
+
+        for c in range(1, col_sum + 10):
+            cel = ws.cell(row=new_row, column=c)
+            cel.border = thin_border
+            if c >= first_day_col:
+                cel.alignment = center
+
+        _log_sheet_change(wb, "ADD", raw_id, essl_name, f"Row {new_row}")
+        wb.save(sheet_path)
+        log(f"Added {raw_id} ({essl_name}) at row {new_row} in {sheet_path}.")
+
+    return {
+        "emp_id": raw_id,
+        "name": mis_name,
+        "new_row": new_row,
+        "backup_path": backup_path,
+    }
+
+
+def update_employee_details(
+    emp_id: str,
+    mis_name: str,
+    dept: str,
+    essl_name: str,
+    company: str,
+    emp_type: str,
+    policy: PolicyConfig,
+    sheet_path: str | None = None,
+    log_cb: Callable[[str], None] | None = None,
+    region: str = "",
+) -> dict[str, object]:
+    """Update an existing employee's details in custom master and optionally on an attendance sheet."""
+    def log(msg: str) -> None:
+        if log_cb:
+            log_cb(msg)
+
+    raw_id = emp_id.strip()
+    nid = norm_id(raw_id)
+    if not nid:
+        raise ValueError("Employee ID is required.")
+    mis_name = mis_name.strip()
+    if not mis_name:
+        raise ValueError("MIS Name is required.")
+    essl_name = essl_name.strip() or mis_name
+    dept = dept.strip()
+    company = company.strip().upper()
+    emp_type = emp_type.strip().upper() or "ESSL"
+    region = region.strip()
+
+    policy.custom_master[nid] = (mis_name, dept, essl_name, raw_id, emp_type, company, region)
+    try:
+        sync_master_to_db(policy)
+    except Exception:
+        pass
+    log(f"Updated master details for {raw_id} ({mis_name}).")
+
+    updated_rows = 0
+    backup_path = ""
+    if sheet_path and os.path.exists(sheet_path):
+        p = Path(sheet_path)
+        if p.suffix.lower() not in (".xlsx", ".xlsm"):
+            raise ValueError("Attendance file must be .xlsx or .xlsm.")
+        backup_path = str(p.with_name(f"{p.stem}_backup{p.suffix}"))
+        shutil.copy2(sheet_path, backup_path)
+        log(f"Backup saved: {backup_path}")
+
+        keep_vba = p.suffix.lower() == ".xlsm"
+        wb = openpyxl.load_workbook(sheet_path, keep_vba=keep_vba)
+        sheets = _iter_attendance_sheets(wb)
+        if not sheets:
+            _get_attendance_sheet(wb)
+        target_key = key_id(raw_id)
+        for ws, _, _ in sheets:
+            fdc = _first_day_col(ws)
+            for r in range(6, ws.max_row + 1):
+                if key_id(_cell_text(ws, r, 2)) == target_key:
+                    ws.cell(row=r, column=3, value=dept)
+                    ws.cell(row=r, column=4, value=mis_name)
+                    ws.cell(row=r, column=5, value=essl_name)
+                    ws.cell(row=r, column=6, value=company)
+                    ws.cell(row=r, column=7, value=emp_type)
+                    if fdc >= 9:
+                        ws.cell(row=r, column=8, value=region)
+                    updated_rows += 1
+        if updated_rows > 0:
+            _log_sheet_change(wb, "EDIT_EMP", raw_id, essl_name, f"Dept={dept}, Comp={company}, Type={emp_type}")
+            wb.save(sheet_path)
+            log(f"Updated {updated_rows} row(s) for {raw_id} in {sheet_path}.")
+        else:
+            log(f"ID {raw_id} not found on {sheet_path}; saved to Master only.")
+
+    return {
+        "emp_id": raw_id,
+        "name": mis_name,
+        "updated_rows": updated_rows,
+        "backup_path": backup_path,
+    }
+
+
+def download_bulk_employee_template(out_path: str) -> str:
+    """Create a formatted Excel bulk Add/Update/Left template with dropdowns and instructions."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Bulk_Employees"
+
+    headers = ["Action", "Emp ID", "MIS Name", "Department", "ESSL Name", "Company", "Type", "Region", "E-mail"]
+    hdr_fill = PatternFill(start_color="1F4E79", end_color="1F4E79", fill_type="solid")
+    hdr_font = Font(bold=True, color="FFFFFF")
+    center = Alignment(horizontal="center", vertical="center")
+    thin_side = Side(style="thin", color="A6A6A6")
+    thin_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+    for idx, title in enumerate(headers, start=1):
+        cel = ws.cell(row=1, column=idx, value=title)
+        cel.fill = hdr_fill
+        cel.font = hdr_font
+        cel.alignment = center
+        cel.border = thin_border
+
+    widths = {1: 12, 2: 14, 3: 28, 4: 22, 5: 28, 6: 12, 7: 14, 8: 16, 9: 30}
+    for col_idx, w in widths.items():
+        ws.column_dimensions[get_column_letter(col_idx)].width = w
+    ws.freeze_panes = "A2"
+
+    # Format Emp ID column as text for rows 2..500
+    for r in range(2, 501):
+        ws.cell(row=r, column=2).number_format = "@"
+
+    dv_action = DataValidation(type="list", formula1='"ADD,UPDATE,LEFT"', allow_blank=True)
+    dv_comp = DataValidation(type="list", formula1='"IESG,IAM,KIAM"', allow_blank=True)
+    dv_type = DataValidation(type="list", formula1='"ESSL,EFSR,ESSL+EFSR,CMS,RCP"', allow_blank=True)
+    ws.add_data_validation(dv_action)
+    ws.add_data_validation(dv_comp)
+    ws.add_data_validation(dv_type)
+    dv_action.add("A2:A500")
+    dv_comp.add("F2:F500")
+    dv_type.add("G2:G500")
+
+    # Instructions & Examples sheet
+    inst = wb.create_sheet("Instructions")
+    inst["A1"] = "Bulk Employee Upload Instructions"
+    inst["A1"].font = Font(bold=True, size=13, color="1F4E79")
+    notes = [
+        "1. Fill rows in the 'Bulk_Employees' sheet starting from Row 2.",
+        "2. Action must be ADD, UPDATE, or LEFT.",
+        "3. For ADD / UPDATE: Action, Emp ID, and MIS Name are required (ESSL Name defaults to MIS Name if blank).",
+        "4. For LEFT: Only Action = LEFT and Emp ID are required (MIS Name is optional).",
+        "5. If an Attendance Sheet is selected in Tab 5, ADD appends rows, UPDATE edits rows, and LEFT removes rows.",
+        "",
+        "Example Rows (do NOT copy into Bulk_Employees unless needed):",
+    ]
+    for idx, line in enumerate(notes, start=3):
+        inst.cell(row=idx, column=1, value=line)
+
+    ex_row = 11
+    for idx, title in enumerate(headers, start=1):
+        c = inst.cell(row=ex_row, column=idx, value=title)
+        c.fill = hdr_fill
+        c.font = hdr_font
+    examples = [
+        ["ADD", "20050", "Rahul Sharma", "Service & Support", "Rahul Sharma", "KIAM", "ESSL", "West", "rahul.sharma@company.com"],
+        ["UPDATE", "1062", "Akash Mohan Kumbhar", "R & D", "Akash Kumbhar", "IAM", "ESSL", "West", "akash.kumbhar@company.com"],
+        ["LEFT", "1858", "Mahindra Kumar", "", "", "", "", "", ""],
+    ]
+    for offset, row_vals in enumerate(examples, start=1):
+        for col_idx, val in enumerate(row_vals, start=1):
+            inst.cell(row=ex_row + offset, column=col_idx, value=val)
+    for col_idx, w in widths.items():
+        inst.column_dimensions[get_column_letter(col_idx)].width = w
+    inst.column_dimensions["A"].width = 14
+
+    wb.save(out_path)
+    return out_path
+
+
+def process_bulk_employee_file(
+    bulk_path: str,
+    policy: PolicyConfig,
+    sheet_path: str | None = None,
+    log_cb: Callable[[str], None] | None = None,
+) -> dict[str, object]:
+    """Process a bulk ADD/UPDATE/LEFT Excel file against Master/LEFT config and optional sheet."""
+    def log(msg: str) -> None:
+        if log_cb:
+            log_cb(msg)
+
+    wb_in = openpyxl.load_workbook(bulk_path, data_only=True, read_only=True)
+    try:
+        ws_in = wb_in["Bulk_Employees"] if "Bulk_Employees" in wb_in.sheetnames else wb_in.worksheets[0]
+        has_reg_col = _cell_text(ws_in, 1, 8).strip().lower() == "region"
+        ops: list[tuple[int, str, str, str, str, str, str, str, str, str]] = []
+        for r in range(2, ws_in.max_row + 1):
+            action = _cell_text(ws_in, r, 1).strip().upper()
+            emp_id = _cell_text(ws_in, r, 2).strip()
+            if not action and not emp_id:
+                continue
+            mis_name = _cell_text(ws_in, r, 3).strip()
+            dept = _cell_text(ws_in, r, 4).strip()
+            essl_name = _cell_text(ws_in, r, 5).strip() or mis_name
+            comp = _cell_text(ws_in, r, 6).strip().upper()
+            emp_type = _cell_text(ws_in, r, 7).strip().upper() or "ESSL"
+            if has_reg_col:
+                emp_region = _cell_text(ws_in, r, 8).strip()
+                emp_email = _cell_text(ws_in, r, 9).strip()
+            else:
+                emp_region = ""
+                emp_email = _cell_text(ws_in, r, 8).strip()
+            ops.append((r, action, emp_id, mis_name, dept, essl_name, comp, emp_type, emp_region, emp_email))
+    finally:
+        wb_in.close()
+
+    if not ops:
+        raise ValueError("No rows found in the bulk Excel file.")
+
+    wb_sheet = None
+    att_sheets: list[tuple[object, int, int]] = []
+    backup_path = ""
+    if sheet_path and os.path.exists(sheet_path):
+        p = Path(sheet_path)
+        if p.suffix.lower() not in (".xlsx", ".xlsm"):
+            raise ValueError("Attendance file must be .xlsx or .xlsm.")
+        backup_path = str(p.with_name(f"{p.stem}_backup{p.suffix}"))
+        shutil.copy2(sheet_path, backup_path)
+        log(f"Backup saved: {backup_path}")
+        wb_sheet = openpyxl.load_workbook(sheet_path, keep_vba=(p.suffix.lower() == ".xlsm"))
+        att_sheets = _iter_attendance_sheets(wb_sheet)
+        if not att_sheets:
+            _get_attendance_sheet(wb_sheet)
+
+    added = 0
+    updated = 0
+    left_marked = 0
+    sheet_added = 0
+    sheet_updated = 0
+    sheet_removed = 0
+    errors: list[str] = []
+
+    thin_side = Side(style="thin", color="A6A6A6")
+    thin_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+    center = Alignment(horizontal="center", vertical="center")
+
+    def find_sheet_rows(eid_key: str) -> list[tuple[object, int]]:
+        hits: list[tuple[object, int]] = []
+        for s_ws, _, _ in att_sheets:
+            for rr in range(6, s_ws.max_row + 1):
+                if key_id(_cell_text(s_ws, rr, 2)) == eid_key:
+                    hits.append((s_ws, rr))
+        return hits
+
+    def pick_target_sheet(comp_name: str) -> tuple[object, int]:
+        c_up = comp_name.strip().upper()
+        for s_ws, _, s_col_sum in att_sheets:
+            if s_ws.title.strip().upper() == c_up:
+                return s_ws, s_col_sum
+        return att_sheets[0][0], att_sheets[0][2]
+
+    for r_num, action, emp_id, mis_name, dept, essl_name, comp, emp_type, emp_region, emp_email in ops:
+        nid = norm_id(emp_id)
+        eid_key = key_id(emp_id)
+        if not nid:
+            errors.append(f"Row {r_num}: Missing Emp ID.")
+            continue
+
+        if action == "ADD":
+            if not mis_name:
+                errors.append(f"Row {r_num} ({emp_id}): MIS Name is required for ADD.")
+                continue
+            policy.custom_left_ids.pop(nid, None)
+            policy.custom_master[nid] = (mis_name, dept, essl_name, emp_id, emp_type, comp, emp_region)
+            if emp_email:
+                policy.emp_emails[nid] = emp_email
+            added += 1
+            if att_sheets and wb_sheet is not None:
+                if find_sheet_rows(eid_key):
+                    errors.append(f"Row {r_num} ({emp_id}): Already on sheet (saved to Master only).")
+                    continue
+                ws_target, col_sum = pick_target_sheet(comp)
+                fdc = _first_day_col(ws_target)
+                last_r = 5
+                for rr in range(6, ws_target.max_row + 1):
+                    if _cell_text(ws_target, rr, 2).strip():
+                        last_r = rr
+                new_r = last_r + 1
+                ws_target.cell(row=new_r, column=1, value=0)
+                id_c = ws_target.cell(row=new_r, column=2, value=emp_id)
+                id_c.number_format = "@"
+                ws_target.cell(row=new_r, column=3, value=dept)
+                ws_target.cell(row=new_r, column=4, value=mis_name)
+                ws_target.cell(row=new_r, column=5, value=essl_name)
+                ws_target.cell(row=new_r, column=6, value=comp)
+                ws_target.cell(row=new_r, column=7, value=emp_type)
+                if fdc >= 9:
+                    ws_target.cell(row=new_r, column=8, value=emp_region)
+                try:
+                    mo, yr = _sheet_month_year(ws_target)
+                    days_in_mo = calendar.monthrange(yr, mo)[1]
+                    ph_set = set(policy.public_holidays)
+                    for d in range(1, days_in_mo + 1):
+                        cc = (fdc - 1) + d
+                        if cc <= col_sum - 1:
+                            dt_cur = dt_mod.date(yr, mo, d)
+                            if is_wo_for_emp(emp_id, dt_cur, policy=policy):
+                                _apply_status_cell(ws_target.cell(row=new_r, column=cc), "WO", "", paint=True)
+                            elif dt_cur.strftime("%Y-%m-%d") in ph_set:
+                                _apply_status_cell(ws_target.cell(row=new_r, column=cc), "PH", "", paint=True)
+                except ValueError:
+                    pass
+                _write_summary_formulas(ws_target, new_r, fdc, col_sum - 1, col_sum)
+                ws_target.cell(row=new_r, column=col_sum + 6, value=0)
+                for cc in range(1, col_sum + 10):
+                    cel = ws_target.cell(row=new_r, column=cc)
+                    cel.border = thin_border
+                    if cc >= fdc:
+                        cel.alignment = center
+                _log_sheet_change(wb_sheet, "ADD", emp_id, essl_name, f"Bulk ADD row {new_r} ({ws_target.title})")
+                sheet_added += 1
+
+        elif action == "UPDATE":
+            if not mis_name:
+                errors.append(f"Row {r_num} ({emp_id}): MIS Name is required for UPDATE.")
+                continue
+            policy.custom_master[nid] = (mis_name, dept, essl_name, emp_id, emp_type, comp, emp_region)
+            if emp_email:
+                policy.emp_emails[nid] = emp_email
+            updated += 1
+            if att_sheets and wb_sheet is not None:
+                hits = find_sheet_rows(eid_key)
+                for s_ws, rr in hits:
+                    fdc = _first_day_col(s_ws)
+                    s_ws.cell(row=rr, column=3, value=dept)
+                    s_ws.cell(row=rr, column=4, value=mis_name)
+                    s_ws.cell(row=rr, column=5, value=essl_name)
+                    s_ws.cell(row=rr, column=6, value=comp)
+                    s_ws.cell(row=rr, column=7, value=emp_type)
+                    if fdc >= 9:
+                        s_ws.cell(row=rr, column=8, value=emp_region)
+                    sheet_updated += 1
+                if hits:
+                    _log_sheet_change(wb_sheet, "EDIT_EMP", emp_id, essl_name, "Bulk UPDATE")
+
+        elif action == "LEFT":
+            policy.custom_left_ids[nid] = mis_name or LEFT_DATA.get(nid, "")
+            left_marked += 1
+            if att_sheets and wb_sheet is not None:
+                hits = find_sheet_rows(eid_key)
+                for s_ws, rr in sorted(hits, key=lambda x: x[1], reverse=True):
+                    s_ws.delete_rows(rr, 1)
+                    sheet_removed += 1
+                if hits:
+                    _log_sheet_change(wb_sheet, "LEFT", emp_id, mis_name, "Bulk LEFT")
+        else:
+            errors.append(f"Row {r_num} ({emp_id}): Invalid action '{action}'. Use ADD, UPDATE, or LEFT.")
+
+    if att_sheets and wb_sheet is not None:
+        for s_ws, _, _ in att_sheets:
+            sr = 0
+            for rr in range(6, s_ws.max_row + 1):
+                if _cell_text(s_ws, rr, 2).strip():
+                    sr += 1
+                    s_ws.cell(row=rr, column=1, value=sr)
+        wb_sheet.save(sheet_path)  # type: ignore[arg-type]
+
+    log(f"Bulk complete: ADD={added}, UPDATE={updated}, LEFT={left_marked}, Errors={len(errors)}")
+    return {
+        "added": added,
+        "updated": updated,
+        "left_marked": left_marked,
+        "sheet_added": sheet_added,
+        "sheet_updated": sheet_updated,
+        "sheet_removed": sheet_removed,
+        "errors": errors,
+        "backup_path": backup_path,
+    }
+
+
+def download_bulk_leave_template(
+    out_path: str,
+    default_mo: int | None = None,
+    default_yr: int | None = None,
+    policy: PolicyConfig | None = None,
+) -> str:
+    """Create a formatted Excel template for bulk Leave / WFH / Status updates."""
+    today = dt_mod.date.today()
+    mo = default_mo or today.month
+    yr = default_yr or today.year
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Leave_Updates"
+
+    headers = ["Emp ID", "Employee Name", "Status", "Month", "Year", "Days", "Comment"]
+    hdr_fill = PatternFill(start_color="1F4E79", end_color="1F4E79", fill_type="solid")
+    hdr_font = Font(bold=True, color="FFFFFF")
+    center = Alignment(horizontal="center", vertical="center")
+    thin_side = Side(style="thin", color="A6A6A6")
+    thin_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+    for idx, title in enumerate(headers, start=1):
+        cel = ws.cell(row=1, column=idx, value=title)
+        cel.fill = hdr_fill
+        cel.font = hdr_font
+        cel.alignment = center
+        cel.border = thin_border
+
+    widths = {1: 14, 2: 28, 3: 12, 4: 10, 5: 10, 6: 18, 7: 34}
+    for col_idx, w in widths.items():
+        ws.column_dimensions[get_column_letter(col_idx)].width = w
+    ws.freeze_panes = "A2"
+
+    master_map = merged_master(policy)
+    emp_entries: list[tuple[str, str]] = []
+    seen_names: set[str] = set()
+    for nid, rec in master_map.items():
+        if is_left_id(nid, policy):
+            continue
+        eid = str(rec[3]).strip()
+        name = str(rec[0]).strip()
+        if name and eid and name.lower() not in seen_names:
+            seen_names.add(name.lower())
+            emp_entries.append((name, eid))
+    emp_entries.sort(key=lambda x: x[0].lower())
+
+    for r in range(2, 501):
+        ws.cell(row=r, column=1).number_format = "@"
+        ws.cell(row=r, column=6).number_format = "@"
+
+    if emp_entries:
+        last_ref_row = len(emp_entries) + 1
+        dv_emp = DataValidation(
+            type="list",
+            formula1=f"=Employee_List!$A$2:$A${last_ref_row}",
+            allow_blank=True,
+        )
+        ws.add_data_validation(dv_emp)
+        dv_emp.add("B2:B500")
+        for r in range(2, 501):
+            ws.cell(row=r, column=1).value = (
+                f'=IF(B{r}="","",IFERROR(VLOOKUP(B{r},Employee_List!$A$2:$B${last_ref_row},2,FALSE),""))'
+            )
+
+    dv_status = DataValidation(type="list", formula1=f'"{",".join(ALL_STATUS_CODES)}"', allow_blank=True)
+    ws.add_data_validation(dv_status)
+    dv_status.add("C2:C500")
+
+    inst = wb.create_sheet("Instructions")
+    inst["A1"] = "Bulk Leave / WFH / Status Upload Instructions"
+    inst["A1"].font = Font(bold=True, size=13, color="1F4E79")
+    notes = [
+        "1. Fill rows in the 'Leave_Updates' sheet starting from Row 2.",
+        "2. Select Employee Name from the dropdown (Emp ID auto-fills), then choose Status and Days.",
+        f"3. Month (1-12) and Year are optional — if left blank, Tab 4's Month/Year ({mo}/{yr}) is used.",
+        "4. Days format: single (5), range (5-10), list (5,8,10), or mixed (5-10,15).",
+        "5. Comment is optional (defaults to 'EFSR Approved Leave' for L, 'Mail Received with Approval' for WFH).",
+        "6. Sandwich Policy is automatically re-evaluated for every updated employee.",
+        "",
+        "Example Rows (do NOT copy into Leave_Updates unless needed):",
+    ]
+    for idx, line in enumerate(notes, start=3):
+        inst.cell(row=idx, column=1, value=line)
+
+    ex_row = 12
+    for idx, title in enumerate(headers, start=1):
+        c = inst.cell(row=ex_row, column=idx, value=title)
+        c.fill = hdr_fill
+        c.font = hdr_font
+    examples = [
+        ["1062", "Akash Mohan Kumbhar", "L", mo, yr, "5-7", "EFSR Approved Leave"],
+        ["1060", "Hitesh Deepak Chemburkar", "WFH", mo, yr, "12,15", "Mail Received with Approval"],
+        ["1096", "Bhavesh Dajiram Mote", "CIN", "", "", "8", "In / Out Punch Missing"],
+    ]
+    for offset, row_vals in enumerate(examples, start=1):
+        for col_idx, val in enumerate(row_vals, start=1):
+            inst.cell(row=ex_row + offset, column=col_idx, value=val)
+    for col_idx, w in widths.items():
+        inst.column_dimensions[get_column_letter(col_idx)].width = w
+    inst.column_dimensions["A"].width = 16
+
+    if emp_entries:
+        ref_ws = wb.create_sheet("Employee_List")
+        ref_ws.cell(row=1, column=1, value="Employee Name").font = hdr_font
+        ref_ws.cell(row=1, column=1).fill = hdr_fill
+        ref_ws.cell(row=1, column=2, value="Emp ID").font = hdr_font
+        ref_ws.cell(row=1, column=2).fill = hdr_fill
+        for idx, (name, eid) in enumerate(emp_entries, start=2):
+            ref_ws.cell(row=idx, column=1, value=name)
+            c_id = ref_ws.cell(row=idx, column=2, value=eid)
+            c_id.number_format = "@"
+        ref_ws.column_dimensions["A"].width = 32
+        ref_ws.column_dimensions["B"].width = 14
+        ref_ws.sheet_state = "hidden"
+
+    wb.save(out_path)
+    return out_path
+
+
+def process_bulk_leave_file(
+    bulk_path: str,
+    sheet_path: str,
+    policy: PolicyConfig,
+    default_month: int,
+    default_year: int,
+    log_cb: Callable[[str], None] | None = None,
+) -> dict[str, object]:
+    """Process a bulk Leave / WFH / Status Excel file against an attendance register."""
+    def log(msg: str) -> None:
+        if log_cb:
+            log_cb(msg)
+
+    p = Path(sheet_path)
+    if p.suffix.lower() not in (".xlsx", ".xlsm"):
+        raise ValueError("Attendance file must be .xlsx or .xlsm.")
+
+    name_to_id: dict[str, str] = {}
+    name_entries: list[tuple[str, str]] = []
+    for nid, rec in merged_master(policy).items():
+        if is_left_id(nid, policy):
+            continue
+        eid = str(rec[3]).strip()
+        for nm in (rec[0], rec[2]):
+            k_nm = str(nm).strip().lower()
+            if k_nm:
+                if k_nm not in name_to_id:
+                    name_to_id[k_nm] = eid
+                name_entries.append((k_nm, eid))
+
+    def _resolve_emp_id_by_name(raw_name: str) -> str:
+        q = raw_name.strip().lower()
+        if not q:
+            return ""
+        if q in name_to_id:
+            return name_to_id[q]
+        tokens = q.split()
+        matches = {eid for nm_k, eid in name_entries if all(t in nm_k for t in tokens)}
+        if len(matches) == 1:
+            return next(iter(matches))
+        return ""
+
+    wb_in = openpyxl.load_workbook(bulk_path, data_only=True, read_only=True)
+    try:
+        ws_in = wb_in["Leave_Updates"] if "Leave_Updates" in wb_in.sheetnames else wb_in.worksheets[0]
+        ops: list[tuple[int, str, str, str, str, str, str]] = []
+        for r in range(2, ws_in.max_row + 1):
+            emp_id = _cell_text(ws_in, r, 1).strip()
+            emp_name_in = _cell_text(ws_in, r, 2).strip()
+            status = _cell_text(ws_in, r, 3).strip().upper()
+            if not emp_id and emp_name_in:
+                emp_id = _resolve_emp_id_by_name(emp_name_in)
+            if not emp_id and not emp_name_in and not status:
+                continue
+            mo_s = _cell_text(ws_in, r, 4).strip()
+            yr_s = _cell_text(ws_in, r, 5).strip()
+            days_s = _cell_text(ws_in, r, 6).strip()
+            cmt = _cell_text(ws_in, r, 7).strip()
+            ops.append((r, emp_id, status, mo_s, yr_s, days_s, cmt))
+    finally:
+        wb_in.close()
+
+    if not ops:
+        raise ValueError("No rows found in the bulk Leave/Override Excel file.")
+
+    backup_path = str(p.with_name(f"{p.stem}_backup{p.suffix}"))
+    shutil.copy2(sheet_path, backup_path)
+    log(f"Backup saved: {backup_path}")
+
+    wb = openpyxl.load_workbook(sheet_path, keep_vba=(p.suffix.lower() == ".xlsm"))
+    sheets = _iter_attendance_sheets(wb)
+    if not sheets:
+        _get_attendance_sheet(wb)
+    ph_set = set(policy.public_holidays)
+    fills = get_status_fills(policy)
+
+    id_to_target: dict[str, tuple[object, int, int]] = {}
+    for ws, _, col_sum in sheets:
+        for rr in range(6, ws.max_row + 1):
+            k = key_id(_cell_text(ws, rr, 2))
+            if k and k not in id_to_target:
+                id_to_target[k] = (ws, col_sum, rr)
+
+    updated_cells = 0
+    touched_rows: dict[tuple[str, int], tuple[object, int, int, int]] = {}
+    errors: list[str] = []
+
+    for r_num, emp_id, status, mo_s, yr_s, days_s, cmt in ops:
+        k = key_id(emp_id)
+        if not k or k not in id_to_target:
+            errors.append(f"Row {r_num} ({emp_id}): Employee ID not found on sheet.")
+            continue
+        if status not in ALL_STATUS_CODES:
+            errors.append(f"Row {r_num} ({emp_id}): Invalid status '{status}'.")
+            continue
+        if not days_s:
+            errors.append(f"Row {r_num} ({emp_id}): Days cannot be empty.")
+            continue
+        try:
+            mo = int(float(mo_s)) if mo_s else default_month
+            yr = int(float(yr_s)) if yr_s else default_year
+            if not (1 <= mo <= 12) or yr < 2000:
+                raise ValueError("Month must be 1-12 and Year >= 2000.")
+            days_in_mo = calendar.monthrange(yr, mo)[1]
+            days = parse_date_list(days_s, days_in_mo)
+        except Exception as exc:
+            errors.append(f"Row {r_num} ({emp_id}): {exc}")
+            continue
+
+        if not cmt:
+            if status == "L":
+                cmt = "EFSR Approved Leave"
+            elif status == "WFH":
+                cmt = "Mail Received with Approval"
+            elif status == "CIN":
+                cmt = "In / Out Punch Missing"
+
+        ws, col_sum, target_r = id_to_target[k]
+        fdc = _first_day_col(ws)
+        for d in days:
+            c = (fdc - 1) + d
+            if c <= col_sum - 1:
+                _apply_status_cell(ws.cell(row=target_r, column=c), status, cmt, paint=True, fills=fills)
+                updated_cells += 1
+
+        touched_rows[(ws.title, target_r)] = (ws, col_sum, yr, mo)
+        emp_name = _cell_text(ws, target_r, 4).strip() or _cell_text(ws, target_r, 5).strip()
+        _log_sheet_change(wb, status, emp_id, emp_name, f"Bulk: {cmt or status} on {days_s}")
+
+    for (_, target_r), (ws, col_sum, yr, mo) in touched_rows.items():
+        apply_sandwich_to_row(ws, target_r, _first_day_col(ws), col_sum - 1, yr, mo, ph_set, fills=fills, policy=policy)
+
+    wb.save(sheet_path)
+    try:
+        import_register_to_db(sheet_path)
+    except Exception:
+        pass
+    log(f"Bulk Leave/Override: {updated_cells} cell(s) across {len(touched_rows)} employee(s), {len(errors)} error(s).")
+    return {
+        "updated_cells": updated_cells,
+        "employees": len(touched_rows),
+        "errors": errors,
+        "backup_path": backup_path,
+    }
+
+
+def export_master_and_left(out_path: str, policy: PolicyConfig) -> dict[str, int]:
+    """Export Master employees and LEFT employees into an Excel workbook with separate sheets."""
+    wb = openpyxl.Workbook()
+    ws_mst = wb.active
+    ws_mst.title = "Master_Employees"
+
+    hdr_fill = PatternFill(start_color="1F4E79", end_color="1F4E79", fill_type="solid")
+    left_hdr_fill = PatternFill(start_color="991B1B", end_color="991B1B", fill_type="solid")
+    hdr_font = Font(bold=True, color="FFFFFF")
+    center = Alignment(horizontal="center", vertical="center")
+    thin_side = Side(style="thin", color="A6A6A6")
+    thin_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+    mst_headers = ["Sr No", "Emp ID", "MIS Name", "Department", "ESSL Name", "Company", "Type", "Region", "E-mail", "Status"]
+    for idx, title in enumerate(mst_headers, start=1):
+        c = ws_mst.cell(row=1, column=idx, value=title)
+        c.fill = hdr_fill
+        c.font = hdr_font
+        c.alignment = center
+        c.border = thin_border
+
+    master_map = merged_master(policy)
+    excl_set = {norm_id(k) for k in policy.exclude_ids}
+    mst_rows = []
+    for nid, rec in master_map.items():
+        if is_left_id(nid, policy):
+            continue
+        if nid in excl_set:
+            st = "Excluded"
+        elif nid in policy.custom_master:
+            st = "Active (Updated)" if nid in MASTER_DATA else "Active (Custom)"
+        else:
+            st = "Active"
+        mst_rows.append((rec[3], rec[0], rec[1], rec[2], rec[5], rec[4], rec[6], get_employee_email(rec[3], policy), st))
+
+    mst_rows.sort(key=lambda x: (x[4].upper(), x[2].upper(), x[1].upper()))
+
+    for sr, (eid, mis_nm, dept, essl_nm, comp, typ, reg, email_addr, st) in enumerate(mst_rows, start=1):
+        r = sr + 1
+        ws_mst.cell(row=r, column=1, value=sr).alignment = center
+        c_id = ws_mst.cell(row=r, column=2, value=eid)
+        c_id.number_format = "@"
+        ws_mst.cell(row=r, column=3, value=mis_nm)
+        ws_mst.cell(row=r, column=4, value=dept)
+        ws_mst.cell(row=r, column=5, value=essl_nm)
+        ws_mst.cell(row=r, column=6, value=comp)
+        ws_mst.cell(row=r, column=7, value=typ)
+        ws_mst.cell(row=r, column=8, value=reg)
+        ws_mst.cell(row=r, column=9, value=email_addr)
+        ws_mst.cell(row=r, column=10, value=st)
+        for cc in range(1, 11):
+            ws_mst.cell(row=r, column=cc).border = thin_border
+
+    mst_widths = {1: 8, 2: 12, 3: 30, 4: 22, 5: 28, 6: 12, 7: 14, 8: 16, 9: 30, 10: 16}
+    for col_idx, w in mst_widths.items():
+        ws_mst.column_dimensions[get_column_letter(col_idx)].width = w
+    ws_mst.freeze_panes = "A2"
+    ws_mst.auto_filter.ref = f"A1:I{max(1, len(mst_rows) + 1)}"
+
+    # Second sheet: LEFT_Employees
+    ws_left = wb.create_sheet("LEFT_Employees")
+    left_headers = ["Sr No", "Emp ID", "Name", "Department", "Company", "Source"]
+    for idx, title in enumerate(left_headers, start=1):
+        c = ws_left.cell(row=1, column=idx, value=title)
+        c.fill = left_hdr_fill
+        c.font = hdr_font
+        c.alignment = center
+        c.border = thin_border
+
+    merged_left: dict[str, tuple[str, str]] = {}
+    for nid, nm in LEFT_DATA.items():
+        merged_left[nid] = (nm, "Built-in")
+    for nid, nm in policy.custom_left_ids.items():
+        merged_left[nid] = (nm, "Custom")
+
+    left_rows = []
+    for nid, (nm, src) in merged_left.items():
+        rec = master_map.get(nid)
+        disp_id = rec[3] if rec else nid
+        disp_nm = nm or (rec[0] if rec else "")
+        dept = rec[1] if rec else "-"
+        comp = rec[5] if rec else "-"
+        left_rows.append((disp_id, disp_nm, dept, comp, src))
+
+    left_rows.sort(key=lambda x: (int(x[0]) if x[0].isdigit() else 9999999, x[0]))
+
+    for sr, (eid, nm, dept, comp, src) in enumerate(left_rows, start=1):
+        r = sr + 1
+        ws_left.cell(row=r, column=1, value=sr).alignment = center
+        c_id = ws_left.cell(row=r, column=2, value=eid)
+        c_id.number_format = "@"
+        ws_left.cell(row=r, column=3, value=nm)
+        ws_left.cell(row=r, column=4, value=dept)
+        ws_left.cell(row=r, column=5, value=comp)
+        ws_left.cell(row=r, column=6, value=src)
+        for cc in range(1, 7):
+            ws_left.cell(row=r, column=cc).border = thin_border
+
+    left_widths = {1: 8, 2: 12, 3: 32, 4: 22, 5: 12, 6: 12}
+    for col_idx, w in left_widths.items():
+        ws_left.column_dimensions[get_column_letter(col_idx)].width = w
+    ws_left.freeze_panes = "A2"
+    ws_left.auto_filter.ref = f"A1:F{max(1, len(left_rows) + 1)}"
+
+    wb.save(out_path)
+    return {"master_count": len(mst_rows), "left_count": len(left_rows)}
+
+
+def scan_attendance_for_emails(
+    sheet_path: str,
+    policy: PolicyConfig,
+    target_statuses: list[str] | set[str],
+    day_from: int = 1,
+    day_to: int = 31,
+) -> dict[str, object]:
+    """Scan an attendance register for employees with matching statuses in the day range."""
+    wanted = {str(s).strip().upper() for s in target_statuses if str(s).strip()}
+    if not wanted:
+        raise ValueError("Select at least one status code to scan.")
+
+    wb = openpyxl.load_workbook(sheet_path, data_only=True)
+    try:
+        sheets = _iter_attendance_sheets(wb)
+        if not sheets:
+            _get_attendance_sheet(wb)
+        results: list[dict[str, object]] = []
+        month_label = "Current Month"
+        for idx_s, (ws, _, col_sum) in enumerate(sheets):
+            try:
+                mo, yr = _sheet_month_year(ws)
+                s_month_label = f"{dt_mod.date(yr, mo, 1):%B %Y}"
+                days_in_mo = calendar.monthrange(yr, mo)[1]
+            except ValueError:
+                mo, yr = 0, 0
+                s_month_label = "Current Month"
+                days_in_mo = 31
+            if idx_s == 0:
+                month_label = s_month_label
+
+            fdc = _first_day_col(ws)
+            d_lo = max(1, int(day_from))
+            d_hi = min(days_in_mo, int(day_to), max(1, col_sum - fdc))
+
+            for r in range(6, ws.max_row + 1):
+                emp_id = _cell_text(ws, r, 2).strip()
+                if not emp_id:
+                    continue
+                dept = _cell_text(ws, r, 3).strip()
+                name = _cell_text(ws, r, 4).strip() or _cell_text(ws, r, 5).strip()
+                comp = _cell_text(ws, r, 6).strip() or ws.title
+
+                counts: dict[str, int] = {}
+                details_lines: list[str] = []
+                proof_rows: list[dict[str, str]] = []
+                for d in range(d_lo, d_hi + 1):
+                    c = (fdc - 1) + d
+                    st = _cell_text(ws, r, c).strip().upper()
+                    if st in wanted:
+                        counts[st] = counts.get(st, 0) + 1
+                        dt_lbl = f"{d:02d}-{mo:02d}-{yr}" if mo and yr else f"Day {d}"
+                        cel = ws.cell(row=r, column=c)
+                        cmt = cel.comment.text.strip().splitlines()[0] if cel.comment and cel.comment.text else ""
+                        details_lines.append(f"  - {dt_lbl}: {st}" + (f" ({cmt})" if cmt else ""))
+                        proof_rows.append({
+                            "date": dt_lbl,
+                            "month": s_month_label,
+                            "status": st,
+                            "proof": cmt or "No punch comment recorded",
+                        })
+
+                if not counts:
+                    continue
+                summary = ", ".join(f"{k}: {counts[k]}" for k in sorted(counts.keys()))
+                results.append({
+                    "emp_id": emp_id,
+                    "name": name,
+                    "dept": dept,
+                    "company": comp,
+                    "email": get_employee_email(emp_id, policy),
+                    "counts": counts,
+                    "summary": summary,
+                    "details": "\n".join(details_lines),
+                    "proof_rows": proof_rows,
+                    "total": sum(counts.values()),
+                })
+    finally:
+        wb.close()
+
+    return {"month_label": month_label, "rows": results}
+
+
+def import_register_to_db(
+    sheet_path: str,
+    db_file: Path | None = None,
+    log_cb: Callable[[str], None] | None = None,
+) -> dict[str, object]:
+    """Import all daily statuses and proof comments from an attendance register into SQLite."""
+    wb = openpyxl.load_workbook(sheet_path, data_only=True)
+    try:
+        sheets = _iter_attendance_sheets(wb)
+        if not sheets:
+            _get_attendance_sheet(wb)
+        db_rows: list[tuple] = []
+        emp_count = 0
+        mo, yr = 0, 0
+        for ws, _, col_sum in sheets:
+            s_mo, s_yr = _sheet_month_year(ws)
+            if mo == 0:
+                mo, yr = s_mo, s_yr
+            days_in_mo = calendar.monthrange(s_yr, s_mo)[1]
+            fdc = _first_day_col(ws)
+            max_d = min(days_in_mo, max(1, col_sum - fdc))
+
+            for r in range(6, ws.max_row + 1):
+                raw_id = _cell_text(ws, r, 2).strip()
+                nid = norm_id(raw_id)
+                if not nid:
+                    continue
+                emp_count += 1
+                dept = _cell_text(ws, r, 3).strip()
+                name = _cell_text(ws, r, 4).strip() or _cell_text(ws, r, 5).strip()
+                comp = _cell_text(ws, r, 6).strip()
+                region = _cell_text(ws, r, 8).strip() if fdc >= 9 else ""
+                for d in range(1, max_d + 1):
+                    c = (fdc - 1) + d
+                    cel = ws.cell(row=r, column=c)
+                    st = _cell_text(ws, r, c).strip().upper()
+                    if not st:
+                        continue
+                    cmt = cel.comment.text.strip().splitlines()[0] if cel.comment and cel.comment.text else ""
+                    att_date = f"{s_yr:04d}-{s_mo:02d}-{d:02d}"
+                    db_rows.append((nid, raw_id, name, dept, comp, region, s_yr, s_mo, d, att_date, st, cmt))
+    finally:
+        wb.close()
+
+    saved = upsert_attendance_rows(db_rows, db_file=db_file)
+    if log_cb:
+        log_cb(f"Synced {saved} record(s) ({emp_count} employee(s)) for {mo:02d}/{yr} into attendance DB.")
+    return {"year": yr, "month": mo, "employees": emp_count, "records": saved}
+
+
+def query_db_for_emails(
+    months: list[tuple[int, int]],
+    policy: PolicyConfig,
+    target_statuses: list[str] | set[str],
+    day_from: int = 1,
+    day_to: int = 31,
+    db_file: Path | None = None,
+) -> dict[str, object]:
+    """Query multi-month attendance proofs from SQLite and attach employee emails."""
+    rows = query_proofs_for_months(
+        months, target_statuses, day_from=day_from, day_to=day_to, db_file=db_file
+    )
+    for r in rows:
+        r["email"] = get_employee_email(str(r["emp_id"]), policy)
+    months_lbl = ", ".join(f"{dt_mod.date(yr, mo, 1):%b %Y}" for yr, mo in sorted(months))
+    return {"month_label": months_lbl, "rows": rows}
+
+
+def _build_proof_excel(rec: dict[str, object], out_path: str) -> str:
+    """Create a formatted Excel proof workbook for one employee."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Attendance_Proof"
+    hdr_fill = PatternFill(start_color="1F4E79", end_color="1F4E79", fill_type="solid")
+    hdr_font = Font(bold=True, color="FFFFFF")
+    ws["A1"] = f"Attendance Proof - {rec.get('emp_id', '')} ({rec.get('name', '')})"
+    ws["A1"].font = Font(bold=True, size=12, color="1F4E79")
+    ws["A2"] = f"Department: {rec.get('dept', '')}   |   Summary: {rec.get('summary', '')}"
+    headers = ["Date", "Month", "Status", "Proof / Punch Details"]
+    for idx, title in enumerate(headers, start=1):
+        c = ws.cell(row=4, column=idx, value=title)
+        c.fill = hdr_fill
+        c.font = hdr_font
+    proof_rows = rec.get("proof_rows") or []
+    for r_idx, pr in enumerate(proof_rows, start=5):
+        ws.cell(row=r_idx, column=1, value=pr.get("date", ""))
+        ws.cell(row=r_idx, column=2, value=pr.get("month", ""))
+        ws.cell(row=r_idx, column=3, value=pr.get("status", ""))
+        ws.cell(row=r_idx, column=4, value=pr.get("proof", ""))
+    for col_idx, w in {1: 14, 2: 14, 3: 10, 4: 58}.items():
+        ws.column_dimensions[get_column_letter(col_idx)].width = w
+    wb.save(out_path)
+    return out_path
+
+
+def send_attendance_emails(
+    recipients: list[dict[str, object]],
+    month_label: str,
+    subject_tpl: str,
+    body_tpl: str,
+    mode: str = "outlook",
+    smtp_cfg: dict[str, object] | None = None,
+    cc_emails: str = "",
+    attach_proof_excel: bool = True,
+    log_cb: Callable[[str], None] | None = None,
+) -> dict[str, object]:
+    """Send attendance alert emails via Outlook desktop or SMTP with optional Excel proof."""
+    def log(msg: str) -> None:
+        if log_cb:
+            log_cb(msg)
+
+    if not recipients:
+        raise ValueError("No recipients selected.")
+
+    sent = 0
+    errors: list[str] = []
+    mode_norm = mode.strip().lower()
+    cc_clean = "; ".join([x.strip() for x in re.split(r"[;,]", cc_emails or "") if x.strip()])
+    tmp_dir = tempfile.mkdtemp(prefix="att_proof_")
+
+    def _render(rec: dict[str, object]) -> tuple[str, str]:
+        ctx = {
+            "name": str(rec.get("name", "")),
+            "emp_id": str(rec.get("emp_id", "")),
+            "dept": str(rec.get("dept", "")),
+            "month_year": month_label,
+            "summary": str(rec.get("summary", "")),
+            "details": str(rec.get("details", "")),
+        }
+        try:
+            subj = subject_tpl.format(**ctx)
+        except Exception:
+            subj = subject_tpl
+        try:
+            body = body_tpl.format(**ctx)
+        except Exception:
+            body = body_tpl
+        return subj, body
+
+    def _make_attachment(rec: dict[str, object]) -> str | None:
+        if not attach_proof_excel or not rec.get("proof_rows"):
+            return None
+        safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", str(rec.get("emp_id", "emp")))
+        p_out = os.path.join(tmp_dir, f"{safe_id}_Attendance_Proof.xlsx")
+        return _build_proof_excel(rec, p_out)
+
+    try:
+        if mode_norm == "outlook":
+            try:
+                import pythoncom
+                import win32com.client
+            except ImportError as exc:
+                raise RuntimeError("Outlook sending requires pywin32.") from exc
+
+            pythoncom.CoInitialize()
+            try:
+                outlook = win32com.client.Dispatch("Outlook.Application")
+                for rec in recipients:
+                    to_addr = str(rec.get("email", "")).strip()
+                    if not to_addr:
+                        errors.append(f"{rec.get('emp_id')} ({rec.get('name')}): Missing E-mail.")
+                        continue
+                    subj, body = _render(rec)
+                    try:
+                        mail = outlook.CreateItem(0)
+                        mail.To = to_addr
+                        if cc_clean:
+                            mail.CC = cc_clean
+                        mail.Subject = subj
+                        mail.Body = body
+                        att_path = _make_attachment(rec)
+                        if att_path:
+                            mail.Attachments.Add(att_path)
+                        mail.Send()
+                        sent += 1
+                        log(f"Outlook sent -> {to_addr} ({rec.get('name')})")
+                    except Exception as exc:
+                        errors.append(f"{to_addr}: {exc}")
+            finally:
+                pythoncom.CoUninitialize()
+        elif mode_norm == "smtp":
+            cfg = smtp_cfg or {}
+            host = str(cfg.get("host", "")).strip()
+            port = int(cfg.get("port", 587) or 587)
+            user = str(cfg.get("user", "")).strip()
+            password = str(cfg.get("password", ""))
+            from_addr = str(cfg.get("from_email", "")).strip() or user
+            use_tls = bool(cfg.get("use_tls", True))
+            if not host or not from_addr:
+                raise ValueError("SMTP Host and From/User Email are required.")
+
+            cc_list = [x.strip() for x in re.split(r"[;,]", cc_emails or "") if x.strip()]
+            ctx_ssl = ssl.create_default_context()
+            server: smtplib.SMTP | smtplib.SMTP_SSL
+            if port == 465 and not use_tls:
+                server = smtplib.SMTP_SSL(host, port, context=ctx_ssl, timeout=20)
+            else:
+                server = smtplib.SMTP(host, port, timeout=20)
+                if use_tls:
+                    server.starttls(context=ctx_ssl)
+            try:
+                if user and password:
+                    server.login(user, password)
+                for rec in recipients:
+                    to_addr = str(rec.get("email", "")).strip()
+                    if not to_addr:
+                        errors.append(f"{rec.get('emp_id')} ({rec.get('name')}): Missing E-mail.")
+                        continue
+                    subj, body = _render(rec)
+                    msg = EmailMessage()
+                    msg["From"] = from_addr
+                    msg["To"] = to_addr
+                    if cc_list:
+                        msg["Cc"] = ", ".join(cc_list)
+                    msg["Subject"] = subj
+                    msg.set_content(body)
+                    att_path = _make_attachment(rec)
+                    if att_path:
+                        with open(att_path, "rb") as f:
+                            msg.add_attachment(
+                                f.read(),
+                                maintype="application",
+                                subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                filename=os.path.basename(att_path),
+                            )
+                    try:
+                        server.send_message(msg)
+                        sent += 1
+                        log(f"SMTP sent -> {to_addr} ({rec.get('name')})")
+                    except Exception as exc:
+                        errors.append(f"{to_addr}: {exc}")
+            finally:
+                try:
+                    server.quit()
+                except Exception:
+                    pass
+        else:
+            raise ValueError(f"Unknown mail mode: {mode}")
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    return {"sent": sent, "errors": errors}
