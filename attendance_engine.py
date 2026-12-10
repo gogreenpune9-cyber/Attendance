@@ -22,7 +22,11 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
 
 from attendance_db import (
+    add_comp_off,
+    consume_comp_off_row,
+    get_comp_off_summary,
     list_available_months,
+    list_comp_offs,
     parse_months_input,
     query_proofs_for_months,
     upsert_attendance_rows,
@@ -142,16 +146,34 @@ def is_left_id(emp_id: str, policy: PolicyConfig | None = None) -> bool:
     return False
 
 
-def _norm_master_rec(rec: tuple[str, ...]) -> tuple[str, str, str, str, str, str, str]:
-    """Normalize a 6-tuple or 7-tuple master record to include Region at index 6."""
-    if len(rec) >= 7:
-        return (rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], rec[6])
-    return (rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], "")
+def _norm_co_flag(val: object) -> str:
+    """Normalize CO Applicability flag to 'Yes', 'No', or ''."""
+    s = str(val or "").strip().lower()
+    if s in ("yes", "y", "true", "1"):
+        return "Yes"
+    if s in ("no", "n", "false", "0"):
+        return "No"
+    return ""
 
 
-def merged_master(policy: PolicyConfig | None = None) -> dict[str, tuple[str, str, str, str, str, str, str]]:
-    """Return built-in MASTER_DATA merged with any custom employees (7-tuples with Region)."""
-    combined: dict[str, tuple[str, str, str, str, str, str, str]] = {
+def _norm_master_rec(rec: tuple[str, ...]) -> tuple[str, str, str, str, str, str, str, str, str]:
+    """Normalize a 6/7/8/9-tuple master record to include Region, Base Location, and CO Applicable."""
+    return (
+        rec[0],
+        rec[1],
+        rec[2],
+        rec[3],
+        rec[4],
+        rec[5],
+        rec[6] if len(rec) >= 7 else "",
+        rec[7] if len(rec) >= 8 else "",
+        _norm_co_flag(rec[8]) if len(rec) >= 9 else "",
+    )
+
+
+def merged_master(policy: PolicyConfig | None = None) -> dict[str, tuple[str, str, str, str, str, str, str, str, str]]:
+    """Return built-in MASTER_DATA merged with any custom employees (9-tuples with Region, Base Location, CO Applicable)."""
+    combined: dict[str, tuple[str, str, str, str, str, str, str, str, str]] = {
         k: _norm_master_rec(v) for k, v in MASTER_DATA.items()
     }
     if policy is not None and policy.custom_master:
@@ -161,13 +183,13 @@ def merged_master(policy: PolicyConfig | None = None) -> dict[str, tuple[str, st
 
 
 def sync_master_to_db(policy: PolicyConfig | None = None, db_file: Path | None = None) -> int:
-    """Sync all merged master employees (including Region) to SQLite master_employees table."""
+    """Sync all merged master employees (including Region, Base Location, CO Applicable) to SQLite."""
     m = merged_master(policy)
-    rows: list[tuple[str, str, str, str, str, str, str, str, str, int]] = []
+    rows: list[tuple] = []
     for nid, rec in m.items():
         email = get_employee_email(nid, policy) if policy is not None else ""
         left_flag = 1 if (policy is not None and is_left_id(nid, policy)) else 0
-        rows.append((nid, rec[3], rec[0], rec[1], rec[2], rec[5], rec[4], rec[6], email, left_flag))
+        rows.append((nid, rec[3], rec[0], rec[1], rec[2], rec[5], rec[4], rec[6], rec[7], rec[8], email, left_flag))
     return upsert_master_employees(rows, db_file=db_file)
 
 
@@ -1942,6 +1964,8 @@ def add_employee_to_sheet(
     sheet_path: str | None = None,
     log_cb: Callable[[str], None] | None = None,
     region: str = "",
+    base_location: str = "",
+    co_applicable: str = "",
 ) -> dict[str, object]:
     """Add a new employee to custom master data and optionally append a row to an attendance sheet."""
     def log(msg: str) -> None:
@@ -1960,8 +1984,10 @@ def add_employee_to_sheet(
     company = company.strip().upper()
     emp_type = emp_type.strip().upper() or "ESSL"
     region = region.strip()
+    base_location = base_location.strip()
+    co_app = _norm_co_flag(co_applicable)
 
-    policy.custom_master[nid] = (mis_name, dept, essl_name, raw_id, emp_type, company, region)
+    policy.custom_master[nid] = (mis_name, dept, essl_name, raw_id, emp_type, company, region, base_location, co_app)
     try:
         sync_master_to_db(policy)
     except Exception:
@@ -2069,6 +2095,8 @@ def update_employee_details(
     sheet_path: str | None = None,
     log_cb: Callable[[str], None] | None = None,
     region: str = "",
+    base_location: str = "",
+    co_applicable: str = "",
 ) -> dict[str, object]:
     """Update an existing employee's details in custom master and optionally on an attendance sheet."""
     def log(msg: str) -> None:
@@ -2087,8 +2115,10 @@ def update_employee_details(
     company = company.strip().upper()
     emp_type = emp_type.strip().upper() or "ESSL"
     region = region.strip()
+    base_location = base_location.strip()
+    co_app = _norm_co_flag(co_applicable)
 
-    policy.custom_master[nid] = (mis_name, dept, essl_name, raw_id, emp_type, company, region)
+    policy.custom_master[nid] = (mis_name, dept, essl_name, raw_id, emp_type, company, region, base_location, co_app)
     try:
         sync_master_to_db(policy)
     except Exception:
@@ -2144,7 +2174,10 @@ def download_bulk_employee_template(out_path: str) -> str:
     ws = wb.active
     ws.title = "Bulk_Employees"
 
-    headers = ["Action", "Emp ID", "MIS Name", "Department", "ESSL Name", "Company", "Type", "Region", "E-mail"]
+    headers = [
+        "Action", "Emp ID", "MIS Name", "Department", "ESSL Name",
+        "Company", "Type", "Region", "Base Location", "CO Applicable", "E-mail",
+    ]
     hdr_fill = PatternFill(start_color="1F4E79", end_color="1F4E79", fill_type="solid")
     hdr_font = Font(bold=True, color="FFFFFF")
     center = Alignment(horizontal="center", vertical="center")
@@ -2158,7 +2191,7 @@ def download_bulk_employee_template(out_path: str) -> str:
         cel.alignment = center
         cel.border = thin_border
 
-    widths = {1: 12, 2: 14, 3: 28, 4: 22, 5: 28, 6: 12, 7: 14, 8: 16, 9: 30}
+    widths = {1: 12, 2: 14, 3: 28, 4: 22, 5: 28, 6: 12, 7: 14, 8: 16, 9: 18, 10: 15, 11: 30}
     for col_idx, w in widths.items():
         ws.column_dimensions[get_column_letter(col_idx)].width = w
     ws.freeze_panes = "A2"
@@ -2170,12 +2203,15 @@ def download_bulk_employee_template(out_path: str) -> str:
     dv_action = DataValidation(type="list", formula1='"ADD,UPDATE,LEFT"', allow_blank=True)
     dv_comp = DataValidation(type="list", formula1='"IESG,IAM,KIAM"', allow_blank=True)
     dv_type = DataValidation(type="list", formula1='"ESSL,EFSR,ESSL+EFSR,CMS,RCP"', allow_blank=True)
+    dv_co = DataValidation(type="list", formula1='"Yes,No"', allow_blank=True)
     ws.add_data_validation(dv_action)
     ws.add_data_validation(dv_comp)
     ws.add_data_validation(dv_type)
+    ws.add_data_validation(dv_co)
     dv_action.add("A2:A500")
     dv_comp.add("F2:F500")
     dv_type.add("G2:G500")
+    dv_co.add("J2:J500")
 
     # Instructions & Examples sheet
     inst = wb.create_sheet("Instructions")
@@ -2186,22 +2222,23 @@ def download_bulk_employee_template(out_path: str) -> str:
         "2. Action must be ADD, UPDATE, or LEFT.",
         "3. For ADD / UPDATE: Action, Emp ID, and MIS Name are required (ESSL Name defaults to MIS Name if blank).",
         "4. For LEFT: Only Action = LEFT and Emp ID are required (MIS Name is optional).",
-        "5. If an Attendance Sheet is selected in Tab 5, ADD appends rows, UPDATE edits rows, and LEFT removes rows.",
+        "5. CO Applicable: Enter 'Yes' to mark CO Applicable checkbox (or 'No').",
+        "6. If an Attendance Sheet is selected in Tab 5, ADD appends rows, UPDATE edits rows, and LEFT removes rows.",
         "",
         "Example Rows (do NOT copy into Bulk_Employees unless needed):",
     ]
     for idx, line in enumerate(notes, start=3):
         inst.cell(row=idx, column=1, value=line)
 
-    ex_row = 11
+    ex_row = 12
     for idx, title in enumerate(headers, start=1):
         c = inst.cell(row=ex_row, column=idx, value=title)
         c.fill = hdr_fill
         c.font = hdr_font
     examples = [
-        ["ADD", "20050", "Rahul Sharma", "Service & Support", "Rahul Sharma", "KIAM", "ESSL", "West", "rahul.sharma@company.com"],
-        ["UPDATE", "1062", "Akash Mohan Kumbhar", "R & D", "Akash Kumbhar", "IAM", "ESSL", "West", "akash.kumbhar@company.com"],
-        ["LEFT", "1858", "Mahindra Kumar", "", "", "", "", "", ""],
+        ["ADD", "20050", "Rahul Sharma", "Service & Support", "Rahul Sharma", "KIAM", "ESSL", "West", "Pune", "Yes", "rahul.sharma@company.com"],
+        ["UPDATE", "1062", "Akash Mohan Kumbhar", "R & D", "Akash Kumbhar", "IAM", "ESSL", "West", "Pune", "No", "akash.kumbhar@company.com"],
+        ["LEFT", "1858", "Mahindra Kumar", "", "", "", "", "", "", "", ""],
     ]
     for offset, row_vals in enumerate(examples, start=1):
         for col_idx, val in enumerate(row_vals, start=1):
@@ -2228,8 +2265,12 @@ def process_bulk_employee_file(
     wb_in = openpyxl.load_workbook(bulk_path, data_only=True, read_only=True)
     try:
         ws_in = wb_in["Bulk_Employees"] if "Bulk_Employees" in wb_in.sheetnames else wb_in.worksheets[0]
-        has_reg_col = _cell_text(ws_in, 1, 8).strip().lower() == "region"
-        ops: list[tuple[int, str, str, str, str, str, str, str, str, str]] = []
+        hdrs_in = [_cell_text(ws_in, 1, cc).strip().lower() for cc in range(1, 20)]
+        col_reg = next((i + 1 for i, h in enumerate(hdrs_in) if "region" in h), 0)
+        col_base = next((i + 1 for i, h in enumerate(hdrs_in) if "base" in h), 0)
+        col_co = next((i + 1 for i, h in enumerate(hdrs_in) if "co" in h and "comp" not in h), 0)
+        col_mail = next((i + 1 for i, h in enumerate(hdrs_in) if "mail" in h), 8)
+        ops: list[tuple[int, str, str, str, str, str, str, str, str, str, str, str]] = []
         for r in range(2, ws_in.max_row + 1):
             action = _cell_text(ws_in, r, 1).strip().upper()
             emp_id = _cell_text(ws_in, r, 2).strip()
@@ -2240,13 +2281,11 @@ def process_bulk_employee_file(
             essl_name = _cell_text(ws_in, r, 5).strip() or mis_name
             comp = _cell_text(ws_in, r, 6).strip().upper()
             emp_type = _cell_text(ws_in, r, 7).strip().upper() or "ESSL"
-            if has_reg_col:
-                emp_region = _cell_text(ws_in, r, 8).strip()
-                emp_email = _cell_text(ws_in, r, 9).strip()
-            else:
-                emp_region = ""
-                emp_email = _cell_text(ws_in, r, 8).strip()
-            ops.append((r, action, emp_id, mis_name, dept, essl_name, comp, emp_type, emp_region, emp_email))
+            emp_region = _cell_text(ws_in, r, col_reg).strip() if col_reg else ""
+            emp_base = _cell_text(ws_in, r, col_base).strip() if col_base else ""
+            emp_co = _norm_co_flag(_cell_text(ws_in, r, col_co)) if col_co else ""
+            emp_email = _cell_text(ws_in, r, col_mail).strip() if col_mail else ""
+            ops.append((r, action, emp_id, mis_name, dept, essl_name, comp, emp_type, emp_region, emp_base, emp_co, emp_email))
     finally:
         wb_in.close()
 
@@ -2295,7 +2334,7 @@ def process_bulk_employee_file(
                 return s_ws, s_col_sum
         return att_sheets[0][0], att_sheets[0][2]
 
-    for r_num, action, emp_id, mis_name, dept, essl_name, comp, emp_type, emp_region, emp_email in ops:
+    for r_num, action, emp_id, mis_name, dept, essl_name, comp, emp_type, emp_region, emp_base, emp_co, emp_email in ops:
         nid = norm_id(emp_id)
         eid_key = key_id(emp_id)
         if not nid:
@@ -2307,7 +2346,7 @@ def process_bulk_employee_file(
                 errors.append(f"Row {r_num} ({emp_id}): MIS Name is required for ADD.")
                 continue
             policy.custom_left_ids.pop(nid, None)
-            policy.custom_master[nid] = (mis_name, dept, essl_name, emp_id, emp_type, comp, emp_region)
+            policy.custom_master[nid] = (mis_name, dept, essl_name, emp_id, emp_type, comp, emp_region, emp_base, emp_co)
             if emp_email:
                 policy.emp_emails[nid] = emp_email
             added += 1
@@ -2360,7 +2399,7 @@ def process_bulk_employee_file(
             if not mis_name:
                 errors.append(f"Row {r_num} ({emp_id}): MIS Name is required for UPDATE.")
                 continue
-            policy.custom_master[nid] = (mis_name, dept, essl_name, emp_id, emp_type, comp, emp_region)
+            policy.custom_master[nid] = (mis_name, dept, essl_name, emp_id, emp_type, comp, emp_region, emp_base, emp_co)
             if emp_email:
                 policy.emp_emails[nid] = emp_email
             updated += 1
@@ -3113,3 +3152,491 @@ def send_attendance_emails(
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
     return {"sent": sent, "errors": errors}
+
+
+# ---------------------------------------------------------------------------
+# Comp-OFF Register Import, Auto-Utilisation & Export
+# ---------------------------------------------------------------------------
+
+def _parse_co_date(val: object) -> str:
+    """Parse date cell (datetime, date, Excel serial int/float, or M/D/YYYY / YYYY-MM-DD) -> YYYY-MM-DD."""
+    if val is None or val == "":
+        return ""
+    if isinstance(val, dt_mod.datetime):
+        return val.date().isoformat()
+    if isinstance(val, dt_mod.date):
+        return val.isoformat()
+    if isinstance(val, (int, float)) and 20000 <= float(val) <= 90000:
+        d = dt_mod.date(1899, 12, 30) + dt_mod.timedelta(days=int(float(val)))
+        return d.isoformat()
+    txt = str(val).strip()
+    if not txt:
+        return ""
+    if txt.isdigit() and 20000 <= int(txt) <= 90000:
+        d = dt_mod.date(1899, 12, 30) + dt_mod.timedelta(days=int(txt))
+        return d.isoformat()
+    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%d/%m/%Y", "%d-%m-%Y", "%d-%b-%Y", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return dt_mod.datetime.strptime(txt[:19], fmt).date().isoformat()
+        except ValueError:
+            continue
+    return ""
+
+
+def import_comp_off_excel(
+    excel_path: str,
+    policy: PolicyConfig,
+    db_file: Path | None = None,
+    log_cb: Callable[[str], None] | None = None,
+) -> dict[str, int]:
+    """Import Comp-OFF Register rows from an Excel workbook into SQLite (deduping identical grants)."""
+    def log(msg: str) -> None:
+        if log_cb:
+            log_cb(msg)
+
+    master_map = merged_master(policy)
+    existing = {
+        (str(r["emp_id"]), str(r["earn_date"]), round(float(r["earn_qty"]), 2))
+        for r in list_comp_offs(status_filter="All", db_file=db_file)
+    }
+    wb = openpyxl.load_workbook(excel_path, data_only=True, read_only=True)
+    imported = 0
+    skipped_dup = 0
+    skipped_bad = 0
+    try:
+        ws = wb.active
+        it = ws.iter_rows(values_only=True)
+        try:
+            raw_hdr = next(it)
+        except StopIteration:
+            return {"imported": 0, "skipped_dup": 0, "skipped_bad": 0}
+        headers = [" ".join(str(c or "").split()).lower() for c in raw_hdr]
+
+        def _col(*keys: str) -> int:
+            for k in keys:
+                for i, h in enumerate(headers):
+                    if k in h:
+                        return i
+            return -1
+
+        i_id = _col("emp id", "emp_id", "id")
+        i_comp = _col("company")
+        i_name = _col("employee name", "name")
+        i_earn_dt = _col("earn date", "earn_date")
+        i_exp_dt = _col("expiry date", "expiry_date")
+        i_earn_qty = _col("earn qty", "earn_qty")
+        i_used_a = _col("used date - a", "used_date_a", "date - a")
+        i_used_b = _col("used date - b", "used_date_b", "date - b")
+        i_used_qty = _col("used qty", "used_qty")
+
+        for row in it:
+            raw_id = str(row[i_id]).strip() if 0 <= i_id < len(row) and row[i_id] is not None else ""
+            nid = norm_id(raw_id)
+            earn_dt = _parse_co_date(row[i_earn_dt] if 0 <= i_earn_dt < len(row) else None)
+            if not nid or not earn_dt:
+                if raw_id or earn_dt:
+                    skipped_bad += 1
+                continue
+            try:
+                eq = round(float(row[i_earn_qty] if 0 <= i_earn_qty < len(row) and row[i_earn_qty] is not None else 1.0), 2)
+            except (TypeError, ValueError):
+                eq = 1.0
+            if eq <= 0:
+                skipped_bad += 1
+                continue
+
+            if (nid, earn_dt, eq) in existing:
+                skipped_dup += 1
+                continue
+
+            rec = master_map.get(nid)
+            comp = (str(row[i_comp]).strip().upper() if 0 <= i_comp < len(row) and row[i_comp] else "") or (rec[5] if rec else "")
+            nm = (str(row[i_name]).strip() if 0 <= i_name < len(row) and row[i_name] else "") or (rec[0] if rec else "")
+            exp_dt = _parse_co_date(row[i_exp_dt] if 0 <= i_exp_dt < len(row) else None)
+            uda = _parse_co_date(row[i_used_a] if 0 <= i_used_a < len(row) else None)
+            udb = _parse_co_date(row[i_used_b] if 0 <= i_used_b < len(row) else None)
+            try:
+                uq = round(float(row[i_used_qty] if 0 <= i_used_qty < len(row) and row[i_used_qty] is not None else 0.0), 2)
+            except (TypeError, ValueError):
+                uq = 0.0
+
+            add_comp_off(
+                emp_id=nid, raw_emp_id=raw_id, company=comp, emp_name=nm,
+                earn_date=earn_dt, earn_qty=eq, expiry_date=exp_dt,
+                used_date_a=uda, used_date_b=udb, used_qty=uq, db_file=db_file,
+            )
+            existing.add((nid, earn_dt, eq))
+            imported += 1
+    finally:
+        wb.close()
+
+    log(f"Imported {imported} Comp-OFF record(s) (skipped {skipped_dup} duplicate, {skipped_bad} invalid).")
+    return {"imported": imported, "skipped_dup": skipped_dup, "skipped_bad": skipped_bad}
+
+
+def _is_sandwich_or_woph(
+    cel,
+    emp_code: str,
+    dt_cur: dt_mod.date,
+    ph_set: set[str],
+    policy: PolicyConfig,
+) -> bool:
+    """Return True if cell is a WO/PH day or was converted by Sandwich Policy."""
+    cmt = cel.comment.text.lower() if cel.comment and cel.comment.text else ""
+    if "sandwich policy" in cmt or "wo treated as absent" in cmt:
+        return True
+    if is_wo_for_emp(emp_code, dt_cur, policy=policy) or dt_cur.strftime("%Y-%m-%d") in ph_set:
+        return True
+    return False
+
+
+_CO_ELIGIBLE_STATUSES = {"L", "A", "HD", "WFH", "LWP"}
+
+
+def scan_pending_comp_off_targets(
+    finalised_path: str,
+    policy: PolicyConfig,
+    day_from: int = 1,
+    day_to: int = 31,
+    ref_date: str | None = None,
+    db_file: Path | None = None,
+) -> list[dict[str, object]]:
+    """Scan Finalised Attendance for eligible non-sandwich dates of employees with Pending CO."""
+    fin_p = Path(finalised_path)
+    if not fin_p.exists() or fin_p.suffix.lower() not in (".xlsx", ".xlsm"):
+        raise ValueError("Finalised Attendance file must be an existing .xlsx or .xlsm.")
+
+    ph_set = set(policy.public_holidays)
+    master_map = merged_master(policy)
+    ref_s = ref_date or dt_mod.date.today().isoformat()
+    wb = openpyxl.load_workbook(finalised_path, data_only=True)
+    results: list[dict[str, object]] = []
+    try:
+        sheets = _iter_attendance_sheets(wb)
+        if not sheets:
+            _get_attendance_sheet(wb)
+        for ws, _, col_sum in sheets:
+            mo, yr = _sheet_month_year(ws)
+            days_in_mo = calendar.monthrange(yr, mo)[1]
+            fdc = _first_day_col(ws)
+            d_lo = max(1, int(day_from))
+            d_hi = min(days_in_mo, int(day_to), max(1, col_sum - fdc))
+
+            for r in range(6, ws.max_row + 1):
+                raw_id = _cell_text(ws, r, 2).strip()
+                nid = norm_id(raw_id)
+                if not nid:
+                    continue
+                mrec = master_map.get(nid)
+                if mrec and mrec[8] == "No":
+                    continue
+                grants = list_comp_offs(status_filter="Active", emp_id=nid, ref_date=ref_s, db_file=db_file)
+                if not grants:
+                    continue
+
+                emp_name = _cell_text(ws, r, 4).strip() or _cell_text(ws, r, 5).strip()
+                comp = _cell_text(ws, r, 6).strip() or ws.title
+                for d in range(d_lo, d_hi + 1):
+                    c = (fdc - 1) + d
+                    cel = ws.cell(row=r, column=c)
+                    cur_st = _cell_text(ws, r, c).strip().upper()
+                    if cur_st not in _CO_ELIGIBLE_STATUSES:
+                        continue
+                    dt_cur = dt_mod.date(yr, mo, d)
+                    if _is_sandwich_or_woph(cel, raw_id, dt_cur, ph_set, policy):
+                        continue
+                    att_date = dt_cur.isoformat()
+                    valid_grants = [
+                        g for g in grants
+                        if float(g["available_qty"]) > 1e-6 and str(g["earn_date"]) <= att_date <= str(g["expiry_date"])
+                    ]
+                    if not valid_grants:
+                        continue
+                    avail_tot = round(sum(float(g["available_qty"]) for g in valid_grants), 2)
+                    results.append({
+                        "emp_id": nid,
+                        "raw_emp_id": raw_id,
+                        "emp_name": emp_name,
+                        "company": comp,
+                        "att_date": att_date,
+                        "day": d,
+                        "status": cur_st,
+                        "available_co": avail_tot,
+                        "earn_dates": ", ".join(str(g["earn_date"]) for g in valid_grants[:3]),
+                        "exp_dates": ", ".join(str(g["expiry_date"]) for g in valid_grants[:3]),
+                    })
+    finally:
+        wb.close()
+    return results
+
+
+def auto_utilise_comp_offs(
+    finalised_path: str,
+    policy: PolicyConfig,
+    include_leave: bool = True,
+    day_from: int = 1,
+    day_to: int = 31,
+    ref_date: str | None = None,
+    selected_dates: set[tuple[str, str]] | None = None,
+    db_file: Path | None = None,
+    log_cb: Callable[[str], None] | None = None,
+) -> dict[str, object]:
+    """Auto-utilise pending Active Comp-OFFs (L/A/HD/WFH/LWP, never sandwich WO/PH) onto Finalised Attendance."""
+    def log(msg: str) -> None:
+        if log_cb:
+            log_cb(msg)
+
+    fin_p = Path(finalised_path)
+    if not fin_p.exists() or fin_p.suffix.lower() not in (".xlsx", ".xlsm"):
+        raise ValueError("Finalised Attendance file must be an existing .xlsx or .xlsm.")
+
+    backup_path = str(fin_p.with_name(f"{fin_p.stem}_backup{fin_p.suffix}"))
+    shutil.copy2(finalised_path, backup_path)
+    log(f"Backup saved: {backup_path}")
+
+    ph_set = set(policy.public_holidays)
+    fills = get_status_fills(policy)
+    master_map = merged_master(policy)
+    eligible_full = {"L", "A", "WFH", "LWP"} if include_leave else {"A", "WFH"}
+    ref_s = ref_date or dt_mod.date.today().isoformat()
+
+    keep_vba = fin_p.suffix.lower() == ".xlsm"
+    wb = openpyxl.load_workbook(finalised_path, keep_vba=keep_vba)
+    sheets = _iter_attendance_sheets(wb)
+    if not sheets:
+        _get_attendance_sheet(wb)
+
+    cells_updated = 0
+    qty_consumed = 0.0
+    employees_updated = 0
+
+    for ws, _, col_sum in sheets:
+        mo, yr = _sheet_month_year(ws)
+        days_in_mo = calendar.monthrange(yr, mo)[1]
+        fdc = _first_day_col(ws)
+        d_lo = max(1, int(day_from))
+        d_hi = min(days_in_mo, int(day_to), max(1, col_sum - fdc))
+
+        for r in range(6, ws.max_row + 1):
+            raw_id = _cell_text(ws, r, 2).strip()
+            nid = norm_id(raw_id)
+            if not nid:
+                continue
+            mrec = master_map.get(nid)
+            if mrec and mrec[8] == "No" and selected_dates is None:
+                continue
+
+            grants = list_comp_offs(status_filter="Active", emp_id=nid, ref_date=ref_s, db_file=db_file)
+            if not grants:
+                continue
+
+            emp_touched = False
+            for d in range(d_lo, d_hi + 1):
+                c = (fdc - 1) + d
+                cel = ws.cell(row=r, column=c)
+                cur_st = _cell_text(ws, r, c).strip().upper()
+                if cur_st in eligible_full:
+                    needed = 1.0
+                elif cur_st == "HD":
+                    needed = 0.5
+                else:
+                    continue
+
+                dt_cur = dt_mod.date(yr, mo, d)
+                if _is_sandwich_or_woph(cel, raw_id, dt_cur, ph_set, policy):
+                    continue
+
+                att_date = dt_cur.isoformat()
+                if selected_dates is not None and (nid, att_date) not in selected_dates:
+                    continue
+
+                # Find valid non-expired grants earned on or before att_date
+                taken_parts: list[str] = []
+                total_taken = 0.0
+                for g in grants:
+                    if total_taken >= needed - 1e-6:
+                        break
+                    avail = float(g["available_qty"])
+                    if avail <= 1e-6:
+                        continue
+                    if not (str(g["earn_date"]) <= att_date <= str(g["expiry_date"])):
+                        continue
+                    want = round(min(needed - total_taken, avail), 2)
+                    if want <= 0:
+                        continue
+                    res_c = consume_comp_off_row(int(g["id"]), want, att_date, db_file=db_file)
+                    if res_c:
+                        g["available_qty"] = res_c["available_qty"]
+                        total_taken = round(total_taken + res_c["consumed"], 2)
+                        taken_parts.append(
+                            f"{res_c['consumed']:g}d from Earn {g['earn_date']} (Exp {g['expiry_date']})"
+                        )
+
+                if total_taken <= 0:
+                    continue
+
+                if cur_st == "HD":
+                    new_st = "CO"
+                    cmt = f"Comp-Off utilised ({total_taken:g}d to cover HD): " + "; ".join(taken_parts)
+                elif total_taken >= 1.0 - 1e-6:
+                    new_st = "CO"
+                    cmt = f"Comp-Off utilised ({total_taken:g}d): " + "; ".join(taken_parts)
+                else:
+                    new_st = "COHD"
+                    cmt = f"Half-Day Comp-Off utilised ({total_taken:g}d): " + "; ".join(taken_parts)
+
+                prev_cmt = cel.comment.text.strip() if cel.comment and cel.comment.text else ""
+                full_cmt = f"{cmt}\n{prev_cmt}" if prev_cmt else cmt
+                _apply_status_cell(cel, new_st, full_cmt, paint=True, fills=fills)
+                cells_updated += 1
+                qty_consumed = round(qty_consumed + total_taken, 2)
+                emp_touched = True
+
+            if emp_touched:
+                employees_updated += 1
+
+    wb.save(finalised_path)
+    try:
+        import_register_to_db(finalised_path, db_file=db_file)
+    except Exception:
+        pass
+    log(
+        f"Auto-utilised {qty_consumed:g} Comp-OFF day(s) across {cells_updated} cell(s) "
+        f"({employees_updated} employee(s)) in {finalised_path}."
+    )
+    return {
+        "cells_updated": cells_updated,
+        "qty_consumed": qty_consumed,
+        "employees_updated": employees_updated,
+        "backup_path": backup_path,
+    }
+
+
+def export_comp_off_report(
+    out_path: str,
+    company_filter: str = "ALL",
+    emp_id: str | None = None,
+    month: int | None = None,
+    year: int | None = None,
+    ref_date: str | None = None,
+    db_file: Path | None = None,
+) -> dict[str, object]:
+    """Export Comp-OFF Register rows + per-employee Allocated vs Consumed/Pending/Expired summary."""
+    nid = norm_id(emp_id) if emp_id else None
+    records = list_comp_offs(
+        status_filter="All", company_filter=company_filter, emp_id=nid,
+        month=month, year=year, ref_date=ref_date, db_file=db_file,
+    )
+    summary = get_comp_off_summary(
+        company_filter=company_filter, emp_id=nid,
+        month=month, year=year, ref_date=ref_date, db_file=db_file,
+    )
+
+    wb = openpyxl.Workbook()
+    hdr_fill = PatternFill(start_color="312E81", end_color="312E81", fill_type="solid")
+    hdr_font = Font(bold=True, color="FFFFFF")
+    center = Alignment(horizontal="center", vertical="center")
+    thin_side = Side(style="thin", color="A6A6A6")
+    thin_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+    st_fills = {
+        "Active": PatternFill(start_color="C6EFCE", end_color="C6EFCE", fill_type="solid"),
+        "Used": PatternFill(start_color="DDEBF7", end_color="DDEBF7", fill_type="solid"),
+        "Expired": PatternFill(start_color="FFC7CE", end_color="FFC7CE", fill_type="solid"),
+    }
+
+    # Sheet 1: Full Register
+    ws1 = wb.active
+    ws1.title = "Comp_Off_Register"
+    reg_headers = [
+        "SR. NO.", "EMP ID", "COMPANY", "EMPLOYEE NAME", "EARN DATE", "EXPIRY DATE",
+        "EARN QTY", "FD/HD USED DATE - A", "HD USED DATE - B", "USED QTY", "AVAILABLE QTY", "STATUS",
+    ]
+    for c_i, h in enumerate(reg_headers, start=1):
+        cel = ws1.cell(row=1, column=c_i, value=h)
+        cel.fill = hdr_fill
+        cel.font = hdr_font
+        cel.alignment = center
+        cel.border = thin_border
+
+    for idx, rec in enumerate(records, start=1):
+        r = idx + 1
+        vals = [
+            idx, rec["raw_emp_id"], rec["company"], rec["emp_name"],
+            rec["earn_date"], rec["expiry_date"], rec["earn_qty"],
+            rec["used_date_a"], rec["used_date_b"], rec["used_qty"],
+            rec["available_qty"], rec["status"],
+        ]
+        for c_i, v in enumerate(vals, start=1):
+            cel = ws1.cell(row=r, column=c_i, value=v)
+            cel.border = thin_border
+            if c_i == 2:
+                cel.number_format = "@"
+            if c_i in (1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12):
+                cel.alignment = center
+            if c_i == 12 and str(v) in st_fills:
+                cel.fill = st_fills[str(v)]
+
+    reg_widths = {1: 9, 2: 11, 3: 11, 4: 28, 5: 14, 6: 14, 7: 11, 8: 18, 9: 16, 10: 11, 11: 14, 12: 12}
+    for c_i, w in reg_widths.items():
+        ws1.column_dimensions[get_column_letter(c_i)].width = w
+    ws1.freeze_panes = "A2"
+
+    # Sheet 2: Employee Summary (Total Allocated vs Consumed / Pending / Expired)
+    ws2 = wb.create_sheet("Employee_Summary")
+    sum_headers = [
+        "Sr No", "Emp ID", "Company", "Employee Name",
+        "Total CO Allocated", "CO Consumed", "Pending (Active)", "Expired",
+    ]
+    for c_i, h in enumerate(sum_headers, start=1):
+        cel = ws2.cell(row=1, column=c_i, value=h)
+        cel.fill = hdr_fill
+        cel.font = hdr_font
+        cel.alignment = center
+        cel.border = thin_border
+
+    tot_alloc = tot_cons = tot_pend = tot_exp = 0.0
+    for idx, s in enumerate(summary, start=1):
+        r = idx + 1
+        tot_alloc = round(tot_alloc + float(s["total_allocated"]), 2)
+        tot_cons = round(tot_cons + float(s["consumed"]), 2)
+        tot_pend = round(tot_pend + float(s["pending"]), 2)
+        tot_exp = round(tot_exp + float(s["expired"]), 2)
+        vals = [
+            idx, s["raw_emp_id"], s["company"], s["emp_name"],
+            s["total_allocated"], s["consumed"], s["pending"], s["expired"],
+        ]
+        for c_i, v in enumerate(vals, start=1):
+            cel = ws2.cell(row=r, column=c_i, value=v)
+            cel.border = thin_border
+            if c_i == 2:
+                cel.number_format = "@"
+            if c_i in (1, 2, 3, 5, 6, 7, 8):
+                cel.alignment = center
+
+    tot_row = len(summary) + 2
+    tot_fill = PatternFill(start_color="E0E7FF", end_color="E0E7FF", fill_type="solid")
+    tot_vals = ["", "", "", "TOTAL", tot_alloc, tot_cons, tot_pend, tot_exp]
+    for c_i, v in enumerate(tot_vals, start=1):
+        cel = ws2.cell(row=tot_row, column=c_i, value=v)
+        cel.fill = tot_fill
+        cel.font = Font(bold=True)
+        cel.border = thin_border
+        if c_i >= 5:
+            cel.alignment = center
+
+    sum_widths = {1: 8, 2: 12, 3: 12, 4: 28, 5: 18, 6: 15, 7: 17, 8: 12}
+    for c_i, w in sum_widths.items():
+        ws2.column_dimensions[get_column_letter(c_i)].width = w
+    ws2.freeze_panes = "A2"
+
+    wb.save(out_path)
+    return {
+        "records": len(records),
+        "employees": len(summary),
+        "total_allocated": tot_alloc,
+        "consumed": tot_cons,
+        "pending": tot_pend,
+        "expired": tot_exp,
+        "out_path": out_path,
+    }

@@ -112,11 +112,16 @@ def policy_from_dict(data: object) -> PolicyConfig:
             cfg.custom_left_ids = {str(k): str(v) for k, v in c_left.items() if str(k).strip()}
         c_mst = data.get("custom_master", {})
         if isinstance(c_mst, dict):
-            parsed_mst: dict[str, tuple[str, str, str, str, str, str, str]] = {}
+            parsed_mst: dict[str, tuple[str, ...]] = {}
             for k, v in c_mst.items():
                 if isinstance(v, (list, tuple)) and len(v) >= 6:
                     reg = str(v[6]).strip() if len(v) >= 7 else ""
-                    parsed_mst[str(k)] = (str(v[0]), str(v[1]), str(v[2]), str(v[3]), str(v[4]), str(v[5]), reg)
+                    base_loc = str(v[7]).strip() if len(v) >= 8 else ""
+                    co_app = str(v[8]).strip() if len(v) >= 9 else ""
+                    parsed_mst[str(k)] = (
+                        str(v[0]), str(v[1]), str(v[2]), str(v[3]), str(v[4]), str(v[5]),
+                        reg, base_loc, co_app,
+                    )
             cfg.custom_master = parsed_mst
 
         emails = data.get("emp_emails", {})

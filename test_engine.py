@@ -706,5 +706,165 @@ class TestEFSREngine(unittest.TestCase):
             self.assertIsNone(c_wo.comment)
 
 
+class TestCompOffRegister(unittest.TestCase):
+    def setUp(self) -> None:
+        self.policy = PolicyConfig()
+
+    def test_comp_off_expiry_import_auto_utilise_and_export(self) -> None:
+        from attendance_db import add_comp_off, get_comp_off_summary, list_comp_offs
+        from attendance_engine import (
+            auto_utilise_comp_offs,
+            export_comp_off_report,
+            import_comp_off_excel,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            db_tmp = tdir / "co_test.db"
+
+            # 1. Manual Comp-OFF with automatic 90-day expiry:
+            # Grant 1: 2026-08-01 (expires 2026-10-30 -> Expired by Dec 2026!)
+            add_comp_off("1062", "1062", "IAM", "Akash Mohan Kumbhar", "2026-08-01", 1.0, db_file=db_tmp)
+            # Grant 2: 2026-11-10 (expires 2027-02-08 -> Active in Dec 2026!)
+            add_comp_off("1062", "1062", "IAM", "Akash Mohan Kumbhar", "2026-11-10", 1.5, db_file=db_tmp)
+
+            # 2. Import from Excel (matching Sheet2 schema + Excel serial date)
+            imp_p = tdir / "CO_Import.xlsx"
+            wb_i = openpyxl.Workbook()
+            ws_i = wb_i.active
+            ws_i.append([
+                "SR. NO.", "EMP ID", "COMPANY", "EMPLOYEE NAME", "EARN DATE", "EXPIRY DATE",
+                "EARN QTY", "FD/HD USED DATE - A", "HD USED DATE - B", "USED QTY", "AVAILABLE QTY", "STATUS",
+            ])
+            ws_i.append([1, "1374", "KIAM", "Akanksha Karpe", "11/15/2026", "2/13/2027", 1.0, "", "", 0.0, 1.0, "Active"])
+            ws_i.append([2, "1374", "KIAM", "Akanksha Karpe", "11/12/2026", "2/10/2027", 1.0, 46339, "", 1.0, 0.0, "Used"])
+            wb_i.save(imp_p)
+
+            imp_res = import_comp_off_excel(str(imp_p), self.policy, db_file=db_tmp)
+            self.assertEqual(imp_res["imported"], 2)
+
+            # 3. Create a Finalised Attendance sheet with A and HD for 1062, and A for 1374
+            fin_p = tdir / "Finalised_Dec2026.xlsx"
+            wb_f = openpyxl.Workbook()
+            ws_f = wb_f.active
+            ws_f.title = "IAM"
+            ws_f["A1"] = "ATTENDANCE REGISTER - IAM - DECEMBER 2026"
+            headers = ["Sr No", "Emp ID", "Department", "MIS Name", "ESSL Name", "Company", "Type", "Region"]
+            for idx, h in enumerate(headers, start=1):
+                ws_f.cell(row=4, column=idx, value=h)
+            for d in range(1, 32):
+                ws_f.cell(row=4, column=8 + d, value=d)
+            ws_f.cell(row=4, column=40, value="P")
+            ws_f.cell(row=6, column=1, value=1)
+            ws_f.cell(row=6, column=2, value="1062")
+            ws_f.cell(row=6, column=4, value="Akash Mohan Kumbhar")
+            ws_f.cell(row=6, column=9, value="A")   # Dec 1 -> consumes 1.0 (CO)
+            ws_f.cell(row=6, column=10, value="A")  # Dec 2 -> consumes remaining 0.5 (COHD)
+            ws_f.cell(row=6, column=11, value="P")
+
+            ws_k = wb_f.create_sheet("KIAM")
+            ws_k["A1"] = "ATTENDANCE REGISTER - KIAM - DECEMBER 2026"
+            for idx, h in enumerate(headers, start=1):
+                ws_k.cell(row=4, column=idx, value=h)
+            for d in range(1, 32):
+                ws_k.cell(row=4, column=8 + d, value=d)
+            ws_k.cell(row=4, column=40, value="P")
+            ws_k.cell(row=6, column=1, value=1)
+            ws_k.cell(row=6, column=2, value="1374")
+            ws_k.cell(row=6, column=4, value="Akanksha Karpe")
+            ws_k.cell(row=6, column=9, value="HD")  # Dec 1 -> consumes 0.5 (CO)
+            wb_f.save(fin_p)
+
+            # 4. Auto-utilise as of 2026-12-05
+            res_u = auto_utilise_comp_offs(
+                str(fin_p), self.policy, ref_date="2026-12-05", db_file=db_tmp,
+            )
+            self.assertEqual(res_u["cells_updated"], 3)
+            self.assertEqual(res_u["qty_consumed"], 2.0)
+
+            wb_chk = openpyxl.load_workbook(fin_p)
+            self.assertEqual(wb_chk["IAM"].cell(row=6, column=9).value, "CO")
+            self.assertIn("Comp-Off utilised", wb_chk["IAM"].cell(row=6, column=9).comment.text)
+            self.assertEqual(wb_chk["IAM"].cell(row=6, column=10).value, "COHD")
+            self.assertEqual(wb_chk["KIAM"].cell(row=6, column=9).value, "CO")
+
+            # Verify 1062's Aug 1 grant is Expired (untouched), Nov 10 grant is Used (1.5 consumed)
+            rows_1062 = list_comp_offs(emp_id="1062", ref_date="2026-12-05", db_file=db_tmp)
+            by_ed = {r["earn_date"]: r for r in rows_1062}
+            self.assertEqual(by_ed["2026-08-01"]["status"], "Expired")
+            self.assertEqual(by_ed["2026-11-10"]["status"], "Used")
+            self.assertEqual(by_ed["2026-11-10"]["used_date_a"], "2026-12-01")
+            self.assertEqual(by_ed["2026-11-10"]["used_date_b"], "2026-12-02")
+
+            # 5. Export report & verify Employee_Summary (Allocated vs Consumed/Pending/Expired)
+            rep_p = tdir / "Comp_Off_Report.xlsx"
+            exp_res = export_comp_off_report(str(rep_p), ref_date="2026-12-05", db_file=db_tmp)
+            self.assertEqual(exp_res["records"], 4)
+            self.assertEqual(exp_res["total_allocated"], 4.5)
+            self.assertEqual(exp_res["consumed"], 3.0)   # 1.5 (1062) + 1.0 pre-used + 0.5 (1374)
+            self.assertEqual(exp_res["pending"], 0.5)    # 0.5 left on 1374
+            self.assertEqual(exp_res["expired"], 1.0)    # 1.0 expired on 1062
+
+            wb_rep = openpyxl.load_workbook(rep_p)
+            self.assertEqual(wb_rep.sheetnames, ["Comp_Off_Register", "Employee_Summary"])
+
+            # 6. Month/Year filter & Individual Employee CO Register download
+            ind_p = tdir / "Comp_Off_1374_Nov2026.xlsx"
+            ind_res = export_comp_off_report(
+                str(ind_p), emp_id="1374", month=11, year=2026, ref_date="2026-12-05", db_file=db_tmp,
+            )
+            self.assertEqual(ind_res["records"], 2)
+            self.assertEqual(ind_res["employees"], 1)
+            self.assertEqual(ind_res["total_allocated"], 2.0)
+            self.assertEqual(ind_res["consumed"], 1.5)
+            self.assertEqual(ind_res["pending"], 0.5)
+
+            # 7. Sandwich WO/PH must NOT consume CO; WFH/LWP/L must be eligible; selected_dates respected
+            from openpyxl.comments import Comment
+            from attendance_engine import (
+                download_bulk_employee_template,
+                merged_master,
+                process_bulk_employee_file,
+                scan_pending_comp_off_targets,
+            )
+
+            add_comp_off("1062", "1062", "IAM", "Akash Mohan Kumbhar", "2026-11-20", 1.0, db_file=db_tmp)
+            wb_s = openpyxl.load_workbook(fin_p)
+            ws_s = wb_s["IAM"]
+            # Dec 6 (col 14) is Sunday WO sandwiched to L -> must NOT be eligible for CO!
+            c_sand = ws_s.cell(row=6, column=14, value="L")
+            c_sand.comment = Comment("EFSR Approved Leave (Sandwich policy)", "AttendanceGen")
+            # Dec 7 (col 15) is WFH -> MUST be eligible for CO
+            ws_s.cell(row=6, column=15, value="WFH")
+            wb_s.save(fin_p)
+
+            targets = scan_pending_comp_off_targets(str(fin_p), self.policy, ref_date="2026-12-08", db_file=db_tmp)
+            target_dates_1062 = [t["att_date"] for t in targets if t["emp_id"] == "1062"]
+            self.assertNotIn("2026-12-06", target_dates_1062)
+            self.assertIn("2026-12-07", target_dates_1062)
+
+            auto_utilise_comp_offs(
+                str(fin_p), self.policy, include_leave=True, ref_date="2026-12-08",
+                selected_dates={("1062", "2026-12-07")}, db_file=db_tmp,
+            )
+            wb_s2 = openpyxl.load_workbook(fin_p)
+            self.assertEqual(wb_s2["IAM"].cell(row=6, column=14).value, "L")   # Sandwich WO untouched
+            self.assertEqual(wb_s2["IAM"].cell(row=6, column=15).value, "CO")  # Selected WFH -> CO
+
+            # 8. Bulk employee template & upload with Base Location, Type (EFSR), CO Applicable = Yes
+            blk_p = tdir / "Bulk_Emp.xlsx"
+            download_bulk_employee_template(str(blk_p))
+            wb_b = openpyxl.load_workbook(blk_p)
+            ws_b = wb_b["Bulk_Employees"]
+            ws_b.append(["ADD", "9901", "Bulk CO User", "Sales", "Bulk CO User", "KIAM", "ESSL+EFSR", "West", "Pune", "Yes", "b@x.com"])
+            wb_b.save(blk_p)
+            process_bulk_employee_file(str(blk_p), self.policy)
+            m9901 = merged_master(self.policy)["9901"]
+            self.assertEqual(m9901[4], "ESSL+EFSR")
+            self.assertEqual(m9901[6], "West")
+            self.assertEqual(m9901[7], "Pune")
+            self.assertEqual(m9901[8], "Yes")
+
+
 if __name__ == "__main__":
     unittest.main()

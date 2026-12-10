@@ -58,6 +58,8 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
             company TEXT NOT NULL DEFAULT '',
             emp_type TEXT NOT NULL DEFAULT '',
             region TEXT NOT NULL DEFAULT '',
+            base_location TEXT NOT NULL DEFAULT '',
+            co_applicable TEXT NOT NULL DEFAULT '',
             email TEXT NOT NULL DEFAULT '',
             is_left INTEGER NOT NULL DEFAULT 0,
             updated_at TEXT NOT NULL
@@ -86,6 +88,11 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
         )
         """
     )
+    mst_cols = {r[1] for r in conn.execute("PRAGMA table_info(master_employees)").fetchall()}
+    if "base_location" not in mst_cols:
+        conn.execute("ALTER TABLE master_employees ADD COLUMN base_location TEXT NOT NULL DEFAULT ''")
+    if "co_applicable" not in mst_cols:
+        conn.execute("ALTER TABLE master_employees ADD COLUMN co_applicable TEXT NOT NULL DEFAULT ''")
     cols = {r[1] for r in conn.execute("PRAGMA table_info(deviations)").fetchall()}
     if "company" not in cols:
         conn.execute("ALTER TABLE deviations ADD COLUMN company TEXT NOT NULL DEFAULT ''")
@@ -98,27 +105,58 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_dev_ym ON deviations (year, month, completion_status)"
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS comp_off_register (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            emp_id TEXT NOT NULL,
+            raw_emp_id TEXT NOT NULL,
+            company TEXT NOT NULL DEFAULT '',
+            emp_name TEXT NOT NULL DEFAULT '',
+            earn_date TEXT NOT NULL,
+            expiry_date TEXT NOT NULL,
+            earn_qty REAL NOT NULL,
+            used_date_a TEXT NOT NULL DEFAULT '',
+            used_date_b TEXT NOT NULL DEFAULT '',
+            used_qty REAL NOT NULL DEFAULT 0.0,
+            available_qty REAL NOT NULL,
+            status TEXT NOT NULL DEFAULT 'Active',
+            note TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_co_emp_status ON comp_off_register (emp_id, status, expiry_date)"
+    )
     conn.commit()
     return conn
 
 
 def upsert_master_employees(
-    rows: list[tuple[str, str, str, str, str, str, str, str, str, int]],
+    rows: list[tuple],
     db_file: Path | None = None,
 ) -> int:
-    """Insert or update master employee records (including Region) in SQLite."""
+    """Insert or update master employee records (including Region, Base Location, CO Applicable) in SQLite."""
     if not rows:
         return 0
     now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
-    payload = [(*r, now_iso) for r in rows]
+    payload = []
+    for r in rows:
+        if len(r) >= 12:
+            payload.append((r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], now_iso))
+        else:
+            payload.append((r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], "", "", r[8], r[9], now_iso))
     conn = get_connection(db_file)
     try:
         conn.executemany(
             """
             INSERT INTO master_employees (
                 emp_id, raw_emp_id, mis_name, dept, essl_name,
-                company, emp_type, region, email, is_left, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                company, emp_type, region, base_location, co_applicable,
+                email, is_left, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(emp_id) DO UPDATE SET
                 raw_emp_id = excluded.raw_emp_id,
                 mis_name = excluded.mis_name,
@@ -127,6 +165,8 @@ def upsert_master_employees(
                 company = excluded.company,
                 emp_type = excluded.emp_type,
                 region = excluded.region,
+                base_location = excluded.base_location,
+                co_applicable = excluded.co_applicable,
                 email = excluded.email,
                 is_left = excluded.is_left,
                 updated_at = excluded.updated_at
@@ -531,3 +571,284 @@ def delete_deviations(dev_ids: list[int], db_file: Path | None = None) -> int:
         return cur.rowcount
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Comp-OFF Register (90-day expiry + FIFO auto-utilisation)
+# ---------------------------------------------------------------------------
+
+COMP_OFF_EXPIRY_DAYS = 90
+
+
+def _compute_co_status(available_qty: float, expiry_date: str, ref_date: str) -> str:
+    """Determine Comp-OFF status ('Used', 'Expired', or 'Active')."""
+    if available_qty <= 1e-6:
+        return "Used"
+    if expiry_date and ref_date and expiry_date < ref_date:
+        return "Expired"
+    return "Active"
+
+
+def add_comp_off(
+    emp_id: str,
+    raw_emp_id: str,
+    company: str,
+    emp_name: str,
+    earn_date: str,
+    earn_qty: float,
+    note: str = "",
+    expiry_date: str = "",
+    used_date_a: str = "",
+    used_date_b: str = "",
+    used_qty: float = 0.0,
+    ref_date: str | None = None,
+    db_file: Path | None = None,
+) -> int:
+    """Insert a Comp-OFF grant row with automatic 90-day expiry calculation."""
+    ed = dt_mod.date.fromisoformat(earn_date.strip()[:10])
+    exp = (
+        dt_mod.date.fromisoformat(expiry_date.strip()[:10])
+        if expiry_date and expiry_date.strip()
+        else (ed + dt_mod.timedelta(days=COMP_OFF_EXPIRY_DAYS))
+    )
+    eq = round(max(0.0, float(earn_qty)), 2)
+    uq = round(min(eq, max(0.0, float(used_qty))), 2)
+    aq = round(max(0.0, eq - uq), 2)
+    ref_s = ref_date or dt_mod.date.today().isoformat()
+    st = _compute_co_status(aq, exp.isoformat(), ref_s)
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+
+    conn = get_connection(db_file)
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO comp_off_register (
+                emp_id, raw_emp_id, company, emp_name, earn_date, expiry_date,
+                earn_qty, used_date_a, used_date_b, used_qty, available_qty,
+                status, note, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                emp_id.strip(), raw_emp_id.strip(), company.strip().upper(), emp_name.strip(),
+                ed.isoformat(), exp.isoformat(), eq, used_date_a.strip(), used_date_b.strip(),
+                uq, aq, st, note.strip(), now_iso, now_iso,
+            ),
+        )
+        conn.commit()
+        return int(cur.lastrowid or 0)
+    finally:
+        conn.close()
+
+
+def refresh_comp_off_expiry(
+    ref_date: str | None = None,
+    db_file: Path | None = None,
+) -> int:
+    """Mark any Active Comp-OFFs past expiry_date as Expired (and Used if available <= 0)."""
+    ref_s = ref_date or dt_mod.date.today().isoformat()
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    conn = get_connection(db_file)
+    try:
+        c1 = conn.execute(
+            """
+            UPDATE comp_off_register
+               SET status = 'Used', updated_at = ?
+             WHERE available_qty <= 0.0001 AND status <> 'Used'
+            """,
+            (now_iso,),
+        ).rowcount
+        c2 = conn.execute(
+            """
+            UPDATE comp_off_register
+               SET status = 'Expired', updated_at = ?
+             WHERE available_qty > 0.0001 AND expiry_date < ? AND status = 'Active'
+            """,
+            (now_iso, ref_s),
+        ).rowcount
+        conn.commit()
+        return int((c1 or 0) + (c2 or 0))
+    finally:
+        conn.close()
+
+
+def list_comp_offs(
+    status_filter: str = "All",
+    company_filter: str = "ALL",
+    emp_id: str | None = None,
+    month: int | None = None,
+    year: int | None = None,
+    ref_date: str | None = None,
+    db_file: Path | None = None,
+) -> list[dict[str, object]]:
+    """List Comp-OFF register entries after refreshing 90-day expiry."""
+    refresh_comp_off_expiry(ref_date=ref_date, db_file=db_file)
+    conn = get_connection(db_file)
+    try:
+        clauses: list[str] = []
+        params: list[object] = []
+        sf = (status_filter or "All").strip()
+        if sf in ("Active", "Used", "Expired"):
+            clauses.append("status = ?")
+            params.append(sf)
+        cf = (company_filter or "ALL").strip().upper()
+        if cf and cf != "ALL":
+            clauses.append("UPPER(company) = ?")
+            params.append(cf)
+        if emp_id:
+            clauses.append("emp_id = ?")
+            params.append(emp_id.strip())
+        if year and int(year) >= 2000:
+            if month and 1 <= int(month) <= 12:
+                clauses.append("earn_date LIKE ?")
+                params.append(f"{int(year):04d}-{int(month):02d}-%")
+            else:
+                clauses.append("earn_date LIKE ?")
+                params.append(f"{int(year):04d}-%")
+        elif month and 1 <= int(month) <= 12:
+            clauses.append("substr(earn_date, 6, 2) = ?")
+            params.append(f"{int(month):02d}")
+        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = conn.execute(
+            f"""
+            SELECT id, emp_id, raw_emp_id, company, emp_name, earn_date, expiry_date,
+                   earn_qty, used_date_a, used_date_b, used_qty, available_qty,
+                   status, note, created_at, updated_at
+            FROM comp_off_register
+            {where_sql}
+            ORDER BY CASE WHEN status = 'Active' THEN 0 WHEN status = 'Used' THEN 1 ELSE 2 END,
+                     expiry_date, earn_date, emp_name COLLATE NOCASE, id
+            """,
+            params,
+        ).fetchall()
+        return [
+            {
+                "id": int(r[0]),
+                "emp_id": str(r[1]),
+                "raw_emp_id": str(r[2]),
+                "company": str(r[3]),
+                "emp_name": str(r[4]),
+                "earn_date": str(r[5]),
+                "expiry_date": str(r[6]),
+                "earn_qty": float(r[7]),
+                "used_date_a": str(r[8]),
+                "used_date_b": str(r[9]),
+                "used_qty": float(r[10]),
+                "available_qty": float(r[11]),
+                "status": str(r[12]),
+                "note": str(r[13]),
+                "created_at": str(r[14]),
+                "updated_at": str(r[15]),
+            }
+            for r in rows
+        ]
+    finally:
+        conn.close()
+
+
+def consume_comp_off_row(
+    co_id: int,
+    consume_qty: float,
+    used_date: str,
+    db_file: Path | None = None,
+) -> dict[str, object] | None:
+    """Deduct consume_qty (e.g. 0.5 or 1.0) from one Comp-OFF row and record usage date."""
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    conn = get_connection(db_file)
+    try:
+        row = conn.execute(
+            """
+            SELECT earn_qty, used_date_a, used_date_b, used_qty, available_qty
+            FROM comp_off_register WHERE id = ?
+            """,
+            (int(co_id),),
+        ).fetchone()
+        if not row:
+            return None
+        earn_qty = float(row[0])
+        uda = str(row[1] or "").strip()
+        udb = str(row[2] or "").strip()
+        uq = float(row[3] or 0.0)
+        aq = float(row[4] or 0.0)
+        take = round(min(aq, max(0.0, float(consume_qty))), 2)
+        if take <= 0:
+            return None
+        new_uq = round(uq + take, 2)
+        new_aq = round(max(0.0, earn_qty - new_uq), 2)
+        if not uda:
+            uda = used_date
+        elif not udb:
+            udb = used_date
+        else:
+            udb = f"{udb}, {used_date}"
+        new_st = "Used" if new_aq <= 1e-6 else "Active"
+        conn.execute(
+            """
+            UPDATE comp_off_register
+               SET used_date_a = ?, used_date_b = ?, used_qty = ?,
+                   available_qty = ?, status = ?, updated_at = ?
+             WHERE id = ?
+            """,
+            (uda, udb, new_uq, new_aq, new_st, now_iso, int(co_id)),
+        )
+        conn.commit()
+        return {"id": int(co_id), "consumed": take, "available_qty": new_aq, "status": new_st}
+    finally:
+        conn.close()
+
+
+def delete_comp_offs(co_ids: list[int], db_file: Path | None = None) -> int:
+    """Delete Comp-OFF register rows by ID."""
+    if not co_ids:
+        return 0
+    placeholders = ", ".join(["?"] * len(co_ids))
+    conn = get_connection(db_file)
+    try:
+        cur = conn.execute(
+            f"DELETE FROM comp_off_register WHERE id IN ({placeholders})",
+            [int(x) for x in co_ids],
+        )
+        conn.commit()
+        return cur.rowcount
+    finally:
+        conn.close()
+
+
+def get_comp_off_summary(
+    company_filter: str = "ALL",
+    emp_id: str | None = None,
+    month: int | None = None,
+    year: int | None = None,
+    ref_date: str | None = None,
+    db_file: Path | None = None,
+) -> list[dict[str, object]]:
+    """Return per-employee Comp-OFF totals: Total Allocated, Consumed, Pending (Active), Expired."""
+    rows = list_comp_offs(
+        status_filter="All", company_filter=company_filter, emp_id=emp_id,
+        month=month, year=year, ref_date=ref_date, db_file=db_file,
+    )
+    by_emp: dict[str, dict[str, object]] = {}
+    for r in rows:
+        eid = str(r["emp_id"])
+        entry = by_emp.setdefault(
+            eid,
+            {
+                "emp_id": eid,
+                "raw_emp_id": str(r["raw_emp_id"]),
+                "company": str(r["company"]),
+                "emp_name": str(r["emp_name"]),
+                "total_allocated": 0.0,
+                "consumed": 0.0,
+                "pending": 0.0,
+                "expired": 0.0,
+            },
+        )
+        entry["total_allocated"] = round(float(entry["total_allocated"]) + float(r["earn_qty"]), 2)
+        entry["consumed"] = round(float(entry["consumed"]) + float(r["used_qty"]), 2)
+        if r["status"] == "Active":
+            entry["pending"] = round(float(entry["pending"]) + float(r["available_qty"]), 2)
+        elif r["status"] == "Expired":
+            entry["expired"] = round(float(entry["expired"]) + float(r["available_qty"]), 2)
+    return sorted(
+        by_emp.values(),
+        key=lambda x: (str(x["company"]).upper(), str(x["emp_name"]).upper(), str(x["emp_id"])),
+    )
