@@ -54,9 +54,11 @@ from attendance_engine import (
     process_bulk_employee_file,
     process_bulk_leave_file,
     query_db_for_emails,
+    restore_master_extra_from_db,
     scan_attendance_for_emails,
     scan_pending_comp_off_targets,
     send_attendance_emails,
+    sync_master_to_db,
     update_employee_details,
     update_finalised_attendance,
 )
@@ -105,6 +107,12 @@ class AttendanceApp(tk.Tk):
             pass
 
         self.policy: PolicyConfig = load_config()
+        try:
+            if restore_master_extra_from_db(self.policy) > 0:
+                save_config(self.policy)
+            sync_master_to_db(self.policy)
+        except Exception:
+            pass
         self.sheet_employees: list[tuple[str, int, str, str, str, str]] = []
         self.filtered_sheet_employees: list[tuple[str, int, str, str, str, str]] = []
         self.lv_checked_rows: set[str] = set()

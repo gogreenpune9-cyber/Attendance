@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from version import APP_VERSION
 
 
 @dataclass
@@ -29,6 +33,7 @@ class PolicyConfig:
     public_holidays: list[str] = field(default_factory=list)  # YYYY-MM-DD
     status_colors: dict[str, str] = field(default_factory=dict)  # code -> RRGGBB hex
     mail_settings: dict[str, object] = field(default_factory=dict)
+    extra_json: dict[str, object] = field(default_factory=dict)
 
 
 def _parse_rule_dict(raw: object) -> dict[str, dict[str, object]]:
@@ -66,6 +71,18 @@ def config_path() -> Path:
     """Return the user config file path under %APPDATA%\\AttenGen."""
     appdata = os.environ.get("APPDATA") or str(Path.home())
     return Path(appdata) / "AttenGen" / "config.json"
+
+
+def _legacy_config_candidates() -> list[Path]:
+    """Return possible legacy local config.json paths (LocalAppData, exe dir, cwd)."""
+    cands: list[Path] = []
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        cands.append(Path(local_app) / "AttenGen" / "config.json")
+    if getattr(sys, "frozen", False):
+        cands.append(Path(sys.executable).resolve().parent / "config.json")
+    cands.append(Path(__file__).resolve().parent / "config.json")
+    return cands
 
 
 def policy_from_dict(data: object) -> PolicyConfig:
@@ -142,14 +159,22 @@ def policy_from_dict(data: object) -> PolicyConfig:
         ms = data.get("mail_settings", {})
         if isinstance(ms, dict):
             cfg.mail_settings = dict(ms)
+        known_keys = {
+            "std_in", "grace_upto", "grace_max", "full_day_mins", "half_day_mins",
+            "early_going_mins", "wo_ph_full_day_mins", "exclude_ids", "dept_rules",
+            "type_rules", "emp_rules", "custom_left_ids", "custom_master",
+            "emp_emails", "public_holidays", "status_colors", "mail_settings",
+        }
+        cfg.extra_json = {k: v for k, v in data.items() if k not in known_keys}
     except Exception:
         return PolicyConfig()
     return cfg
 
 
 def policy_to_dict(cfg: PolicyConfig) -> dict[str, object]:
-    """Serialize a PolicyConfig to a JSON-compatible dictionary."""
-    return {
+    """Serialize a PolicyConfig to a JSON-compatible dictionary, preserving unknown keys."""
+    out: dict[str, object] = dict(cfg.extra_json) if cfg.extra_json else {}
+    out.update({
         "std_in": cfg.std_in,
         "grace_upto": cfg.grace_upto,
         "grace_max": cfg.grace_max,
@@ -167,13 +192,20 @@ def policy_to_dict(cfg: PolicyConfig) -> dict[str, object]:
         "public_holidays": sorted(set(cfg.public_holidays)),
         "status_colors": cfg.status_colors,
         "mail_settings": cfg.mail_settings,
-    }
+    })
+    return out
 
 
-def load_config() -> PolicyConfig:
-    """Load config from %APPDATA%\\AttenGen\\config.json."""
-    p = config_path()
+def load_config(cfg_file: Path | None = None) -> PolicyConfig:
+    """Load config from %APPDATA%\\AttenGen\\config.json, migrating from legacy local paths if needed."""
+    p = cfg_file or config_path()
     try:
+        if not p.exists() and cfg_file is None:
+            for cand in _legacy_config_candidates():
+                if cand != p and cand.exists():
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(cand, p)
+                    break
         if not p.exists():
             return PolicyConfig()
         data = json.loads(p.read_text(encoding="utf-8"))
@@ -182,9 +214,18 @@ def load_config() -> PolicyConfig:
         return PolicyConfig()
 
 
-def save_config(cfg: PolicyConfig) -> None:
-    """Persist config to %APPDATA%\\AttenGen\\config.json."""
+def save_config(cfg: PolicyConfig, cfg_file: Path | None = None) -> None:
+    """Persist config to %APPDATA%\\AttenGen\\config.json with one-time pre-version backup."""
     payload = policy_to_dict(cfg)
-    p = config_path()
+    p = cfg_file or config_path()
     p.parent.mkdir(parents=True, exist_ok=True)
+    if p.exists():
+        bkp_dir = p.parent / "backups"
+        bkp_file = bkp_dir / f"config_pre_v{APP_VERSION}.json"
+        if not bkp_file.exists():
+            try:
+                bkp_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(p, bkp_file)
+            except Exception:
+                pass
     p.write_text(json.dumps(payload, indent=2), encoding="utf-8")

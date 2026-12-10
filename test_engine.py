@@ -865,6 +865,59 @@ class TestCompOffRegister(unittest.TestCase):
             self.assertEqual(m9901[7], "Pune")
             self.assertEqual(m9901[8], "Yes")
 
+    def test_version_switch_data_preservation_and_backup(self) -> None:
+        import json
+        from attendance_db import get_connection
+        from attendance_engine import merged_master, restore_master_extra_from_db, sync_master_to_db
+        from config_store import load_config, save_config
+        from version import APP_VERSION
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            cfg_p = tdir / "config.json"
+            db_p = tdir / "attendance.db"
+
+            # Simulate an old version config.json (6-tuple custom_master + legacy extra key)
+            old_cfg = {
+                "std_in": 575,
+                "custom_master": {"9955": ["Old Emp", "Sales", "Old Emp", "9955", "EFSR", "KIAM"]},
+                "legacy_custom_flag": "keep_me",
+            }
+            cfg_p.write_text(json.dumps(old_cfg), encoding="utf-8")
+
+            loaded = load_config(cfg_file=cfg_p)
+            self.assertEqual(loaded.std_in, 575)
+            self.assertIn("9955", loaded.custom_master)
+
+            # Simulate an existing DB from an older version before v2.9 opens it
+            conn_old = get_connection(db_p)
+            conn_old.close()
+
+            # Upgrade in v2.9 with Region/Base Location/CO Applicable and sync to DB
+            loaded.custom_master["9955"] = (
+                "Old Emp", "Sales", "Old Emp", "9955", "EFSR", "KIAM", "West", "Pune", "Yes"
+            )
+            save_config(loaded, cfg_file=cfg_p)
+            sync_master_to_db(loaded, db_file=db_p)
+
+            # Verify pre-version backup was created for config and DB
+            self.assertTrue((tdir / "backups" / f"config_pre_v{APP_VERSION}.json").exists())
+            self.assertTrue((tdir / "backups" / f"attendance_pre_v{APP_VERSION}.db").exists())
+
+            # Verify legacy unknown JSON key is preserved across save
+            saved_json = json.loads(cfg_p.read_text(encoding="utf-8"))
+            self.assertEqual(saved_json.get("legacy_custom_flag"), "keep_me")
+
+            # Simulate switching back to an older version that overwrites custom_master with 6-tuple
+            saved_json["custom_master"]["9955"] = ["Old Emp", "Sales", "Old Emp", "9955", "EFSR", "KIAM"]
+            cfg_p.write_text(json.dumps(saved_json), encoding="utf-8")
+
+            reopened = load_config(cfg_file=cfg_p)
+            restored_cnt = restore_master_extra_from_db(reopened, db_file=db_p)
+            self.assertEqual(restored_cnt, 1)
+            rec = merged_master(reopened)["9955"]
+            self.assertEqual((rec[6], rec[7], rec[8]), ("West", "Pune", "Yes"))
+
 
 if __name__ == "__main__":
     unittest.main()

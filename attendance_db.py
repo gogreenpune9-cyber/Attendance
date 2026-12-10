@@ -5,8 +5,12 @@ from __future__ import annotations
 import datetime as dt_mod
 import os
 import re
+import shutil
 import sqlite3
+import sys
 from pathlib import Path
+
+from version import APP_VERSION
 
 
 def db_path() -> Path:
@@ -15,10 +19,39 @@ def db_path() -> Path:
     return Path(appdata) / "AttenGen" / "attendance.db"
 
 
+def _legacy_db_candidates() -> list[Path]:
+    """Return possible legacy local attendance.db paths."""
+    cands: list[Path] = []
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        cands.append(Path(local_app) / "AttenGen" / "attendance.db")
+    if getattr(sys, "frozen", False):
+        cands.append(Path(sys.executable).resolve().parent / "attendance.db")
+    cands.append(Path(__file__).resolve().parent / "attendance.db")
+    return cands
+
+
 def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
-    """Open (and initialize if needed) the SQLite attendance database."""
+    """Open (and safely migrate/backup if needed) the SQLite attendance database."""
     target = db_file or db_path()
     target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.exists() and db_file is None:
+        for cand in _legacy_db_candidates():
+            if cand != target and cand.exists():
+                try:
+                    shutil.copy2(cand, target)
+                    break
+                except Exception:
+                    pass
+    if target.exists():
+        bkp_dir = target.parent / "backups"
+        bkp_file = bkp_dir / f"attendance_pre_v{APP_VERSION}.db"
+        if not bkp_file.exists():
+            try:
+                bkp_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(target, bkp_file)
+            except Exception:
+                pass
     conn = sqlite3.connect(str(target), timeout=15.0)
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute(
@@ -175,6 +208,22 @@ def upsert_master_employees(
         )
         conn.commit()
         return len(payload)
+    finally:
+        conn.close()
+
+
+def load_master_extra_from_db(db_file: Path | None = None) -> dict[str, tuple[str, str, str]]:
+    """Return {emp_id: (region, base_location, co_applicable)} saved in master_employees."""
+    conn = get_connection(db_file)
+    try:
+        rows = conn.execute(
+            """
+            SELECT emp_id, region, base_location, co_applicable
+            FROM master_employees
+            WHERE region <> '' OR base_location <> '' OR co_applicable <> ''
+            """
+        ).fetchall()
+        return {str(r[0]): (str(r[1] or ""), str(r[2] or ""), str(r[3] or "")) for r in rows}
     finally:
         conn.close()
 

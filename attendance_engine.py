@@ -27,6 +27,7 @@ from attendance_db import (
     get_comp_off_summary,
     list_available_months,
     list_comp_offs,
+    load_master_extra_from_db,
     parse_months_input,
     query_proofs_for_months,
     upsert_attendance_rows,
@@ -191,6 +192,26 @@ def sync_master_to_db(policy: PolicyConfig | None = None, db_file: Path | None =
         left_flag = 1 if (policy is not None and is_left_id(nid, policy)) else 0
         rows.append((nid, rec[3], rec[0], rec[1], rec[2], rec[5], rec[4], rec[6], rec[7], rec[8], email, left_flag))
     return upsert_master_employees(rows, db_file=db_file)
+
+
+def restore_master_extra_from_db(policy: PolicyConfig, db_file: Path | None = None) -> int:
+    """Backfill Region/Base Location/CO Applicable from SQLite if an older version re-saved config.json."""
+    extra = load_master_extra_from_db(db_file=db_file)
+    if not extra:
+        return 0
+    m = merged_master(policy)
+    restored = 0
+    for nid, (reg, base_loc, co_app) in extra.items():
+        rec = m.get(nid)
+        if not rec:
+            continue
+        new_reg = rec[6] or reg
+        new_base = rec[7] or base_loc
+        new_co = rec[8] or co_app
+        if (new_reg, new_base, new_co) != (rec[6], rec[7], rec[8]):
+            policy.custom_master[nid] = (rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], new_reg, new_base, new_co)
+            restored += 1
+    return restored
 
 
 def _first_day_col(ws) -> int:
