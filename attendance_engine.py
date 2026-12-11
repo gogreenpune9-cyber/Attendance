@@ -147,6 +147,9 @@ def is_left_id(emp_id: str, policy: PolicyConfig | None = None) -> bool:
     return False
 
 
+ACTIVE_SCHEMES = ["CMYKPY"]
+
+
 def _norm_co_flag(val: object) -> str:
     """Normalize CO Applicability flag to 'Yes', 'No', or ''."""
     s = str(val or "").strip().lower()
@@ -157,8 +160,8 @@ def _norm_co_flag(val: object) -> str:
     return ""
 
 
-def _norm_master_rec(rec: tuple[str, ...]) -> tuple[str, str, str, str, str, str, str, str, str]:
-    """Normalize a 6/7/8/9-tuple master record to include Region, Base Location, and CO Applicable."""
+def _norm_master_rec(rec: tuple[str, ...]) -> tuple[str, str, str, str, str, str, str, str, str, str]:
+    """Normalize a 6..10-tuple master record to include Region, Base Location, CO Applicable, and Scheme."""
     return (
         rec[0],
         rec[1],
@@ -169,12 +172,13 @@ def _norm_master_rec(rec: tuple[str, ...]) -> tuple[str, str, str, str, str, str
         rec[6] if len(rec) >= 7 else "",
         rec[7] if len(rec) >= 8 else "",
         _norm_co_flag(rec[8]) if len(rec) >= 9 else "",
+        rec[9].strip() if len(rec) >= 10 else "",
     )
 
 
-def merged_master(policy: PolicyConfig | None = None) -> dict[str, tuple[str, str, str, str, str, str, str, str, str]]:
-    """Return built-in MASTER_DATA merged with any custom employees (9-tuples with Region, Base Location, CO Applicable)."""
-    combined: dict[str, tuple[str, str, str, str, str, str, str, str, str]] = {
+def merged_master(policy: PolicyConfig | None = None) -> dict[str, tuple[str, str, str, str, str, str, str, str, str, str]]:
+    """Return built-in MASTER_DATA merged with any custom employees (10-tuples including Scheme)."""
+    combined: dict[str, tuple[str, str, str, str, str, str, str, str, str, str]] = {
         k: _norm_master_rec(v) for k, v in MASTER_DATA.items()
     }
     if policy is not None and policy.custom_master:
@@ -184,42 +188,50 @@ def merged_master(policy: PolicyConfig | None = None) -> dict[str, tuple[str, st
 
 
 def sync_master_to_db(policy: PolicyConfig | None = None, db_file: Path | None = None) -> int:
-    """Sync all merged master employees (including Region, Base Location, CO Applicable) to SQLite."""
+    """Sync all merged master employees (including Region, Base Location, CO Applicable, Scheme) to SQLite."""
     m = merged_master(policy)
     rows: list[tuple] = []
     for nid, rec in m.items():
         email = get_employee_email(nid, policy) if policy is not None else ""
         left_flag = 1 if (policy is not None and is_left_id(nid, policy)) else 0
-        rows.append((nid, rec[3], rec[0], rec[1], rec[2], rec[5], rec[4], rec[6], rec[7], rec[8], email, left_flag))
+        rows.append((nid, rec[3], rec[0], rec[1], rec[2], rec[5], rec[4], rec[6], rec[7], rec[8], rec[9], email, left_flag))
     return upsert_master_employees(rows, db_file=db_file)
 
 
 def restore_master_extra_from_db(policy: PolicyConfig, db_file: Path | None = None) -> int:
-    """Backfill Region/Base Location/CO Applicable from SQLite if an older version re-saved config.json."""
+    """Backfill Region/Base Location/CO Applicable/Scheme from SQLite if an older version re-saved config.json."""
     extra = load_master_extra_from_db(db_file=db_file)
     if not extra:
         return 0
     m = merged_master(policy)
     restored = 0
-    for nid, (reg, base_loc, co_app) in extra.items():
+    for nid, vals in extra.items():
+        reg, base_loc, co_app = vals[0], vals[1], vals[2]
+        sch = vals[3] if len(vals) >= 4 else ""
         rec = m.get(nid)
         if not rec:
             continue
         new_reg = rec[6] or reg
         new_base = rec[7] or base_loc
         new_co = rec[8] or co_app
-        if (new_reg, new_base, new_co) != (rec[6], rec[7], rec[8]):
-            policy.custom_master[nid] = (rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], new_reg, new_base, new_co)
+        new_sch = rec[9] or sch
+        if (new_reg, new_base, new_co, new_sch) != (rec[6], rec[7], rec[8], rec[9]):
+            policy.custom_master[nid] = (
+                rec[0], rec[1], rec[2], rec[3], rec[4], rec[5],
+                new_reg, new_base, new_co, new_sch,
+            )
             restored += 1
     return restored
 
 
 def _first_day_col(ws) -> int:
-    """Detect the first day-number column (8 on legacy sheets, 9 on sheets with Region)."""
+    """Detect the first day-number column (8 legacy, 9 with Region, 10 with Region+Scheme)."""
     for c in range(8, min(ws.max_column, 20) + 1):
         v = ws.cell(row=4, column=c).value
         if v == 1 or str(v).strip() == "1":
             return c
+    if _cell_text(ws, 4, 9).strip().lower() == "scheme":
+        return 10
     return 9 if _cell_text(ws, 4, 8).strip().lower() == "region" else 8
 
 
@@ -864,15 +876,15 @@ def _write_attendance_sheet(
     )
     ws["A2"].font = Font(italic=True)
 
-    headers = ["Sr No", "Emp ID", "Department", "MIS Name", "ESSL Name", "Company", "Type", "Region"]
+    headers = ["Sr No", "Emp ID", "Department", "MIS Name", "ESSL Name", "Company", "Type", "Region", "Scheme"]
     for idx, h in enumerate(headers, start=1):
         ws.cell(row=4, column=idx, value=h)
 
-    first_day_col = 9
-    last_day_col = 8 + days_in_mo
+    first_day_col = 10
+    last_day_col = 9 + days_in_mo
     for d in range(1, days_in_mo + 1):
         dt_cur = dt_mod.date(yr, mo, d)
-        c_day = 8 + d
+        c_day = 9 + d
         ws.cell(row=4, column=c_day, value=d)
         ws.cell(row=5, column=c_day, value=dt_cur.strftime("%a"))
         if is_weekly_off(dt_cur):
@@ -915,6 +927,7 @@ def _write_attendance_sheet(
             ws.cell(row=out_row, column=6, value=rec[5])
             ws.cell(row=out_row, column=7, value=rec[4])
             ws.cell(row=out_row, column=8, value=rec[6])
+            ws.cell(row=out_row, column=9, value=rec[9])
         else:
             not_in_master.append(emp_code)
             ws.cell(row=out_row, column=3, value="Not in master")
@@ -923,6 +936,7 @@ def _write_attendance_sheet(
             ws.cell(row=out_row, column=6, value="")
             ws.cell(row=out_row, column=7, value="")
             ws.cell(row=out_row, column=8, value="")
+            ws.cell(row=out_row, column=9, value="")
 
         efsr_emp = (
             efsr_ds.get_emp(
@@ -994,7 +1008,7 @@ def _write_attendance_sheet(
             st = final_st.get(d, "")
             if st:
                 _apply_status_cell(
-                    ws.cell(row=out_row, column=8 + d),
+                    ws.cell(row=out_row, column=9 + d),
                     st,
                     final_note.get(d, ""),
                     paint=True,
@@ -1023,9 +1037,9 @@ def _write_attendance_sheet(
     for r in range(4, 6):
         for c in range(1, col_sum + sum_col_count):
             cell = ws.cell(row=r, column=c)
-            cell.font = Font(bold=True, color="FFFFFF" if (r == 4 and c <= 8) else "000000")
+            cell.font = Font(bold=True, color="FFFFFF" if (r == 4 and c <= 9) else "000000")
             cell.alignment = center
-            if r == 4 and c <= 8:
+            if r == 4 and c <= 9:
                 cell.fill = hdr_fill
             elif c >= col_sum:
                 cell.fill = sum_fill
@@ -1049,7 +1063,7 @@ def _write_attendance_sheet(
         ws.add_data_validation(dv)
         dv.add(rng_str)
 
-    widths = {1: 6, 2: 9, 3: 20, 4: 28, 5: 28, 6: 10, 7: 12, 8: 14}
+    widths = {1: 6, 2: 9, 3: 20, 4: 28, 5: 28, 6: 10, 7: 12, 8: 14, 9: 12}
     for c, w in widths.items():
         ws.column_dimensions[get_column_letter(c)].width = w
     for c in range(first_day_col, last_day_col + 1):
@@ -1060,7 +1074,7 @@ def _write_attendance_sheet(
     for c in range(col_sum + 7, col_sum + sum_col_count):
         ws.column_dimensions[get_column_letter(c)].width = 12 if c >= col_sum + 11 else 6
 
-    ws.freeze_panes = "I6"
+    ws.freeze_panes = "J6"
     ws.page_setup.orientation = ws.ORIENTATION_LANDSCAPE
     ws.page_setup.fitToWidth = 1
     ws.page_setup.fitToHeight = 0
@@ -1350,8 +1364,12 @@ def update_finalised_attendance(
     efsr_paths: dict[str, str] | None = None,
     till_current_date: bool = True,
     as_of_date: dt_mod.date | None = None,
+    target_emp_ids: set[str] | list[str] | None = None,
 ) -> dict[str, object]:
-    """Update a finalised .xlsx/.xlsm attendance sheet for day range [lo..hi] from Form J and/or EFSR."""
+    """Update a finalised .xlsx/.xlsm attendance sheet for day range [lo..hi] from Form J and/or EFSR.
+
+    When target_emp_ids is provided (non-empty), only matching employee IDs are updated.
+    """
     def log(msg: str) -> None:
         if log_cb:
             log_cb(msg)
@@ -1362,6 +1380,9 @@ def update_finalised_attendance(
 
     ph_set = set(policy.public_holidays)
     excl_set = {norm_id(k) for k in policy.exclude_ids}
+    target_set = {norm_id(str(x)) for x in target_emp_ids if str(x).strip()} if target_emp_ids else None
+    if target_set is not None:
+        log(f"Filtering update to {len(target_set)} selected employee(s).")
     master_map = merged_master(policy)
     dept_rules_map = {k.strip().lower(): v for k, v in policy.dept_rules.items()}
     fills = get_status_fills(policy)
@@ -1468,6 +1489,8 @@ def update_finalised_attendance(
                 if nid in excl_set or is_left_id(code, policy):
                     left_skipped += 1
                     continue
+                if target_set is not None and nid not in target_set:
+                    continue
                 if k in dup_keys:
                     dup_skipped += 1
                     continue
@@ -1514,13 +1537,26 @@ def update_finalised_attendance(
                         if wk_st:
                             _apply_status_cell(cel, wk_st, wk_note, paint=True, fills=fills)
                             off_updated += 1
+                            dt_s = dt_mod.date(yr, mo, d).strftime("%d-%b-%Y")
+                            emp_nm = _cell_text(ws_fin, f_row, 4).strip() or code
+                            _log_sheet_change(
+                                wb_fin, "Update Finalised (Form J)", code, emp_nm,
+                                f"{dt_s}: {ex_val} -> {wk_st} | {wk_note}",
+                            )
                         else:
                             off_kept += 1
                     elif ex_val == "":
                         st = st_a.get(d, "")
                         if st:
-                            _apply_status_cell(cel, st, note_a.get(d, ""), paint=True, fills=fills)
+                            n_txt = note_a.get(d, "")
+                            _apply_status_cell(cel, st, n_txt, paint=True, fills=fills)
                             filled_blank += 1
+                            dt_s = dt_mod.date(yr, mo, d).strftime("%d-%b-%Y")
+                            emp_nm = _cell_text(ws_fin, f_row, 4).strip() or code
+                            _log_sheet_change(
+                                wb_fin, "Update Finalised (Form J)", code, emp_nm,
+                                f"{dt_s}: (Blank) -> {st}" + (f" | {n_txt}" if n_txt else ""),
+                            )
                             if st == "A" and d not in fj_punched_days[k]:
                                 fj_filled_absent.setdefault(k, set()).add(d)
                     else:
@@ -1535,6 +1571,8 @@ def update_finalised_attendance(
                 emp_code = _cell_text(ws_fin, f_row, 2).strip() or k
                 nid = norm_id(emp_code)
                 if nid in excl_set or is_left_id(emp_code, policy):
+                    continue
+                if target_set is not None and nid not in target_set:
                     continue
                 rec = master_map.get(nid)
                 emp_type = rec[4].strip().upper() if rec else _cell_text(ws_fin, f_row, 7).strip().upper()
@@ -1596,12 +1634,21 @@ def update_finalised_attendance(
                     new_fill = ef_fill_map.get(d)
 
                     if ex_val == "" or d in fj_abs_set or (ex_val in ("WO", "PH") and new_st in ("PW", "HW")) or new_st in ("L", "L_NA"):
+                        if ex_val == new_st and _cell_text(ws_fin, f_row, col_idx).strip():
+                            continue
                         _apply_status_cell(cel, new_st, new_note, paint=True, fills=fills, custom_fill=new_fill)
                         if ex_val == "":
                             filled_blank += 1
                         elif d not in fj_abs_set:
                             off_updated += 1
                         emp_touched = True
+                        dt_s = dt_mod.date(yr, mo, d).strftime("%d-%b-%Y")
+                        old_disp = ex_val if ex_val else "(Blank)"
+                        note_line = new_note.replace("\n", " | ") if new_note else ""
+                        _log_sheet_change(
+                            wb_fin, "Update Finalised (EFSR)", emp_code, mis_nm or emp_code,
+                            f"{dt_s}: {old_disp} -> {new_st}" + (f" | {note_line}" if note_line else ""),
+                        )
 
                 # Update Outstation Days / Extra Days summary columns if present on the sheet
                 hdr_map = {
@@ -1617,7 +1664,14 @@ def update_finalised_attendance(
 
         # Re-evaluate Sandwich Policy (L / WFH / A across WO / PH) for all touched rows up to eff_hi
         if eff_hi >= 1:
-            touched_keys = done_ids | set(row_map.keys() if efsr_ds is not None else ())
+            if efsr_ds is not None:
+                efsr_keys = {
+                    k for k, (ws_f, f_r, _) in row_map.items()
+                    if target_set is None or norm_id(_cell_text(ws_f, f_r, 2).strip() or k) in target_set
+                }
+            else:
+                efsr_keys = set()
+            touched_keys = done_ids | efsr_keys
             for k in touched_keys:
                 if k in dup_keys or k not in row_map:
                     continue
@@ -1729,8 +1783,9 @@ def _log_sheet_change(wb, action: str, emp_id: str, name: str, details: str) -> 
     else:
         lg = wb.create_sheet("Change Log")
         lg.append(["Date / Time", "User", "Action", "Emp ID", "Name", "Details"])
-        for c in range(1, 7):
+        for c, w in enumerate((18, 14, 26, 12, 24, 68), start=1):
             lg.cell(row=1, column=c).font = Font(bold=True)
+            lg.column_dimensions[get_column_letter(c)].width = w
 
     r = lg.max_row + 1
     dt_cell = lg.cell(row=r, column=1, value=dt_mod.datetime.now())
@@ -1987,6 +2042,7 @@ def add_employee_to_sheet(
     region: str = "",
     base_location: str = "",
     co_applicable: str = "",
+    scheme: str = "",
 ) -> dict[str, object]:
     """Add a new employee to custom master data and optionally append a row to an attendance sheet."""
     def log(msg: str) -> None:
@@ -2007,8 +2063,9 @@ def add_employee_to_sheet(
     region = region.strip()
     base_location = base_location.strip()
     co_app = _norm_co_flag(co_applicable)
+    scheme = scheme.strip()
 
-    policy.custom_master[nid] = (mis_name, dept, essl_name, raw_id, emp_type, company, region, base_location, co_app)
+    policy.custom_master[nid] = (mis_name, dept, essl_name, raw_id, emp_type, company, region, base_location, co_app, scheme)
     try:
         sync_master_to_db(policy)
     except Exception:
@@ -2068,6 +2125,8 @@ def add_employee_to_sheet(
         ws.cell(row=new_row, column=7, value=emp_type)
         if first_day_col >= 9:
             ws.cell(row=new_row, column=8, value=region)
+        if first_day_col >= 10:
+            ws.cell(row=new_row, column=9, value=scheme)
 
         try:
             mo, yr = _sheet_month_year(ws)
@@ -2118,6 +2177,7 @@ def update_employee_details(
     region: str = "",
     base_location: str = "",
     co_applicable: str = "",
+    scheme: str = "",
 ) -> dict[str, object]:
     """Update an existing employee's details in custom master and optionally on an attendance sheet."""
     def log(msg: str) -> None:
@@ -2138,8 +2198,9 @@ def update_employee_details(
     region = region.strip()
     base_location = base_location.strip()
     co_app = _norm_co_flag(co_applicable)
+    scheme = scheme.strip()
 
-    policy.custom_master[nid] = (mis_name, dept, essl_name, raw_id, emp_type, company, region, base_location, co_app)
+    policy.custom_master[nid] = (mis_name, dept, essl_name, raw_id, emp_type, company, region, base_location, co_app, scheme)
     try:
         sync_master_to_db(policy)
     except Exception:
@@ -2173,6 +2234,8 @@ def update_employee_details(
                     ws.cell(row=r, column=7, value=emp_type)
                     if fdc >= 9:
                         ws.cell(row=r, column=8, value=region)
+                    if fdc >= 10:
+                        ws.cell(row=r, column=9, value=scheme)
                     updated_rows += 1
         if updated_rows > 0:
             _log_sheet_change(wb, "EDIT_EMP", raw_id, essl_name, f"Dept={dept}, Comp={company}, Type={emp_type}")
@@ -2197,7 +2260,7 @@ def download_bulk_employee_template(out_path: str) -> str:
 
     headers = [
         "Action", "Emp ID", "MIS Name", "Department", "ESSL Name",
-        "Company", "Type", "Region", "Base Location", "CO Applicable", "E-mail",
+        "Company", "Type", "Region", "Base Location", "CO Applicable", "Scheme", "E-mail",
     ]
     hdr_fill = PatternFill(start_color="1F4E79", end_color="1F4E79", fill_type="solid")
     hdr_font = Font(bold=True, color="FFFFFF")
@@ -2212,7 +2275,7 @@ def download_bulk_employee_template(out_path: str) -> str:
         cel.alignment = center
         cel.border = thin_border
 
-    widths = {1: 12, 2: 14, 3: 28, 4: 22, 5: 28, 6: 12, 7: 14, 8: 16, 9: 18, 10: 15, 11: 30}
+    widths = {1: 12, 2: 14, 3: 28, 4: 22, 5: 28, 6: 12, 7: 14, 8: 16, 9: 18, 10: 15, 11: 14, 12: 30}
     for col_idx, w in widths.items():
         ws.column_dimensions[get_column_letter(col_idx)].width = w
     ws.freeze_panes = "A2"
@@ -2223,16 +2286,19 @@ def download_bulk_employee_template(out_path: str) -> str:
 
     dv_action = DataValidation(type="list", formula1='"ADD,UPDATE,LEFT"', allow_blank=True)
     dv_comp = DataValidation(type="list", formula1='"IESG,IAM,KIAM"', allow_blank=True)
-    dv_type = DataValidation(type="list", formula1='"ESSL,EFSR,ESSL+EFSR,CMS,RCP"', allow_blank=True)
+    dv_type = DataValidation(type="list", formula1='"ESSL,EFSR,ESSL+EFSR"', allow_blank=True)
     dv_co = DataValidation(type="list", formula1='"Yes,No"', allow_blank=True)
+    dv_scheme = DataValidation(type="list", formula1='"CMYKPY"', allow_blank=True)
     ws.add_data_validation(dv_action)
     ws.add_data_validation(dv_comp)
     ws.add_data_validation(dv_type)
     ws.add_data_validation(dv_co)
+    ws.add_data_validation(dv_scheme)
     dv_action.add("A2:A500")
     dv_comp.add("F2:F500")
     dv_type.add("G2:G500")
     dv_co.add("J2:J500")
+    dv_scheme.add("K2:K500")
 
     # Instructions & Examples sheet
     inst = wb.create_sheet("Instructions")
@@ -2257,9 +2323,9 @@ def download_bulk_employee_template(out_path: str) -> str:
         c.fill = hdr_fill
         c.font = hdr_font
     examples = [
-        ["ADD", "20050", "Rahul Sharma", "Service & Support", "Rahul Sharma", "KIAM", "ESSL", "West", "Pune", "Yes", "rahul.sharma@company.com"],
-        ["UPDATE", "1062", "Akash Mohan Kumbhar", "R & D", "Akash Kumbhar", "IAM", "ESSL", "West", "Pune", "No", "akash.kumbhar@company.com"],
-        ["LEFT", "1858", "Mahindra Kumar", "", "", "", "", "", "", "", ""],
+        ["ADD", "20050", "Rahul Sharma", "Service & Support", "Rahul Sharma", "KIAM", "ESSL", "West", "Pune", "Yes", "CMYKPY", "rahul.sharma@company.com"],
+        ["UPDATE", "1062", "Akash Mohan Kumbhar", "R & D", "Akash Kumbhar", "IAM", "ESSL", "West", "Pune", "No", "", "akash.kumbhar@company.com"],
+        ["LEFT", "1858", "Mahindra Kumar", "", "", "", "", "", "", "", "", ""],
     ]
     for offset, row_vals in enumerate(examples, start=1):
         for col_idx, val in enumerate(row_vals, start=1):
@@ -2290,8 +2356,9 @@ def process_bulk_employee_file(
         col_reg = next((i + 1 for i, h in enumerate(hdrs_in) if "region" in h), 0)
         col_base = next((i + 1 for i, h in enumerate(hdrs_in) if "base" in h), 0)
         col_co = next((i + 1 for i, h in enumerate(hdrs_in) if "co" in h and "comp" not in h), 0)
+        col_scheme = next((i + 1 for i, h in enumerate(hdrs_in) if "scheme" in h), 0)
         col_mail = next((i + 1 for i, h in enumerate(hdrs_in) if "mail" in h), 8)
-        ops: list[tuple[int, str, str, str, str, str, str, str, str, str, str, str]] = []
+        ops: list[tuple[int, str, str, str, str, str, str, str, str, str, str, str, str]] = []
         for r in range(2, ws_in.max_row + 1):
             action = _cell_text(ws_in, r, 1).strip().upper()
             emp_id = _cell_text(ws_in, r, 2).strip()
@@ -2305,8 +2372,9 @@ def process_bulk_employee_file(
             emp_region = _cell_text(ws_in, r, col_reg).strip() if col_reg else ""
             emp_base = _cell_text(ws_in, r, col_base).strip() if col_base else ""
             emp_co = _norm_co_flag(_cell_text(ws_in, r, col_co)) if col_co else ""
+            emp_scheme = _cell_text(ws_in, r, col_scheme).strip() if col_scheme else ""
             emp_email = _cell_text(ws_in, r, col_mail).strip() if col_mail else ""
-            ops.append((r, action, emp_id, mis_name, dept, essl_name, comp, emp_type, emp_region, emp_base, emp_co, emp_email))
+            ops.append((r, action, emp_id, mis_name, dept, essl_name, comp, emp_type, emp_region, emp_base, emp_co, emp_scheme, emp_email))
     finally:
         wb_in.close()
 
@@ -2355,7 +2423,7 @@ def process_bulk_employee_file(
                 return s_ws, s_col_sum
         return att_sheets[0][0], att_sheets[0][2]
 
-    for r_num, action, emp_id, mis_name, dept, essl_name, comp, emp_type, emp_region, emp_base, emp_co, emp_email in ops:
+    for r_num, action, emp_id, mis_name, dept, essl_name, comp, emp_type, emp_region, emp_base, emp_co, emp_scheme, emp_email in ops:
         nid = norm_id(emp_id)
         eid_key = key_id(emp_id)
         if not nid:
@@ -2367,7 +2435,7 @@ def process_bulk_employee_file(
                 errors.append(f"Row {r_num} ({emp_id}): MIS Name is required for ADD.")
                 continue
             policy.custom_left_ids.pop(nid, None)
-            policy.custom_master[nid] = (mis_name, dept, essl_name, emp_id, emp_type, comp, emp_region, emp_base, emp_co)
+            policy.custom_master[nid] = (mis_name, dept, essl_name, emp_id, emp_type, comp, emp_region, emp_base, emp_co, emp_scheme)
             if emp_email:
                 policy.emp_emails[nid] = emp_email
             added += 1
@@ -2392,6 +2460,8 @@ def process_bulk_employee_file(
                 ws_target.cell(row=new_r, column=7, value=emp_type)
                 if fdc >= 9:
                     ws_target.cell(row=new_r, column=8, value=emp_region)
+                if fdc >= 10:
+                    ws_target.cell(row=new_r, column=9, value=emp_scheme)
                 try:
                     mo, yr = _sheet_month_year(ws_target)
                     days_in_mo = calendar.monthrange(yr, mo)[1]
@@ -2420,7 +2490,7 @@ def process_bulk_employee_file(
             if not mis_name:
                 errors.append(f"Row {r_num} ({emp_id}): MIS Name is required for UPDATE.")
                 continue
-            policy.custom_master[nid] = (mis_name, dept, essl_name, emp_id, emp_type, comp, emp_region, emp_base, emp_co)
+            policy.custom_master[nid] = (mis_name, dept, essl_name, emp_id, emp_type, comp, emp_region, emp_base, emp_co, emp_scheme)
             if emp_email:
                 policy.emp_emails[nid] = emp_email
             updated += 1
@@ -2435,6 +2505,8 @@ def process_bulk_employee_file(
                     s_ws.cell(row=rr, column=7, value=emp_type)
                     if fdc >= 9:
                         s_ws.cell(row=rr, column=8, value=emp_region)
+                    if fdc >= 10:
+                        s_ws.cell(row=rr, column=9, value=emp_scheme)
                     sheet_updated += 1
                 if hits:
                     _log_sheet_change(wb_sheet, "EDIT_EMP", emp_id, essl_name, "Bulk UPDATE")
@@ -2753,7 +2825,10 @@ def export_master_and_left(out_path: str, policy: PolicyConfig) -> dict[str, int
     thin_side = Side(style="thin", color="A6A6A6")
     thin_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
 
-    mst_headers = ["Sr No", "Emp ID", "MIS Name", "Department", "ESSL Name", "Company", "Type", "Region", "E-mail", "Status"]
+    mst_headers = [
+        "Sr No", "Emp ID", "MIS Name", "Department", "ESSL Name",
+        "Company", "Type", "Region", "Base Location", "CO Applicable", "Scheme", "E-mail", "Status",
+    ]
     for idx, title in enumerate(mst_headers, start=1):
         c = ws_mst.cell(row=1, column=idx, value=title)
         c.fill = hdr_fill
@@ -2773,11 +2848,11 @@ def export_master_and_left(out_path: str, policy: PolicyConfig) -> dict[str, int
             st = "Active (Updated)" if nid in MASTER_DATA else "Active (Custom)"
         else:
             st = "Active"
-        mst_rows.append((rec[3], rec[0], rec[1], rec[2], rec[5], rec[4], rec[6], get_employee_email(rec[3], policy), st))
+        mst_rows.append((rec[3], rec[0], rec[1], rec[2], rec[5], rec[4], rec[6], rec[7], rec[8], rec[9], get_employee_email(rec[3], policy), st))
 
     mst_rows.sort(key=lambda x: (x[4].upper(), x[2].upper(), x[1].upper()))
 
-    for sr, (eid, mis_nm, dept, essl_nm, comp, typ, reg, email_addr, st) in enumerate(mst_rows, start=1):
+    for sr, (eid, mis_nm, dept, essl_nm, comp, typ, reg, base_loc, co_app, sch, email_addr, st) in enumerate(mst_rows, start=1):
         r = sr + 1
         ws_mst.cell(row=r, column=1, value=sr).alignment = center
         c_id = ws_mst.cell(row=r, column=2, value=eid)
@@ -2788,12 +2863,15 @@ def export_master_and_left(out_path: str, policy: PolicyConfig) -> dict[str, int
         ws_mst.cell(row=r, column=6, value=comp)
         ws_mst.cell(row=r, column=7, value=typ)
         ws_mst.cell(row=r, column=8, value=reg)
-        ws_mst.cell(row=r, column=9, value=email_addr)
-        ws_mst.cell(row=r, column=10, value=st)
-        for cc in range(1, 11):
+        ws_mst.cell(row=r, column=9, value=base_loc)
+        ws_mst.cell(row=r, column=10, value=co_app)
+        ws_mst.cell(row=r, column=11, value=sch)
+        ws_mst.cell(row=r, column=12, value=email_addr)
+        ws_mst.cell(row=r, column=13, value=st)
+        for cc in range(1, 14):
             ws_mst.cell(row=r, column=cc).border = thin_border
 
-    mst_widths = {1: 8, 2: 12, 3: 30, 4: 22, 5: 28, 6: 12, 7: 14, 8: 16, 9: 30, 10: 16}
+    mst_widths = {1: 8, 2: 12, 3: 30, 4: 22, 5: 28, 6: 12, 7: 14, 8: 16, 9: 18, 10: 14, 11: 14, 12: 30, 13: 16}
     for col_idx, w in mst_widths.items():
         ws_mst.column_dimensions[get_column_letter(col_idx)].width = w
     ws_mst.freeze_panes = "A2"
@@ -2963,6 +3041,7 @@ def import_register_to_db(
                 name = _cell_text(ws, r, 4).strip() or _cell_text(ws, r, 5).strip()
                 comp = _cell_text(ws, r, 6).strip()
                 region = _cell_text(ws, r, 8).strip() if fdc >= 9 else ""
+                scheme = _cell_text(ws, r, 9).strip() if fdc >= 10 else ""
                 for d in range(1, max_d + 1):
                     c = (fdc - 1) + d
                     cel = ws.cell(row=r, column=c)
@@ -2971,7 +3050,7 @@ def import_register_to_db(
                         continue
                     cmt = cel.comment.text.strip().splitlines()[0] if cel.comment and cel.comment.text else ""
                     att_date = f"{s_yr:04d}-{s_mo:02d}-{d:02d}"
-                    db_rows.append((nid, raw_id, name, dept, comp, region, s_yr, s_mo, d, att_date, st, cmt))
+                    db_rows.append((nid, raw_id, name, dept, comp, region, scheme, s_yr, s_mo, d, att_date, st, cmt))
     finally:
         wb.close()
 

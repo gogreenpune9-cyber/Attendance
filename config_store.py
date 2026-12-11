@@ -135,9 +135,10 @@ def policy_from_dict(data: object) -> PolicyConfig:
                     reg = str(v[6]).strip() if len(v) >= 7 else ""
                     base_loc = str(v[7]).strip() if len(v) >= 8 else ""
                     co_app = str(v[8]).strip() if len(v) >= 9 else ""
+                    scheme = str(v[9]).strip() if len(v) >= 10 else ""
                     parsed_mst[str(k)] = (
                         str(v[0]), str(v[1]), str(v[2]), str(v[3]), str(v[4]), str(v[5]),
-                        reg, base_loc, co_app,
+                        reg, base_loc, co_app, scheme,
                     )
             cfg.custom_master = parsed_mst
 

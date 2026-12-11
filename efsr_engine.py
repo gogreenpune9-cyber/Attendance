@@ -157,7 +157,7 @@ class EFSRDataset:
     name_to_key: dict[str, str] = field(default_factory=dict)
 
     def get_emp(self, emp_id: str, emp_name: str = "", essl_name: str = "") -> EFSREmployeeData | None:
-        """Look up EFSR employee data by Master ID or normalized name."""
+        """Look up EFSR employee data by Master ID or normalized name (exact or first+last fallback)."""
         nid = _norm_id(emp_id)
         if nid and nid in self.employees:
             return self.employees[nid]
@@ -165,20 +165,37 @@ class EFSRDataset:
             nn = norm_name(nm)
             if nn and nn in self.name_to_key:
                 return self.employees.get(self.name_to_key[nn])
+        for nm in (emp_name, essl_name):
+            fl = _first_last_key(nm)
+            if fl and fl in self.name_to_key:
+                return self.employees.get(self.name_to_key[fl])
         return None
 
 
+def _first_last_key(name: object) -> str:
+    """Return 'first last' normalized key when a name has 2+ words."""
+    parts = norm_name(name).split()
+    return f"{parts[0]} {parts[-1]}" if len(parts) >= 2 else ""
+
+
 def _build_master_name_map(
-    master_map: dict[str, tuple[str, str, str, str, str, str]],
+    master_map: dict[str, tuple[str, ...]],
 ) -> dict[str, str]:
-    """Map normalized MIS and ESSL names to Master Emp ID."""
+    """Map normalized MIS and ESSL names (plus unambiguous first+last aliases) to Master Emp ID."""
     out: dict[str, str] = {}
+    fl_candidates: dict[str, set[str]] = {}
     for eid, info in master_map.items():
         mis_name, _dept, essl_name = info[0], info[1], info[2]
         for nm in (mis_name, essl_name):
             nn = norm_name(nm)
             if nn and nn not in out:
                 out[nn] = eid
+            fl = _first_last_key(nm)
+            if fl:
+                fl_candidates.setdefault(fl, set()).add(eid)
+    for fl, eids in fl_candidates.items():
+        if len(eids) == 1 and fl not in out:
+            out[fl] = next(iter(eids))
     return out
 
 

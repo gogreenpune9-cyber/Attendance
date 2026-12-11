@@ -26,6 +26,7 @@ from attendance_db import (
     update_deviation_note,
 )
 from attendance_engine import (
+    ACTIVE_SCHEMES,
     ALL_STATUS_CODES,
     STATUS_COLORS,
     add_employee_to_sheet,
@@ -610,23 +611,24 @@ class AttendanceApp(tk.Tk):
         card = ttk.Frame(tab, style="Card.TFrame", padding=16)
         card.pack(fill="both", expand=True)
         card.columnconfigure(1, weight=1)
+        card.rowconfigure(5, weight=1)
 
         ttk.Label(
             card, text="Sync a date range from Form J and/or EFSR into an existing finalised file (creates _backup automatically).",
             style="Muted.TLabel",
-        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 10))
+        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
 
-        ttk.Label(card, text="Form J Report:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=5)
+        ttk.Label(card, text="Form J Report:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
         ttk.Entry(card, textvariable=self.upd_src_var).grid(row=1, column=1, sticky="ew", padx=10)
         ttk.Button(card, text="Browse...", style="Secondary.TButton", command=self._pick_upd_src).grid(row=1, column=2)
 
-        ttk.Label(card, text="Finalised File (.xlsx/.xlsm):", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=5)
+        ttk.Label(card, text="Finalised File (.xlsx/.xlsm):", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=4)
         ttk.Entry(card, textvariable=self.upd_fin_var).grid(row=2, column=1, sticky="ew", padx=10)
         ttk.Button(card, text="Browse...", style="Secondary.TButton", command=self._pick_upd_fin).grid(row=2, column=2)
 
         rng_frm = ttk.Frame(card, style="Card.TFrame")
-        rng_frm.grid(row=3, column=1, columnspan=2, sticky="w", padx=10, pady=6)
-        ttk.Label(card, text="Date Range:", style="Card.TLabel").grid(row=3, column=0, sticky="w", pady=6)
+        rng_frm.grid(row=3, column=1, columnspan=2, sticky="w", padx=10, pady=4)
+        ttk.Label(card, text="Date Range:", style="Card.TLabel").grid(row=3, column=0, sticky="w", pady=4)
         ttk.Label(rng_frm, text="Month (1-12):", style="Card.TLabel").pack(side="left")
         ttk.Entry(rng_frm, textvariable=self.upd_mo_var, width=5).pack(side="left", padx=(6, 14))
         ttk.Label(rng_frm, text="Year:", style="Card.TLabel").pack(side="left")
@@ -641,8 +643,68 @@ class AttendanceApp(tk.Tk):
 
         self._build_efsr_picker_box(card, self.upd_efsr_vars, row=4)
 
+        self.upd_employees: list[tuple[str, int, str, str, str, str]] = []
+        self.upd_checked_ids: set[str] = set()
+        self._upd_search_after: str | None = None
+        self.upd_search_var = tk.StringVar()
+
+        emp_box = ttk.LabelFrame(
+            card,
+            text=" Filter Employees (Optional — leave unchecked to update ALL, or search & check 1+ employees) ",
+            padding=8,
+        )
+        emp_box.grid(row=5, column=0, columnspan=3, sticky="nsew", pady=(8, 4))
+        emp_box.rowconfigure(1, weight=1)
+        emp_box.columnconfigure(0, weight=1)
+
+        eflt = ttk.Frame(emp_box, style="Card.TFrame")
+        eflt.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        ttk.Label(eflt, text="Search (Name / ID / Dept / Scheme):", style="Card.TLabel").pack(side="left")
+        ttk.Entry(eflt, textvariable=self.upd_search_var, width=28).pack(side="left", padx=8)
+        self.upd_search_var.trace_add("write", lambda *_: self._schedule_upd_filter())
+        self.upd_sel_lbl = ttk.Label(eflt, text="Checked: 0 (All)", style="Muted.TLabel")
+        self.upd_sel_lbl.pack(side="left", padx=(4, 8))
+        ttk.Button(
+            eflt, text="Load from File", style="Secondary.TButton",
+            command=lambda: self._load_upd_employees(silent=False),
+        ).pack(side="right")
+        ttk.Button(
+            eflt, text="Clear", style="Secondary.TButton",
+            command=lambda: self._toggle_all_upd(False),
+        ).pack(side="right", padx=(0, 4))
+        ttk.Button(
+            eflt, text="Select All (Filtered)", style="Secondary.TButton",
+            command=lambda: self._toggle_all_upd(True),
+        ).pack(side="right", padx=(0, 4))
+
+        self.upd_tree = ttk.Treeview(
+            emp_box,
+            columns=("sel", "id", "name", "dept", "comp", "scheme"),
+            show="headings",
+            style="Modern.Treeview",
+            selectmode="browse",
+            height=6,
+        )
+        for col, title, w, anc, stc in (
+            ("sel", CHECK_OFF, 36, "center", False),
+            ("id", "Emp ID", 72, "w", False),
+            ("name", "Name", 210, "w", True),
+            ("dept", "Department", 130, "w", True),
+            ("comp", "Company", 75, "center", False),
+            ("scheme", "Scheme", 80, "center", False),
+        ):
+            self.upd_tree.heading(col, text=title)
+            self.upd_tree.column(col, width=w, anchor=anc, stretch=stc)
+        self.upd_tree.tag_configure("odd", background="#F8FAFC")
+        self.upd_tree.tag_configure("even", background="#FFFFFF")
+        usb = ttk.Scrollbar(emp_box, orient="vertical", command=self.upd_tree.yview)
+        self.upd_tree.configure(yscrollcommand=usb.set)
+        self.upd_tree.grid(row=1, column=0, sticky="nsew")
+        usb.grid(row=1, column=1, sticky="ns")
+        self.upd_tree.bind("<Button-1>", self._on_upd_tree_click)
+
         btn_frm = ttk.Frame(card, style="Card.TFrame")
-        btn_frm.grid(row=5, column=0, columnspan=3, sticky="w", pady=(14, 0))
+        btn_frm.grid(row=6, column=0, columnspan=3, sticky="w", pady=(8, 0))
         self.upd_btn = ttk.Button(btn_frm, text="Update Finalised File", style="Primary.TButton", command=self._run_update)
         self.upd_btn.pack(side="left")
 
@@ -661,6 +723,97 @@ class AttendanceApp(tk.Tk):
         )
         if path:
             self.upd_fin_var.set(path)
+            self._load_upd_employees(silent=True)
+
+    def _load_upd_employees(self, silent: bool = False) -> None:
+        path = self.upd_fin_var.get().strip()
+        if not path or not os.path.exists(path):
+            if not silent:
+                messagebox.showwarning("Missing File", "Please select a valid Finalised File first.")
+            return
+        try:
+            self.upd_employees = load_sheet_employees_multi(path)
+            self.upd_checked_ids.clear()
+            self._filter_upd_employees()
+            self._log(f"Loaded {len(self.upd_employees)} employee(s) for Update Finalised filter.")
+        except Exception as exc:
+            self._log(f"ERROR: {exc}")
+            if not silent:
+                messagebox.showerror("Error", str(exc))
+
+    def _schedule_upd_filter(self) -> None:
+        if self._upd_search_after is not None:
+            self.after_cancel(self._upd_search_after)
+        self._upd_search_after = self.after(120, self._filter_upd_employees)
+
+    def _filter_upd_employees(self) -> None:
+        self._upd_search_after = None
+        for item in self.upd_tree.get_children():
+            self.upd_tree.delete(item)
+        term = self.upd_search_var.get().strip().lower().split()
+        mst = merged_master(self.policy)
+        row_idx = 0
+        for sh_title, row, emp_id, name, dept, comp in self.upd_employees:
+            nid = norm_id(emp_id)
+            rec_m = mst.get(nid)
+            scheme = (rec_m[9] if rec_m else "") or ""
+            hay = f"{emp_id} {name} {dept} {comp} {scheme} {sh_title}".lower()
+            if all(w in hay for w in term):
+                iid = f"{sh_title}::{row}::{nid}"
+                chk = CHECK_ON if nid in self.upd_checked_ids else CHECK_OFF
+                tag = "odd" if row_idx % 2 else "even"
+                self.upd_tree.insert(
+                    "", "end", iid=iid,
+                    values=(chk, emp_id, name, dept, comp or sh_title, scheme or "-"),
+                    tags=(tag,),
+                )
+                row_idx += 1
+        self._update_upd_sel_label()
+
+    def _update_upd_sel_label(self) -> None:
+        n = len(self.upd_checked_ids)
+        self.upd_sel_lbl.configure(
+            text=f"Checked: {n} (Selected only)" if n else "Checked: 0 (All)"
+        )
+        items = self.upd_tree.get_children()
+        all_on = bool(items) and all(self.upd_tree.item(i, "values")[0] == CHECK_ON for i in items)
+        self.upd_tree.heading("sel", text=CHECK_ON if all_on else CHECK_OFF)
+
+    def _on_upd_tree_click(self, event) -> str | None:
+        region = self.upd_tree.identify("region", event.x, event.y)
+        if region == "heading" and self.upd_tree.identify_column(event.x) == "#1":
+            items = self.upd_tree.get_children()
+            all_on = bool(items) and all(self.upd_tree.item(i, "values")[0] == CHECK_ON for i in items)
+            self._toggle_all_upd(not all_on)
+            return "break"
+        iid = self.upd_tree.identify_row(event.y)
+        if not iid:
+            return None
+        vals = list(self.upd_tree.item(iid, "values"))
+        nid = norm_id(vals[1])
+        if nid in self.upd_checked_ids:
+            self.upd_checked_ids.discard(nid)
+            vals[0] = CHECK_OFF
+        else:
+            self.upd_checked_ids.add(nid)
+            vals[0] = CHECK_ON
+        self.upd_tree.item(iid, values=vals)
+        self.upd_tree.selection_set(iid)
+        self._update_upd_sel_label()
+        return "break"
+
+    def _toggle_all_upd(self, state: bool) -> None:
+        for iid in self.upd_tree.get_children():
+            vals = list(self.upd_tree.item(iid, "values"))
+            nid = norm_id(vals[1])
+            if state:
+                self.upd_checked_ids.add(nid)
+                vals[0] = CHECK_ON
+            else:
+                self.upd_checked_ids.discard(nid)
+                vals[0] = CHECK_OFF
+            self.upd_tree.item(iid, values=vals)
+        self._update_upd_sel_label()
 
     def _run_update(self) -> None:
         src = self.upd_src_var.get().strip()
@@ -685,9 +838,12 @@ class AttendanceApp(tk.Tk):
             messagebox.showwarning("Invalid Date", "Enter valid Month (1-12), Year (e.g. 2026), and From/To days (1-31).")
             return
 
+        target_ids = set(self.upd_checked_ids) if self.upd_checked_ids else None
+        scope_txt = f"{len(target_ids)} selected employee(s)" if target_ids else "ALL employees"
+
         self.upd_btn.configure(state="disabled")
-        self._set_busy(True, f"Updating {mo:02d}/{yr} days {lo}..{hi}...")
-        self._log(f"--- Updating finalised file for {mo:02d}/{yr} days {lo}..{hi} ---")
+        self._set_busy(True, f"Updating {mo:02d}/{yr} days {lo}..{hi} ({scope_txt})...")
+        self._log(f"--- Updating finalised file for {mo:02d}/{yr} days {lo}..{hi} ({scope_txt}) ---")
 
         def worker() -> None:
             try:
@@ -695,6 +851,7 @@ class AttendanceApp(tk.Tk):
                     src, fin, lo, hi, self.policy, log_cb=self._log, month=mo, year=yr,
                     efsr_paths=efsr_paths or None,
                     till_current_date=till_today,
+                    target_emp_ids=target_ids,
                 )
                 msg = (
                     f"Updated {res['updated']} employee(s).\n"
@@ -778,7 +935,7 @@ class AttendanceApp(tk.Tk):
         self.dep_hd_var = tk.StringVar()
         self.dep_sat_var = tk.StringVar(value="Default (2nd Sat)")
         all_depts = sorted({rec[1].strip() for rec in merged_master(self.policy).values() if rec[1].strip()})
-        all_types = ["ESSL", "EFSR", "ESSL+EFSR", "CMS", "RCP"]
+        all_types = ["ESSL", "EFSR", "ESSL+EFSR"]
 
         ttk.Label(dep_top, text="Criteria:", style="Card.TLabel").grid(row=0, column=0, sticky="w")
         dep_scope_cb = ttk.Combobox(
@@ -1515,16 +1672,18 @@ class AttendanceApp(tk.Tk):
         lst_frm = ttk.Frame(mid, style="Card.TFrame")
         lst_frm.grid(row=1, column=0, sticky="nsew", padx=(0, 10), pady=6)
         self.lv_tree = ttk.Treeview(
-            lst_frm, columns=("sel", "id", "name", "dept"), show="headings", style="Modern.Treeview", selectmode="browse",
+            lst_frm, columns=("sel", "id", "name", "dept", "scheme"), show="headings", style="Modern.Treeview", selectmode="browse",
         )
         self.lv_tree.heading("sel", text=CHECK_OFF)
         self.lv_tree.heading("id", text="ID")
         self.lv_tree.heading("name", text="Name")
         self.lv_tree.heading("dept", text="Department")
+        self.lv_tree.heading("scheme", text="Scheme")
         self.lv_tree.column("sel", width=36, anchor="center", stretch=False)
         self.lv_tree.column("id", width=65, anchor="w", stretch=False)
-        self.lv_tree.column("name", width=165, anchor="w")
-        self.lv_tree.column("dept", width=110, anchor="w")
+        self.lv_tree.column("name", width=155, anchor="w")
+        self.lv_tree.column("dept", width=100, anchor="w")
+        self.lv_tree.column("scheme", width=72, anchor="center", stretch=False)
         sb = ttk.Scrollbar(lst_frm, orient="vertical", command=self.lv_tree.yview)
         self.lv_tree.configure(yscrollcommand=sb.set)
         self.lv_tree.pack(side="left", fill="both", expand=True)
@@ -1622,13 +1781,16 @@ class AttendanceApp(tk.Tk):
         for item in self.lv_tree.get_children():
             self.lv_tree.delete(item)
         self.filtered_sheet_employees = []
+        mst = merged_master(self.policy)
         for sh_title, row, emp_id, name, dept, comp in self.sheet_employees:
-            hay = f"{emp_id} {name} {dept} {comp} {sh_title}".lower()
+            rec_m = mst.get(norm_id(emp_id))
+            scheme = (rec_m[9] if rec_m else "") or ""
+            hay = f"{emp_id} {name} {dept} {comp} {scheme} {sh_title}".lower()
             if all(w in hay for w in term):
                 self.filtered_sheet_employees.append((sh_title, row, emp_id, name, dept, comp))
                 iid = f"{sh_title}::{row}"
                 chk = CHECK_ON if iid in self.lv_checked_rows else CHECK_OFF
-                self.lv_tree.insert("", "end", iid=iid, values=(chk, emp_id, name, dept))
+                self.lv_tree.insert("", "end", iid=iid, values=(chk, emp_id, name, dept, scheme or "-"))
         self._update_lv_sel_label()
 
     def _on_lv_tree_click(self, event) -> str | None:
@@ -1833,7 +1995,7 @@ class AttendanceApp(tk.Tk):
         ttk.Button(top, text="+ Add New Employee", style="Primary.TButton", command=self._open_add_employee_dialog).pack(side="right")
         ttk.Button(top, text="Edit Selected", style="Secondary.TButton", command=self._open_edit_employee_dialog).pack(side="right", padx=(0, 6))
 
-        cols = ("sel", "id", "name", "dept", "comp", "type", "region", "base_loc", "co_app", "email", "status")
+        cols = ("sel", "id", "name", "dept", "comp", "type", "region", "scheme", "base_loc", "co_app", "email", "status")
         tree_frm = ttk.Frame(wrap, style="Card.TFrame")
         tree_frm.pack(fill="both", expand=True, pady=4)
         self.mst_tree = ttk.Treeview(
@@ -1842,14 +2004,15 @@ class AttendanceApp(tk.Tk):
         for col, title, w, anc, stc in (
             ("sel", CHECK_OFF, 36, "center", False),
             ("id", "Emp ID", 70, "w", False),
-            ("name", "Name", 170, "w", True),
-            ("dept", "Department", 115, "w", True),
-            ("comp", "Company", 68, "w", False),
-            ("type", "Type", 82, "center", False),
-            ("region", "Region", 80, "w", False),
-            ("base_loc", "Base Location", 105, "w", False),
-            ("co_app", "CO App", 60, "center", False),
-            ("email", "E-mail", 155, "w", True),
+            ("name", "Name", 165, "w", True),
+            ("dept", "Department", 110, "w", True),
+            ("comp", "Company", 66, "w", False),
+            ("type", "Type", 80, "center", False),
+            ("region", "Region", 75, "w", False),
+            ("scheme", "Scheme", 75, "center", False),
+            ("base_loc", "Base Location", 100, "w", False),
+            ("co_app", "CO App", 58, "center", False),
+            ("email", "E-mail", 150, "w", True),
             ("status", "Status", 105, "w", False),
         ):
             self.mst_tree.heading(col, text=title)
@@ -1901,6 +2064,7 @@ class AttendanceApp(tk.Tk):
         v_dept = tk.StringVar()
         v_essl = tk.StringVar()
         v_region = tk.StringVar()
+        v_scheme = tk.StringVar()
         v_base_loc = tk.StringVar()
         v_email = tk.StringVar()
         v_comp = tk.StringVar(value="KIAM")
@@ -1926,17 +2090,21 @@ class AttendanceApp(tk.Tk):
             ttk.Label(frm, text=lbl, style="Card.TLabel").grid(row=idx, column=0, sticky="w", pady=4)
             ttk.Entry(frm, textvariable=var).grid(row=idx, column=1, sticky="ew", padx=8, pady=4)
 
-        ttk.Label(frm, text="Company:", style="Card.TLabel").grid(row=7, column=0, sticky="w", pady=4)
-        ttk.Combobox(frm, textvariable=v_comp, values=["IESG", "IAM", "KIAM"], state="readonly").grid(
+        ttk.Label(frm, text="Scheme:", style="Card.TLabel").grid(row=7, column=0, sticky="w", pady=4)
+        ttk.Combobox(frm, textvariable=v_scheme, values=[""] + ACTIVE_SCHEMES).grid(
             row=7, column=1, sticky="w", padx=8, pady=4
         )
-        ttk.Label(frm, text="Type:", style="Card.TLabel").grid(row=8, column=0, sticky="w", pady=4)
-        ttk.Combobox(frm, textvariable=v_type, values=["ESSL", "EFSR", "ESSL+EFSR", "CMS", "RCP"], state="readonly").grid(
+        ttk.Label(frm, text="Company:", style="Card.TLabel").grid(row=8, column=0, sticky="w", pady=4)
+        ttk.Combobox(frm, textvariable=v_comp, values=["IESG", "IAM", "KIAM"], state="readonly").grid(
             row=8, column=1, sticky="w", padx=8, pady=4
+        )
+        ttk.Label(frm, text="Type:", style="Card.TLabel").grid(row=9, column=0, sticky="w", pady=4)
+        ttk.Combobox(frm, textvariable=v_type, values=["ESSL", "EFSR", "ESSL+EFSR"], state="readonly").grid(
+            row=9, column=1, sticky="w", padx=8, pady=4
         )
         ttk.Checkbutton(
             frm, text="CO Applicable", variable=v_co_app, style="Card.TCheckbutton",
-        ).grid(row=9, column=0, columnspan=2, sticky="w", pady=4)
+        ).grid(row=10, column=0, columnspan=2, sticky="w", pady=4)
 
         chk = ttk.Checkbutton(
             frm,
@@ -1945,7 +2113,7 @@ class AttendanceApp(tk.Tk):
             style="Card.TCheckbutton",
             state="normal" if sheet_path else "disabled",
         )
-        chk.grid(row=10, column=0, columnspan=2, sticky="w", pady=(8, 6))
+        chk.grid(row=11, column=0, columnspan=2, sticky="w", pady=(8, 6))
 
         def on_save() -> None:
             eid = v_id.get().strip()
@@ -1965,6 +2133,7 @@ class AttendanceApp(tk.Tk):
                     region=v_region.get(),
                     base_location=v_base_loc.get(),
                     co_applicable="Yes" if v_co_app.get() else "No",
+                    scheme=v_scheme.get(),
                 )
                 em = v_email.get().strip()
                 if em:
@@ -1982,7 +2151,7 @@ class AttendanceApp(tk.Tk):
                 messagebox.showerror("Error", str(exc), parent=dlg)
 
         btns = ttk.Frame(frm, style="Card.TFrame")
-        btns.grid(row=11, column=0, columnspan=2, pady=(14, 4))
+        btns.grid(row=12, column=0, columnspan=2, pady=(14, 4))
         ttk.Button(btns, text="Add Employee", style="Primary.TButton", command=on_save).pack(side="left", padx=6)
         ttk.Button(btns, text="Cancel", style="Secondary.TButton", command=dlg.destroy).pack(side="left", padx=6)
 
@@ -2013,7 +2182,7 @@ class AttendanceApp(tk.Tk):
         nid = norm_id(eid)
         rec = merged_master(self.policy).get(nid)
         if rec:
-            cur_mis, cur_dept, cur_essl, cur_raw, cur_type, cur_comp, cur_region, cur_base, cur_co = rec
+            cur_mis, cur_dept, cur_essl, cur_raw, cur_type, cur_comp, cur_region, cur_base, cur_co, cur_scheme = rec
         else:
             cur_raw = eid
             cur_mis = str(vals[2])
@@ -2022,8 +2191,9 @@ class AttendanceApp(tk.Tk):
             cur_comp = "" if str(vals[4]) == "-" else str(vals[4])
             cur_type = "ESSL" if len(vals) < 6 or str(vals[5]) == "-" else str(vals[5])
             cur_region = "" if len(vals) < 7 or str(vals[6]) == "-" else str(vals[6])
-            cur_base = "" if len(vals) < 8 or str(vals[7]) == "-" else str(vals[7])
-            cur_co = "" if len(vals) < 9 or str(vals[8]) == "-" else str(vals[8])
+            cur_scheme = "" if len(vals) < 8 or str(vals[7]) == "-" else str(vals[7])
+            cur_base = "" if len(vals) < 9 or str(vals[8]) == "-" else str(vals[8])
+            cur_co = "" if len(vals) < 10 or str(vals[9]) == "-" else str(vals[9])
 
         dlg = tk.Toplevel(self)
         dlg.title(f"Edit Employee - {cur_raw}")
@@ -2035,6 +2205,7 @@ class AttendanceApp(tk.Tk):
         v_dept = tk.StringVar(value=cur_dept)
         v_essl = tk.StringVar(value=cur_essl)
         v_region = tk.StringVar(value=cur_region)
+        v_scheme = tk.StringVar(value=cur_scheme)
         v_base_loc = tk.StringVar(value=cur_base)
         v_email = tk.StringVar(value=get_employee_email(cur_raw, self.policy))
         v_comp = tk.StringVar(value=cur_comp or "KIAM")
@@ -2060,17 +2231,21 @@ class AttendanceApp(tk.Tk):
             ttk.Label(frm, text=lbl, style="Card.TLabel").grid(row=idx, column=0, sticky="w", pady=4)
             ttk.Entry(frm, textvariable=var).grid(row=idx, column=1, sticky="ew", padx=8, pady=4)
 
-        ttk.Label(frm, text="Company:", style="Card.TLabel").grid(row=7, column=0, sticky="w", pady=4)
-        ttk.Combobox(frm, textvariable=v_comp, values=["IESG", "IAM", "KIAM"], state="readonly").grid(
+        ttk.Label(frm, text="Scheme:", style="Card.TLabel").grid(row=7, column=0, sticky="w", pady=4)
+        ttk.Combobox(frm, textvariable=v_scheme, values=[""] + ACTIVE_SCHEMES).grid(
             row=7, column=1, sticky="w", padx=8, pady=4
         )
-        ttk.Label(frm, text="Type:", style="Card.TLabel").grid(row=8, column=0, sticky="w", pady=4)
-        ttk.Combobox(frm, textvariable=v_type, values=["ESSL", "EFSR", "ESSL+EFSR", "CMS", "RCP"], state="readonly").grid(
+        ttk.Label(frm, text="Company:", style="Card.TLabel").grid(row=8, column=0, sticky="w", pady=4)
+        ttk.Combobox(frm, textvariable=v_comp, values=["IESG", "IAM", "KIAM"], state="readonly").grid(
             row=8, column=1, sticky="w", padx=8, pady=4
+        )
+        ttk.Label(frm, text="Type:", style="Card.TLabel").grid(row=9, column=0, sticky="w", pady=4)
+        ttk.Combobox(frm, textvariable=v_type, values=["ESSL", "EFSR", "ESSL+EFSR"], state="readonly").grid(
+            row=9, column=1, sticky="w", padx=8, pady=4
         )
         ttk.Checkbutton(
             frm, text="CO Applicable", variable=v_co_app, style="Card.TCheckbutton",
-        ).grid(row=9, column=0, columnspan=2, sticky="w", pady=4)
+        ).grid(row=10, column=0, columnspan=2, sticky="w", pady=4)
 
         chk = ttk.Checkbutton(
             frm,
@@ -2079,7 +2254,7 @@ class AttendanceApp(tk.Tk):
             style="Card.TCheckbutton",
             state="normal" if sheet_path else "disabled",
         )
-        chk.grid(row=10, column=0, columnspan=2, sticky="w", pady=(8, 6))
+        chk.grid(row=11, column=0, columnspan=2, sticky="w", pady=(8, 6))
 
         def on_save() -> None:
             mis = v_mis.get().strip()
@@ -2094,6 +2269,7 @@ class AttendanceApp(tk.Tk):
                     region=v_region.get(),
                     base_location=v_base_loc.get(),
                     co_applicable="Yes" if v_co_app.get() else "No",
+                    scheme=v_scheme.get(),
                 )
                 em = v_email.get().strip()
                 if em:
@@ -2113,7 +2289,7 @@ class AttendanceApp(tk.Tk):
                 messagebox.showerror("Error", str(exc), parent=dlg)
 
         btns = ttk.Frame(frm, style="Card.TFrame")
-        btns.grid(row=11, column=0, columnspan=2, pady=(14, 4))
+        btns.grid(row=12, column=0, columnspan=2, pady=(14, 4))
         ttk.Button(btns, text="Save Changes", style="Primary.TButton", command=on_save).pack(side="left", padx=6)
         ttk.Button(btns, text="Cancel", style="Secondary.TButton", command=dlg.destroy).pack(side="left", padx=6)
 
@@ -2134,6 +2310,7 @@ class AttendanceApp(tk.Tk):
 
         v_dept = tk.StringVar()
         v_region = tk.StringVar()
+        v_scheme = tk.StringVar(value="(Keep Existing)")
         v_base = tk.StringVar()
         v_comp = tk.StringVar(value="(Keep Existing)")
         v_type = tk.StringVar(value="(Keep Existing)")
@@ -2167,22 +2344,27 @@ class AttendanceApp(tk.Tk):
         )
 
         ttk.Label(frm, text="Type:", style="Card.TLabel").grid(row=5, column=0, sticky="w", pady=4)
-        ttk.Combobox(frm, textvariable=v_type, values=["(Keep Existing)", "ESSL", "EFSR", "ESSL+EFSR", "CMS", "RCP"], state="readonly").grid(
+        ttk.Combobox(frm, textvariable=v_type, values=["(Keep Existing)", "ESSL", "EFSR", "ESSL+EFSR"], state="readonly").grid(
             row=5, column=1, sticky="w", padx=8, pady=4
         )
 
-        ttk.Label(frm, text="CO Applicable:", style="Card.TLabel").grid(row=6, column=0, sticky="w", pady=4)
-        ttk.Combobox(frm, textvariable=v_co, values=["(Keep Existing)", "Yes", "No"], state="readonly").grid(
+        ttk.Label(frm, text="Scheme:", style="Card.TLabel").grid(row=6, column=0, sticky="w", pady=4)
+        ttk.Combobox(frm, textvariable=v_scheme, values=["(Keep Existing)", ""] + ACTIVE_SCHEMES).grid(
             row=6, column=1, sticky="w", padx=8, pady=4
         )
 
-        ttk.Label(frm, text="E-mail or @domain:", style="Card.TLabel").grid(row=7, column=0, sticky="w", pady=4)
-        ttk.Entry(frm, textvariable=v_email).grid(row=7, column=1, sticky="ew", padx=8, pady=4)
+        ttk.Label(frm, text="CO Applicable:", style="Card.TLabel").grid(row=7, column=0, sticky="w", pady=4)
+        ttk.Combobox(frm, textvariable=v_co, values=["(Keep Existing)", "Yes", "No"], state="readonly").grid(
+            row=7, column=1, sticky="w", padx=8, pady=4
+        )
+
+        ttk.Label(frm, text="E-mail or @domain:", style="Card.TLabel").grid(row=8, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=v_email).grid(row=8, column=1, sticky="ew", padx=8, pady=4)
         ttk.Label(
             frm,
             text="Tip: Enter '@company.com' to auto-set first.last@company.com, or a specific email.",
             style="Muted.TLabel",
-        ).grid(row=8, column=1, sticky="w", padx=8, pady=(0, 6))
+        ).grid(row=9, column=1, sticky="w", padx=8, pady=(0, 6))
 
         chk = ttk.Checkbutton(
             frm,
@@ -2191,7 +2373,7 @@ class AttendanceApp(tk.Tk):
             style="Card.TCheckbutton",
             state="normal" if sheet_path else "disabled",
         )
-        chk.grid(row=9, column=0, columnspan=2, sticky="w", pady=(6, 6))
+        chk.grid(row=10, column=0, columnspan=2, sticky="w", pady=(6, 6))
 
         def on_apply() -> None:
             new_dept = v_dept.get().strip()
@@ -2199,9 +2381,10 @@ class AttendanceApp(tk.Tk):
             new_base = v_base.get().strip()
             new_comp = "" if v_comp.get() == "(Keep Existing)" else v_comp.get().strip()
             new_type = "" if v_type.get() == "(Keep Existing)" else v_type.get().strip()
+            new_scheme = None if v_scheme.get() == "(Keep Existing)" else v_scheme.get().strip()
             new_co = "" if v_co.get() == "(Keep Existing)" else v_co.get().strip()
             new_email = v_email.get().strip()
-            if not any((new_dept, new_reg, new_base, new_comp, new_type, new_co, new_email)):
+            if not any((new_dept, new_reg, new_base, new_comp, new_type, new_co, new_email, new_scheme is not None)):
                 messagebox.showwarning("Nothing to Update", "Specify at least one field to update.", parent=dlg)
                 return
 
@@ -2212,18 +2395,19 @@ class AttendanceApp(tk.Tk):
                 rec = mst.get(nid)
                 if not rec:
                     continue
-                cur_mis, cur_dept, cur_essl, cur_raw, cur_type, cur_comp, cur_reg, cur_base, cur_co = rec
+                cur_mis, cur_dept, cur_essl, cur_raw, cur_type, cur_comp, cur_reg, cur_base, cur_co, cur_scheme = rec
                 fin_dept = new_dept or cur_dept
                 fin_reg = new_reg or cur_reg
                 fin_base = new_base or cur_base
                 fin_comp = new_comp or cur_comp
                 fin_type = new_type or cur_type
+                fin_scheme = cur_scheme if new_scheme is None else new_scheme
                 fin_co = new_co or cur_co
-                if any((new_dept, new_reg, new_base, new_comp, new_type, new_co)):
+                if any((new_dept, new_reg, new_base, new_comp, new_type, new_co, new_scheme is not None)):
                     update_employee_details(
                         cur_raw, cur_mis, fin_dept, cur_essl, fin_comp, fin_type,
                         self.policy, sheet_path=target_sheet, log_cb=None,
-                        region=fin_reg, base_location=fin_base, co_applicable=fin_co,
+                        region=fin_reg, base_location=fin_base, co_applicable=fin_co, scheme=fin_scheme,
                     )
                 if new_email:
                     if new_email.startswith("@"):
@@ -2242,7 +2426,7 @@ class AttendanceApp(tk.Tk):
             dlg.destroy()
 
         btns = ttk.Frame(frm, style="Card.TFrame")
-        btns.grid(row=10, column=0, columnspan=2, pady=(12, 4))
+        btns.grid(row=11, column=0, columnspan=2, pady=(12, 4))
         ttk.Button(btns, text=f"Update {len(checked_nids)} Employee(s)", style="Primary.TButton", command=on_apply).pack(side="left", padx=6)
         ttk.Button(btns, text="Cancel", style="Secondary.TButton", command=dlg.destroy).pack(side="left", padx=6)
 
@@ -2271,13 +2455,13 @@ class AttendanceApp(tk.Tk):
             self.mst_tree.delete(item)
         term = self.mst_search_var.get().strip().lower().split()
 
-        rows: list[tuple[str, str, str, str, str, str, str, str, str, str]] = []
+        rows: list[tuple[str, str, str, str, str, str, str, str, str, str, str]] = []
         seen: set[str] = set()
         for nid, rec in merged_master(self.policy).items():
             seen.add(nid)
             name = rec[0] or rec[2]
             essl_nm = rec[2] or ""
-            dept, typ, comp, reg, base_loc, co_app = rec[1], rec[4], rec[5], rec[6], rec[7], rec[8]
+            dept, typ, comp, reg, base_loc, co_app, scheme = rec[1], rec[4], rec[5], rec[6], rec[7], rec[8], rec[9]
             if nid in LEFT_DATA:
                 st = "LEFT (Built-in)"
             elif nid in self.policy.custom_left_ids:
@@ -2289,28 +2473,28 @@ class AttendanceApp(tk.Tk):
                 st = "Active (Updated)" if nid in MASTER_DATA else "Active (Custom)"
             else:
                 st = "Active"
-            rows.append((rec[3], name, dept, comp, typ, reg, base_loc, co_app, st, essl_nm))
+            rows.append((rec[3], name, dept, comp, typ, reg, scheme, base_loc, co_app, st, essl_nm))
 
         for nid, name in LEFT_DATA.items():
             if nid not in seen:
                 seen.add(nid)
-                rows.append((nid, name, "-", "-", "-", "-", "-", "-", "LEFT (Built-in)", ""))
+                rows.append((nid, name, "-", "-", "-", "-", "-", "-", "-", "LEFT (Built-in)", ""))
         for nid, name in self.policy.custom_left_ids.items():
             if nid not in seen:
                 seen.add(nid)
-                rows.append((nid, name, "-", "-", "-", "-", "-", "-", "LEFT (Custom)", ""))
+                rows.append((nid, name, "-", "-", "-", "-", "-", "-", "-", "LEFT (Custom)", ""))
 
         row_idx = 0
-        for eid, name, dept, comp, typ, reg, base_loc, co_app, st, essl_nm in rows:
+        for eid, name, dept, comp, typ, reg, scheme, base_loc, co_app, st, essl_nm in rows:
             em = get_employee_email(eid, self.policy)
-            hay = f"{eid} {name} {essl_nm} {dept} {comp} {typ} {reg} {base_loc} {co_app} {em} {st}".lower()
+            hay = f"{eid} {name} {essl_nm} {dept} {comp} {typ} {reg} {scheme} {base_loc} {co_app} {em} {st}".lower()
             if all(w in hay for w in term):
                 tags = ["odd" if row_idx % 2 else "even"]
                 if "LEFT" in st:
                     tags.append("left_row")
                 nid_row = norm_id(eid)
                 chk = CHECK_ON if nid_row in self.mst_checked_ids else CHECK_OFF
-                self.mst_tree.insert("", "end", values=(chk, eid, name, dept, comp, typ, reg, base_loc, co_app, em, st), tags=tuple(tags))
+                self.mst_tree.insert("", "end", values=(chk, eid, name, dept, comp, typ, reg, scheme, base_loc, co_app, em, st), tags=tuple(tags))
                 row_idx += 1
         self._update_mst_sel_label()
 
@@ -2578,7 +2762,7 @@ class AttendanceApp(tk.Tk):
         self.mail_search_var.trace_add("write", lambda *_: self._schedule_mail_filter())
         ttk.Button(flt, text="Edit Selected E-mail", style="Secondary.TButton", command=self._edit_mail_recipient_email).pack(side="right")
 
-        cols = ("sel", "id", "name", "dept", "email", "issues")
+        cols = ("sel", "id", "name", "dept", "scheme", "email", "issues")
         tree_frm = ttk.Frame(wrap, style="Card.TFrame")
         tree_frm.pack(fill="both", expand=True, pady=4)
         self.mail_tree = ttk.Treeview(
@@ -2587,10 +2771,11 @@ class AttendanceApp(tk.Tk):
         for col, title, w, anc, stc in (
             ("sel", CHECK_OFF, 36, "center", False),
             ("id", "Emp ID", 72, "w", False),
-            ("name", "Name", 180, "w", True),
-            ("dept", "Department", 130, "w", True),
-            ("email", "E-mail", 190, "w", True),
-            ("issues", "Matched Issues", 190, "w", True),
+            ("name", "Name", 165, "w", True),
+            ("dept", "Department", 115, "w", True),
+            ("scheme", "Scheme", 72, "center", False),
+            ("email", "E-mail", 180, "w", True),
+            ("issues", "Matched Issues", 180, "w", True),
         ):
             self.mail_tree.heading(col, text=title)
             self.mail_tree.column(col, width=w, anchor=anc, stretch=stc)
@@ -2749,13 +2934,16 @@ class AttendanceApp(tk.Tk):
             self.mail_tree.delete(item)
         self.mail_tree.heading("sel", text=CHECK_OFF)
         term = self.mail_search_var.get().strip().lower().split()
+        mst = merged_master(self.policy)
         for row in self.mail_scan_rows:
-            hay = f"{row.get('emp_id', '')} {row.get('name', '')} {row.get('dept', '')} {row.get('company', '')} {row.get('email', '')}".lower()
+            rec_m = mst.get(norm_id(row.get("emp_id", "")))
+            scheme = (rec_m[9] if rec_m else "") or ""
+            hay = f"{row.get('emp_id', '')} {row.get('name', '')} {row.get('dept', '')} {row.get('company', '')} {scheme} {row.get('email', '')}".lower()
             if all(w in hay for w in term):
                 chk = CHECK_ON if str(row["emp_id"]) in checked_ids else CHECK_OFF
                 self.mail_tree.insert(
                     "", "end",
-                    values=(chk, row["emp_id"], row["name"], row["dept"], row["email"], row["summary"]),
+                    values=(chk, row["emp_id"], row["name"], row["dept"], scheme or "-", row["email"], row["summary"]),
                 )
 
     def _scan_mail_register(self) -> None:
@@ -3108,7 +3296,7 @@ class AttendanceApp(tk.Tk):
         self.dev_search_var.trace_add("write", lambda *_: self._refresh_deviations_tree())
         ttk.Button(top, text="+ Mark Deviation", style="Primary.TButton", command=self._open_add_deviation_dialog).pack(side="right")
 
-        cols = ("sel", "dev_id", "emp_id", "name", "comp", "date", "status", "days", "comp_off", "note", "state", "completed_at")
+        cols = ("sel", "dev_id", "emp_id", "name", "comp", "scheme", "date", "status", "days", "comp_off", "note", "state", "completed_at")
         tree_frm = ttk.Frame(wrap, style="Card.TFrame")
         tree_frm.pack(fill="both", expand=True, pady=4)
         tree_frm.rowconfigure(0, weight=1)
@@ -3120,15 +3308,16 @@ class AttendanceApp(tk.Tk):
             ("sel", CHECK_OFF, 36, "center", False),
             ("dev_id", "#", 42, "center", False),
             ("emp_id", "Emp ID", 76, "w", False),
-            ("name", "Name", 170, "w", True),
-            ("comp", "Company", 84, "center", False),
-            ("date", "Date / Month", 115, "w", False),
-            ("status", "Code", 72, "center", False),
-            ("days", "Days", 58, "center", False),
-            ("comp_off", "Comp Off", 82, "center", False),
-            ("note", "Deviation Note", 210, "w", True),
+            ("name", "Name", 160, "w", True),
+            ("comp", "Company", 78, "center", False),
+            ("scheme", "Scheme", 72, "center", False),
+            ("date", "Date / Month", 110, "w", False),
+            ("status", "Code", 70, "center", False),
+            ("days", "Days", 56, "center", False),
+            ("comp_off", "Comp Off", 80, "center", False),
+            ("note", "Deviation Note", 200, "w", True),
             ("state", "Completion", 96, "center", False),
-            ("completed_at", "Completed At", 145, "w", False),
+            ("completed_at", "Completed At", 140, "w", False),
         ):
             self.dev_tree.heading(col, text=title)
             self.dev_tree.column(col, width=w, minwidth=w, anchor=anc, stretch=stc)
@@ -3184,11 +3373,12 @@ class AttendanceApp(tk.Tk):
 
         mst = merged_master(self.policy)
         for r in rows:
+            rec_m = mst.get(norm_id(r["raw_emp_id"]))
             comp_disp = str(r.get("company") or "").strip()
             if not comp_disp:
-                rec_m = mst.get(norm_id(r["raw_emp_id"]))
                 comp_disp = rec_m[5] if rec_m else ""
-            hay = f"{r['raw_emp_id']} {r['emp_name']} {comp_disp} {r['att_date']} {r['status']} {r['note']} {r['completion_status']}".lower()
+            scheme_disp = (rec_m[9] if rec_m else "") or ""
+            hay = f"{r['raw_emp_id']} {r['emp_name']} {comp_disp} {scheme_disp} {r['att_date']} {r['status']} {r['note']} {r['completion_status']}".lower()
             if all(w in hay for w in term):
                 dc = float(r.get("days_count", 1.0))
                 co = float(r.get("comp_off_days", 0.0))
@@ -3200,6 +3390,7 @@ class AttendanceApp(tk.Tk):
                         r["raw_emp_id"],
                         r["emp_name"],
                         comp_disp,
+                        scheme_disp or "-",
                         r["att_date"],
                         r["status"],
                         f"{dc:g}" if dc > 0 else "-",
@@ -3663,13 +3854,14 @@ class AttendanceApp(tk.Tk):
         # Sub-tab 1: Employee-wise Dashboard
         dash_tab = ttk.Frame(co_nb, style="Card.TFrame")
         co_nb.add(dash_tab, text="Dashboard (Employee-wise)")
-        d_cols = ("sr", "id", "comp", "name", "alloc", "cons", "pend", "exp", "util")
+        d_cols = ("sr", "id", "comp", "scheme", "name", "alloc", "cons", "pend", "exp", "util")
         self.co_dash_tree = ttk.Treeview(dash_tab, columns=d_cols, show="headings", selectmode="browse", style="Modern.Treeview")
         for col, title, w, anc in (
             ("sr", "Sr", 45, "center"),
             ("id", "Emp ID", 80, "center"),
             ("comp", "Company", 75, "center"),
-            ("name", "Employee Name", 220, "w"),
+            ("scheme", "Scheme", 75, "center"),
+            ("name", "Employee Name", 200, "w"),
             ("alloc", "Total Allocated", 110, "center"),
             ("cons", "CO Consumed", 105, "center"),
             ("pend", "Pending (Active)", 115, "center"),
@@ -3688,14 +3880,15 @@ class AttendanceApp(tk.Tk):
         # Sub-tab 2: Individual Grant Register (with Checkboxes for single/multiple delete)
         reg_tab = ttk.Frame(co_nb, style="Card.TFrame")
         co_nb.add(reg_tab, text="CO Register (All Grants)")
-        cols = ("sel", "sr", "id", "comp", "name", "earn_dt", "exp_dt", "earn_q", "used_a", "used_b", "used_q", "avail_q", "status")
+        cols = ("sel", "sr", "id", "comp", "scheme", "name", "earn_dt", "exp_dt", "earn_q", "used_a", "used_b", "used_q", "avail_q", "status")
         self.co_tree = ttk.Treeview(reg_tab, columns=cols, show="headings", selectmode="browse", style="Modern.Treeview")
         for col, title, w, anc in (
             ("sel", CHECK_OFF, 34, "center"),
             ("sr", "Sr", 38, "center"),
             ("id", "Emp ID", 68, "center"),
             ("comp", "Comp", 56, "center"),
-            ("name", "Employee Name", 170, "w"),
+            ("scheme", "Scheme", 68, "center"),
+            ("name", "Employee Name", 155, "w"),
             ("earn_dt", "Earn Date", 88, "center"),
             ("exp_dt", "Expiry Date", 88, "center"),
             ("earn_q", "Earn", 50, "center"),
@@ -3788,10 +3981,13 @@ class AttendanceApp(tk.Tk):
             month=mo,
             year=yr,
         )
+        mst = merged_master(self.policy)
         term = self.co_search_var.get().strip().lower().split()
         sr = 0
         for r in rows:
-            hay = f"{r['raw_emp_id']} {r['company']} {r['emp_name']} {r['earn_date']} {r['status']}".lower()
+            rec_m = mst.get(norm_id(r["raw_emp_id"]))
+            scheme_disp = (rec_m[9] if rec_m else "") or ""
+            hay = f"{r['raw_emp_id']} {r['company']} {scheme_disp} {r['emp_name']} {r['earn_date']} {r['status']}".lower()
             if term and not all(t in hay for t in term):
                 continue
             sr += 1
@@ -3800,7 +3996,7 @@ class AttendanceApp(tk.Tk):
             self.co_tree.insert(
                 "", "end", iid=str(cid),
                 values=(
-                    chk, sr, r["raw_emp_id"], r["company"], r["emp_name"],
+                    chk, sr, r["raw_emp_id"], r["company"], scheme_disp or "-", r["emp_name"],
                     r["earn_date"], r["expiry_date"], f"{r['earn_qty']:g}",
                     r["used_date_a"], r["used_date_b"], f"{r['used_qty']:g}",
                     f"{r['available_qty']:g}", r["status"],
@@ -3812,7 +4008,9 @@ class AttendanceApp(tk.Tk):
         tot_a = tot_c = tot_p = tot_e = 0.0
         dsr = 0
         for s in summary:
-            hay_s = f"{s['raw_emp_id']} {s['company']} {s['emp_name']}".lower()
+            rec_s = mst.get(norm_id(s["raw_emp_id"]))
+            scheme_s = (rec_s[9] if rec_s else "") or ""
+            hay_s = f"{s['raw_emp_id']} {s['company']} {scheme_s} {s['emp_name']}".lower()
             if term and not all(t in hay_s for t in term):
                 continue
             dsr += 1
@@ -3828,7 +4026,7 @@ class AttendanceApp(tk.Tk):
             tag = "odd" if dsr % 2 else "even"
             self.co_dash_tree.insert(
                 "", "end", iid=str(s["emp_id"]),
-                values=(dsr, s["raw_emp_id"], s["company"], s["emp_name"], f"{al:g}", f"{co:g}", f"{pe:g}", f"{ex:g}", pct),
+                values=(dsr, s["raw_emp_id"], s["company"], scheme_s or "-", s["emp_name"], f"{al:g}", f"{co:g}", f"{pe:g}", f"{ex:g}", pct),
                 tags=(tag,),
             )
 

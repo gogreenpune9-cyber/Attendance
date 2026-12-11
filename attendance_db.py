@@ -63,6 +63,7 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
             dept TEXT NOT NULL DEFAULT '',
             company TEXT NOT NULL DEFAULT '',
             region TEXT NOT NULL DEFAULT '',
+            scheme TEXT NOT NULL DEFAULT '',
             year INTEGER NOT NULL,
             month INTEGER NOT NULL,
             day INTEGER NOT NULL,
@@ -77,6 +78,8 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
     att_cols = {r[1] for r in conn.execute("PRAGMA table_info(attendance_records)").fetchall()}
     if "region" not in att_cols:
         conn.execute("ALTER TABLE attendance_records ADD COLUMN region TEXT NOT NULL DEFAULT ''")
+    if "scheme" not in att_cols:
+        conn.execute("ALTER TABLE attendance_records ADD COLUMN scheme TEXT NOT NULL DEFAULT ''")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_att_ym_status ON attendance_records (year, month, status)"
     )
@@ -93,6 +96,7 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
             region TEXT NOT NULL DEFAULT '',
             base_location TEXT NOT NULL DEFAULT '',
             co_applicable TEXT NOT NULL DEFAULT '',
+            scheme TEXT NOT NULL DEFAULT '',
             email TEXT NOT NULL DEFAULT '',
             is_left INTEGER NOT NULL DEFAULT 0,
             updated_at TEXT NOT NULL
@@ -109,6 +113,7 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
             dept TEXT NOT NULL DEFAULT '',
             company TEXT NOT NULL DEFAULT '',
             region TEXT NOT NULL DEFAULT '',
+            scheme TEXT NOT NULL DEFAULT '',
             year INTEGER NOT NULL,
             month INTEGER NOT NULL,
             att_date TEXT NOT NULL DEFAULT '',
@@ -126,6 +131,8 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
         conn.execute("ALTER TABLE master_employees ADD COLUMN base_location TEXT NOT NULL DEFAULT ''")
     if "co_applicable" not in mst_cols:
         conn.execute("ALTER TABLE master_employees ADD COLUMN co_applicable TEXT NOT NULL DEFAULT ''")
+    if "scheme" not in mst_cols:
+        conn.execute("ALTER TABLE master_employees ADD COLUMN scheme TEXT NOT NULL DEFAULT ''")
     cols = {r[1] for r in conn.execute("PRAGMA table_info(deviations)").fetchall()}
     if "company" not in cols:
         conn.execute("ALTER TABLE deviations ADD COLUMN company TEXT NOT NULL DEFAULT ''")
@@ -171,25 +178,27 @@ def upsert_master_employees(
     rows: list[tuple],
     db_file: Path | None = None,
 ) -> int:
-    """Insert or update master employee records (including Region, Base Location, CO Applicable) in SQLite."""
+    """Insert or update master employee records (including Region, Base Location, CO Applicable, Scheme) in SQLite."""
     if not rows:
         return 0
     now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
     payload = []
     for r in rows:
-        if len(r) >= 12:
-            payload.append((r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], now_iso))
+        if len(r) >= 13:
+            payload.append((r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], r[12], now_iso))
+        elif len(r) >= 12:
+            payload.append((r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], "", r[10], r[11], now_iso))
         else:
-            payload.append((r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], "", "", r[8], r[9], now_iso))
+            payload.append((r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], "", "", "", r[8], r[9], now_iso))
     conn = get_connection(db_file)
     try:
         conn.executemany(
             """
             INSERT INTO master_employees (
                 emp_id, raw_emp_id, mis_name, dept, essl_name,
-                company, emp_type, region, base_location, co_applicable,
+                company, emp_type, region, base_location, co_applicable, scheme,
                 email, is_left, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(emp_id) DO UPDATE SET
                 raw_emp_id = excluded.raw_emp_id,
                 mis_name = excluded.mis_name,
@@ -200,6 +209,7 @@ def upsert_master_employees(
                 region = excluded.region,
                 base_location = excluded.base_location,
                 co_applicable = excluded.co_applicable,
+                scheme = excluded.scheme,
                 email = excluded.email,
                 is_left = excluded.is_left,
                 updated_at = excluded.updated_at
@@ -212,18 +222,21 @@ def upsert_master_employees(
         conn.close()
 
 
-def load_master_extra_from_db(db_file: Path | None = None) -> dict[str, tuple[str, str, str]]:
-    """Return {emp_id: (region, base_location, co_applicable)} saved in master_employees."""
+def load_master_extra_from_db(db_file: Path | None = None) -> dict[str, tuple[str, str, str, str]]:
+    """Return {emp_id: (region, base_location, co_applicable, scheme)} saved in master_employees."""
     conn = get_connection(db_file)
     try:
         rows = conn.execute(
             """
-            SELECT emp_id, region, base_location, co_applicable
+            SELECT emp_id, region, base_location, co_applicable, scheme
             FROM master_employees
-            WHERE region <> '' OR base_location <> '' OR co_applicable <> ''
+            WHERE region <> '' OR base_location <> '' OR co_applicable <> '' OR scheme <> ''
             """
         ).fetchall()
-        return {str(r[0]): (str(r[1] or ""), str(r[2] or ""), str(r[3] or "")) for r in rows}
+        return {
+            str(r[0]): (str(r[1] or ""), str(r[2] or ""), str(r[3] or ""), str(r[4] or ""))
+            for r in rows
+        }
     finally:
         conn.close()
 
@@ -232,24 +245,26 @@ def upsert_attendance_rows(
     rows: list[tuple],
     db_file: Path | None = None,
 ) -> int:
-    """Insert or update daily attendance records with their proof comments and region."""
+    """Insert or update daily attendance records with their proof comments, region, and scheme."""
     if not rows:
         return 0
     now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
     payload = []
     for r in rows:
-        if len(r) >= 12:
-            payload.append((r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], now_iso))
+        if len(r) >= 13:
+            payload.append((r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], r[12], now_iso))
+        elif len(r) >= 12:
+            payload.append((r[0], r[1], r[2], r[3], r[4], r[5], "", r[6], r[7], r[8], r[9], r[10], r[11], now_iso))
         else:
-            payload.append((r[0], r[1], r[2], r[3], r[4], "", r[5], r[6], r[7], r[8], r[9], r[10], now_iso))
+            payload.append((r[0], r[1], r[2], r[3], r[4], "", "", r[5], r[6], r[7], r[8], r[9], r[10], now_iso))
     conn = get_connection(db_file)
     try:
         conn.executemany(
             """
             INSERT INTO attendance_records (
-                emp_id, raw_emp_id, emp_name, dept, company, region,
+                emp_id, raw_emp_id, emp_name, dept, company, region, scheme,
                 year, month, day, att_date, status, comment, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(emp_id, year, month, day) DO UPDATE SET
                 raw_emp_id = excluded.raw_emp_id,
                 emp_name = excluded.emp_name,
@@ -258,6 +273,10 @@ def upsert_attendance_rows(
                 region = CASE
                     WHEN excluded.region <> '' THEN excluded.region
                     ELSE attendance_records.region
+                END,
+                scheme = CASE
+                    WHEN excluded.scheme <> '' THEN excluded.scheme
+                    ELSE attendance_records.scheme
                 END,
                 att_date = excluded.att_date,
                 status = excluded.status,

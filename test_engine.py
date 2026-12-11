@@ -160,8 +160,8 @@ class TestAttendanceEngine(unittest.TestCase):
 
             wb_chk = openpyxl.load_workbook(out_path, data_only=True)
             ws_chk = wb_chk.active
-            self.assertEqual(ws_chk.cell(row=row_1062, column=7 + 14).value, "L")
-            self.assertEqual(ws_chk.cell(row=row_1062, column=7 + 15).value, "L")
+            self.assertEqual(ws_chk.cell(row=row_1062, column=9 + 14).value, "L")
+            self.assertEqual(ws_chk.cell(row=row_1062, column=9 + 15).value, "L")
             self.assertIn("Change Log", wb_chk.sheetnames)
             wb_chk.close()
 
@@ -181,10 +181,12 @@ class TestAttendanceEngine(unittest.TestCase):
 
             # Update employee 99001 details in master + sheet
             edit_res = update_employee_details(
-                "99001", "Test Updated Hire", "R & D", "Test ESSL", "IESG", "RCP", self.policy, str(out_path)
+                "99001", "Test Updated Hire", "R & D", "Test ESSL", "IESG", "EFSR", self.policy, str(out_path),
+                scheme="CMYKPY",
             )
             self.assertEqual(edit_res["updated_rows"], 1)
             self.assertEqual(self.policy.custom_master["99001"][1], "R & D")
+            self.assertEqual(self.policy.custom_master["99001"][9], "CMYKPY")
 
             # Bulk template + upload (ADD 99002, UPDATE 99001, LEFT 99001)
             bulk_path = Path(tmp) / "bulk.xlsx"
@@ -192,7 +194,7 @@ class TestAttendanceEngine(unittest.TestCase):
             self.assertTrue(bulk_path.exists())
             wb_b = openpyxl.load_workbook(bulk_path)
             ws_b = wb_b["Bulk_Employees"]
-            ws_b.append(["ADD", "99002", "Bulk New", "IT", "", "IAM", "ESSL"])
+            ws_b.append(["ADD", "99002", "Bulk New", "IT", "", "IAM", "ESSL", "", "", "", "CMYKPY"])
             ws_b.append(["UPDATE", "99001", "Bulk Renamed", "IT", "Bulk ESSL", "IAM", "ESSL"])
             ws_b.append(["LEFT", "99002", "Bulk New", "", "", "", ""])
             wb_b.save(bulk_path)
@@ -200,6 +202,7 @@ class TestAttendanceEngine(unittest.TestCase):
             self.assertEqual(bulk_res["added"], 1)
             self.assertEqual(bulk_res["updated"], 1)
             self.assertEqual(bulk_res["left_marked"], 1)
+            self.assertEqual(self.policy.custom_master["99002"][9], "CMYKPY")
             self.assertTrue(is_left_id("99002", self.policy))
 
             # Department time rule: 1062 is in "Account"; set Account to IN 10:30, Cut-off 10:45
@@ -339,14 +342,14 @@ class TestAttendanceEngine(unittest.TestCase):
             generate_attendance(str(fj_path), str(kiam_out), "KIAM", self.policy)
             wb_k = openpyxl.load_workbook(kiam_out, data_only=True)
             ws_k = wb_k.active
-            k_statuses = {str(ws_k.cell(row=r, column=2).value): ws_k.cell(row=r, column=10).value for r in range(6, ws_k.max_row + 1)}
+            k_statuses = {str(ws_k.cell(row=r, column=2).value): ws_k.cell(row=r, column=11).value for r in range(6, ws_k.max_row + 1)}
             wb_k.close()
             self.assertEqual(k_statuses.get("1374"), "P")
 
             generate_attendance(str(fj_path), str(iesg_out), "IESG", self.policy)
             wb_i = openpyxl.load_workbook(iesg_out, data_only=True)
             ws_i = wb_i.active
-            i_statuses = {str(ws_i.cell(row=r, column=2).value): ws_i.cell(row=r, column=10).value for r in range(6, ws_i.max_row + 1)}
+            i_statuses = {str(ws_i.cell(row=r, column=2).value): ws_i.cell(row=r, column=11).value for r in range(6, ws_i.max_row + 1)}
             wb_i.close()
             self.assertEqual(i_statuses.get("10002"), "P")
 
@@ -355,7 +358,7 @@ class TestAttendanceEngine(unittest.TestCase):
             ws_k_edit = wb_k_edit.active
             for r in range(6, ws_k_edit.max_row + 1):
                 if str(ws_k_edit.cell(row=r, column=2).value) == "1374":
-                    ws_k_edit.cell(row=r, column=10, value="")
+                    ws_k_edit.cell(row=r, column=11, value="")
                     break
             wb_k_edit.save(kiam_out)
 
@@ -363,7 +366,7 @@ class TestAttendanceEngine(unittest.TestCase):
             self.assertGreater(upd["filled_blank"], 0)
             wb_k2 = openpyxl.load_workbook(kiam_out, data_only=True)
             ws_k2 = wb_k2.active
-            k_statuses2 = {str(ws_k2.cell(row=r, column=2).value): ws_k2.cell(row=r, column=10).value for r in range(6, ws_k2.max_row + 1)}
+            k_statuses2 = {str(ws_k2.cell(row=r, column=2).value): ws_k2.cell(row=r, column=11).value for r in range(6, ws_k2.max_row + 1)}
             wb_k2.close()
             self.assertEqual(k_statuses2.get("1374"), "P")
 
@@ -395,17 +398,26 @@ class TestAttendanceEngine(unittest.TestCase):
             )
             self.assertEqual(lv_multi["updated_cells"], 2)
 
-            # Multi-sheet update_finalised_attendance on 3-sheet workbook
+            # Multi-sheet update_finalised_attendance on 3-sheet workbook (single-employee filter first)
             wb_all_edit = openpyxl.load_workbook(all_out)
             for sh_nm, eid_t in (("KIAM", "1374"), ("IESG", "10002")):
                 ws_t = wb_all_edit[sh_nm]
                 for rr in range(6, ws_t.max_row + 1):
                     if str(ws_t.cell(row=rr, column=2).value) == eid_t:
-                        ws_t.cell(row=rr, column=9, value="")
+                        ws_t.cell(row=rr, column=11, value="")
                         break
             wb_all_edit.save(all_out)
+            upd_one = update_finalised_attendance(
+                str(fj_path), str(all_out), 1, 5, self.policy, target_emp_ids={"1374"},
+            )
+            self.assertEqual(upd_one["updated"], 1)
+            self.assertEqual(upd_one["filled_blank"], 1)
+            wb_cl = openpyxl.load_workbook(all_out, data_only=True)
+            self.assertIn("Change Log", wb_cl.sheetnames)
+            self.assertTrue(any(str(r[3]) == "1374" and "Update Finalised" in str(r[2]) for r in wb_cl["Change Log"].iter_rows(min_row=2, values_only=True)))
+            wb_cl.close()
             upd_all = update_finalised_attendance(str(fj_path), str(all_out), 1, 5, self.policy)
-            self.assertGreaterEqual(upd_all["filled_blank"], 2)
+            self.assertGreaterEqual(upd_all["filled_blank"], 1)
 
             # Multi-sheet scan_attendance_for_emails finds WFH across KIAM & IESG
             scan_all = scan_attendance_for_emails(str(all_out), self.policy, ["WFH"], day_from=1, day_to=5)
@@ -427,8 +439,8 @@ class TestAttendanceEngine(unittest.TestCase):
 class TestEFSREngine(unittest.TestCase):
     def setUp(self) -> None:
         self.policy = PolicyConfig()
-        # Add synthetic EFSR and ESSL+EFSR employees in custom_master (with Region)
-        self.policy.custom_master["9001"] = ("EFSR Worker", "Sales", "EFSR Worker", "9001", "EFSR", "IAM", "West")
+        # Add synthetic EFSR and ESSL+EFSR employees in custom_master (with Region and Scheme)
+        self.policy.custom_master["9001"] = ("EFSR Worker", "Sales", "EFSR Worker", "9001", "EFSR", "IAM", "West", "", "", "CMYKPY")
         self.policy.custom_master["9002"] = ("Hybrid Worker", "Service", "Hybrid Worker", "9002", "ESSL+EFSR", "IAM", "North")
 
     def test_efsr_all_rules_and_hybrid_merge(self) -> None:
@@ -548,39 +560,42 @@ class TestEFSREngine(unittest.TestCase):
             self.assertEqual(ws_out.cell(row=4, column=8).value, "Region")
             self.assertEqual(ws_out.cell(row=r1, column=8).value, "West")
             self.assertEqual(ws_out.cell(row=r2, column=8).value, "North")
+            self.assertEqual(ws_out.cell(row=4, column=9).value, "Scheme")
+            self.assertEqual(ws_out.cell(row=r1, column=9).value, "CMYKPY")
+            self.assertEqual(ws_out.cell(row=r2, column=9).value or "", "")
 
-            # Day 1 (col 9): P-NT + Outstation at top left of comment
-            c1 = ws_out.cell(row=r1, column=9)
+            # Day 1 (col 10): P-NT + Outstation at top left of comment
+            c1 = ws_out.cell(row=r1, column=10)
             self.assertEqual(c1.value, "P-NT")
             self.assertIn("No task check in and out found", c1.comment.text)
             self.assertTrue(c1.comment.text.splitlines()[0].startswith("Outstation"))
 
-            # Day 2 (col 10): P (normal day) with NO_TASK_ALLOC_FILL -> no comment on normal P day
-            c2 = ws_out.cell(row=r1, column=10)
+            # Day 2 (col 11): P (normal day) with NO_TASK_ALLOC_FILL -> no comment on normal P day
+            c2 = ws_out.cell(row=r1, column=11)
             self.assertEqual(c2.value, "P")
             self.assertEqual(c2.fill.start_color.rgb[-6:], "D9E1F2")
             self.assertIsNone(c2.comment)
 
-            # Day 3 (col 11): CIN with check-in time & Check out missing
-            c3 = ws_out.cell(row=r1, column=11)
+            # Day 3 (col 12): CIN with check-in time & Check out missing
+            c3 = ws_out.cell(row=r1, column=12)
             self.assertEqual(c3.value, "CIN")
             self.assertIn("Check out missing", c3.comment.text)
             self.assertIn("09:45:00", c3.comment.text)
 
-            # Day 4 (col 12): L_NA pending comment
-            c4 = ws_out.cell(row=r1, column=12)
+            # Day 4 (col 13): L_NA pending comment
+            c4 = ws_out.cell(row=r1, column=13)
             self.assertEqual(c4.value, "L_NA")
             self.assertIn("Leave approval pending", c4.comment.text)
             self.assertIn("Family function", c4.comment.text)
 
-            # Day 5 (col 13): L approved leave comment
-            c5 = ws_out.cell(row=r1, column=13)
+            # Day 5 (col 14): L approved leave comment
+            c5 = ws_out.cell(row=r1, column=14)
             self.assertEqual(c5.value, "L")
             self.assertIn("EFSR Approved Leave", c5.comment.text)
             self.assertIn("Medical", c5.comment.text)
 
-            # Day 6 (col 14): WO with all tasks in comment
-            c6 = ws_out.cell(row=r1, column=14)
+            # Day 6 (col 15): WO with all tasks in comment
+            c6 = ws_out.cell(row=r1, column=15)
             self.assertEqual(c6.value, "WO")
             self.assertIn("WO/PH Tasks:", c6.comment.text)
             self.assertIn("Store Audit", c6.comment.text)
@@ -593,22 +608,22 @@ class TestEFSREngine(unittest.TestCase):
             self.assertEqual(ws_out.cell(row=r1, column=col_outstation).value, 1)
             self.assertEqual(ws_out.cell(row=r1, column=col_extra).value, 1.5)
 
-            # Hybrid Worker: Day 1 (col 9) uses Form J ("P"), Day 2 (col 10) uses EFSR ("P")
-            self.assertEqual(ws_out.cell(row=r2, column=9).value, "P")
+            # Hybrid Worker: Day 1 (col 10) uses Form J ("P"), Day 2 (col 11) uses EFSR ("P")
             self.assertEqual(ws_out.cell(row=r2, column=10).value, "P")
+            self.assertEqual(ws_out.cell(row=r2, column=11).value, "P")
 
-            # Till current date (Dec 6): Day 7 (col 15) must remain blank
-            self.assertIsNone(ws_out.cell(row=r1, column=15).value)
-            self.assertIsNone(ws_out.cell(row=r2, column=15).value)
+            # Till current date (Dec 6): Day 7 (col 16) must remain blank
+            self.assertIsNone(ws_out.cell(row=r1, column=16).value)
+            self.assertIsNone(ws_out.cell(row=r2, column=16).value)
 
             # Update Finalised with EFSR + till_current_date=True (as_of_date=Dec 6):
             # clear Day 1 & Day 2 for 9001 and Day 2 for 9002, then run update_finalised_attendance
             wb_upd = openpyxl.load_workbook(out_p)
             ws_upd = wb_upd.active
-            ws_upd.cell(row=r1, column=9, value="")
             ws_upd.cell(row=r1, column=10, value="")
-            ws_upd.cell(row=r1, column=15, value="")
-            ws_upd.cell(row=r2, column=10, value="")
+            ws_upd.cell(row=r1, column=11, value="")
+            ws_upd.cell(row=r1, column=16, value="")
+            ws_upd.cell(row=r2, column=11, value="")
             wb_upd.save(out_p)
 
             upd_res = update_finalised_attendance(
@@ -627,13 +642,13 @@ class TestEFSREngine(unittest.TestCase):
 
             wb_chk = openpyxl.load_workbook(out_p)
             ws_chk = wb_chk.active
-            self.assertEqual(ws_chk.cell(row=r1, column=9).value, "P-NT")
-            self.assertEqual(ws_chk.cell(row=r1, column=10).value, "P")
-            self.assertIsNone(ws_chk.cell(row=r1, column=10).comment)
-            self.assertEqual(ws_chk.cell(row=r2, column=10).value, "P")
-            self.assertIsNone(ws_chk.cell(row=r1, column=15).value)
+            self.assertEqual(ws_chk.cell(row=r1, column=10).value, "P-NT")
+            self.assertEqual(ws_chk.cell(row=r1, column=11).value, "P")
+            self.assertIsNone(ws_chk.cell(row=r1, column=11).comment)
+            self.assertEqual(ws_chk.cell(row=r2, column=11).value, "P")
+            self.assertIsNone(ws_chk.cell(row=r1, column=16).value)
 
-            # Verify Region persisted to SQLite attendance_records & master_employees
+            # Verify Region & Scheme persisted to SQLite attendance_records & master_employees
             db_tmp = tdir / "region_test.db"
             from attendance_db import get_connection
             from attendance_engine import sync_master_to_db
@@ -641,10 +656,10 @@ class TestEFSREngine(unittest.TestCase):
             import_register_to_db(str(out_p), db_file=db_tmp)
             conn = get_connection(db_tmp)
             try:
-                m_reg = conn.execute("SELECT region FROM master_employees WHERE emp_id='9001'").fetchone()
-                a_reg = conn.execute("SELECT DISTINCT region FROM attendance_records WHERE emp_id='9001'").fetchone()
-                self.assertEqual(m_reg[0], "West")
-                self.assertEqual(a_reg[0], "West")
+                m_reg = conn.execute("SELECT region, scheme FROM master_employees WHERE emp_id='9001'").fetchone()
+                a_reg = conn.execute("SELECT DISTINCT region, scheme FROM attendance_records WHERE emp_id='9001'").fetchone()
+                self.assertEqual((m_reg[0], m_reg[1]), ("West", "CMYKPY"))
+                self.assertEqual((a_reg[0], a_reg[1]), ("West", "CMYKPY"))
             finally:
                 conn.close()
 
@@ -692,18 +707,39 @@ class TestEFSREngine(unittest.TestCase):
             r1 = rows_by_id["9001"]
             r2 = rows_by_id["9002"]
 
-            # Day 6 (col 14) for 9001 sandwiched to L
-            c_sand = ws_out.cell(row=r1, column=14)
+            # Day 6 (col 15) for 9001 sandwiched to L
+            c_sand = ws_out.cell(row=r1, column=15)
             self.assertEqual(c_sand.value, "L")
             self.assertIn("Sandwich policy", c_sand.comment.text)
 
-            # Day 5 (col 13) for 9002 had Actual=QD -> must become HD
-            self.assertEqual(ws_out.cell(row=r2, column=13).value, "HD")
+            # Day 5 (col 14) for 9002 had Actual=QD -> must become HD
+            self.assertEqual(ws_out.cell(row=r2, column=14).value, "HD")
 
-            # Day 6 (col 14) for 9002 not working on WO -> stays WO and has NO comment
-            c_wo = ws_out.cell(row=r2, column=14)
+            # Day 6 (col 15) for 9002 not working on WO -> stays WO and has NO comment
+            c_wo = ws_out.cell(row=r2, column=15)
             self.assertEqual(c_wo.value, "WO")
             self.assertIsNone(c_wo.comment)
+
+    def test_efsr_first_last_name_matching(self) -> None:
+        from efsr_engine import load_efsr_dataset
+
+        self.policy.custom_master["1232"] = (
+            "Salman Abu Mulla", "Service & Support", "Salman Abu Mulla", "1232", "EFSR", "IAM",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            att_p = Path(tmp) / "Attendance_Report-Dec_2026.xlsx"
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.append(["ID", "Employee", "Reporting Manager", "Type", "01-Dec-2026 Auto", "01-Dec-2026 Actual", "01-Dec-2026 Task"])
+            ws.append(["117", "Salman Mulla", "Pushpesh Mishara", "attendance", "P", "P", "1"])
+            ws.append(["117", "Salman Mulla", "", "planning", "1", "1", "0"])
+            wb.save(att_p)
+
+            ds = load_efsr_dataset({"attendance": str(att_p)}, self.policy.custom_master)
+            emp = ds.get_emp("1232", "Salman Abu Mulla", "Salman Abu Mulla")
+            self.assertIsNotNone(emp)
+            self.assertEqual(emp.emp_key, "1232")
+            self.assertIn(dt_mod.date(2026, 12, 1), emp.days)
 
 
 class TestCompOffRegister(unittest.TestCase):
