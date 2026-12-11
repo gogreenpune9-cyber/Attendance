@@ -628,7 +628,11 @@ def evaluate_day(
                     late_used += 1
                     note = f"Grace late {late_used}/{policy.grace_max}. {describe_punches(in_m, out_m)}"
                 else:
-                    note = f"Within {hm(late_cutoff)} cut-off, grace exhausted ({policy.grace_max} used). {describe_punches(in_m, out_m)}"
+                    return (
+                        "LM",
+                        f"Late mark (grace exhausted {policy.grace_max}/{policy.grace_max}). {describe_punches(in_m, out_m)}",
+                        late_used,
+                    )
         else:
             if EG_LATE_MIN <= dur < p_threshold:
                 return "EG", f"EG - {describe_punches(in_m, out_m)}", late_used

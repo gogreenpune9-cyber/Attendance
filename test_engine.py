@@ -68,6 +68,10 @@ class TestAttendanceEngine(unittest.TestCase):
         self.assertEqual(st, "P")
         self.assertEqual(lu, 1)
         self.assertIn("Grace late 1/3", note)
+        # 09:40 with grace exhausted (late_used=3/3) -> LM
+        st, note, lu = evaluate_day("1062", d, 9 * 60 + 40, 18 * 60 + 15, self.policy.grace_max, self.policy, set())
+        self.assertEqual(st, "LM")
+        self.assertIn("grace exhausted", note)
         # 09:50 -> LM
         st, _, lu = evaluate_day("1062", d, 9 * 60 + 50, 18 * 60 + 30, 1, self.policy, set())
         self.assertEqual(st, "LM")
