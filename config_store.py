@@ -33,6 +33,7 @@ class PolicyConfig:
     public_holidays: list[str] = field(default_factory=list)  # YYYY-MM-DD
     status_colors: dict[str, str] = field(default_factory=dict)  # code -> RRGGBB hex
     mail_settings: dict[str, object] = field(default_factory=dict)
+    last_session: dict[str, object] = field(default_factory=dict)
     extra_json: dict[str, object] = field(default_factory=dict)
 
 
@@ -160,11 +161,14 @@ def policy_from_dict(data: object) -> PolicyConfig:
         ms = data.get("mail_settings", {})
         if isinstance(ms, dict):
             cfg.mail_settings = dict(ms)
+        ls = data.get("last_session", {})
+        if isinstance(ls, dict):
+            cfg.last_session = dict(ls)
         known_keys = {
             "std_in", "grace_upto", "grace_max", "full_day_mins", "half_day_mins",
             "early_going_mins", "wo_ph_full_day_mins", "exclude_ids", "dept_rules",
             "type_rules", "emp_rules", "custom_left_ids", "custom_master",
-            "emp_emails", "public_holidays", "status_colors", "mail_settings",
+            "emp_emails", "public_holidays", "status_colors", "mail_settings", "last_session",
         }
         cfg.extra_json = {k: v for k, v in data.items() if k not in known_keys}
     except Exception:
@@ -193,6 +197,7 @@ def policy_to_dict(cfg: PolicyConfig) -> dict[str, object]:
         "public_holidays": sorted(set(cfg.public_holidays)),
         "status_colors": cfg.status_colors,
         "mail_settings": cfg.mail_settings,
+        "last_session": cfg.last_session,
     })
     return out
 

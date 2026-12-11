@@ -1863,6 +1863,28 @@ def _get_attendance_sheet(wb) -> tuple[object, int, int]:
     raise ValueError("Selected sheet does not look like an attendance register (missing 'Sr No' in A4).")
 
 
+def rollback_finalised_backup(
+    finalised_path: str,
+    log_cb: Callable[[str], None] | None = None,
+    db_file: Path | None = None,
+) -> dict[str, str]:
+    """Restore a finalised Excel file from its automatic *_backup file and sync SQLite."""
+    fin_p = Path(finalised_path)
+    if not finalised_path or not str(finalised_path).strip():
+        raise ValueError("Please select a Finalised Attendance file first.")
+    backup_p = fin_p.with_name(f"{fin_p.stem}_backup{fin_p.suffix}")
+    if not backup_p.exists():
+        raise FileNotFoundError(f"No backup file found to rollback: {backup_p}")
+    shutil.copy2(str(backup_p), str(fin_p))
+    try:
+        import_register_to_db(str(fin_p), db_file=db_file)
+    except Exception:
+        pass
+    if log_cb:
+        log_cb(f"Rolled back {fin_p.name} from {backup_p.name}.")
+    return {"restored_path": str(fin_p), "backup_path": str(backup_p)}
+
+
 def _log_sheet_change(wb, action: str, emp_id: str, name: str, details: str) -> None:
     """Append an audit entry to the 'Change Log' worksheet."""
     import getpass

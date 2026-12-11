@@ -431,6 +431,18 @@ class TestAttendanceEngine(unittest.TestCase):
             upd_all = update_finalised_attendance(str(fj_path), str(all_out), 1, 5, self.policy)
             self.assertGreaterEqual(upd_all["filled_blank"], 1)
 
+            # Verify rollback_finalised_backup restores *_backup.xlsx cleanly
+            from attendance_engine import rollback_finalised_backup
+            rb = rollback_finalised_backup(str(all_out))
+            self.assertEqual(rb["restored_path"], str(all_out))
+            wb_rb = openpyxl.load_workbook(all_out, data_only=True)
+            iesg_ws = wb_rb["IESG"]
+            r_10002 = next(rr for rr in range(6, iesg_ws.max_row + 1) if str(iesg_ws.cell(row=rr, column=2).value) == "10002")
+            self.assertIsNone(iesg_ws.cell(row=r_10002, column=11).value)
+            wb_rb.close()
+            # Re-apply upd_all so remaining assertions have 10002 filled
+            update_finalised_attendance(str(fj_path), str(all_out), 1, 5, self.policy)
+
             # Multi-sheet scan_attendance_for_emails finds WFH across KIAM & IESG
             scan_all = scan_attendance_for_emails(str(all_out), self.policy, ["WFH"], day_from=1, day_to=5)
             scanned_ids = {r["emp_id"] for r in scan_all["rows"]}

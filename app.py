@@ -56,6 +56,7 @@ from attendance_engine import (
     process_bulk_leave_file,
     query_db_for_emails,
     restore_master_extra_from_db,
+    rollback_finalised_backup,
     scan_attendance_for_emails,
     scan_pending_comp_off_targets,
     send_attendance_emails,
@@ -301,6 +302,133 @@ class AttendanceApp(tk.Tk):
             bg="#F8FAFF", fg=TEXT_MAIN, relief="flat", borderwidth=0,
         )
         self.log_box.pack(fill="both", expand=True, padx=8, pady=6)
+        self._syncing_session = False
+        self._restore_last_session()
+
+    def _sync_last_session(
+        self,
+        *,
+        form_j: str | None = None,
+        finalised: str | None = None,
+        efsr_map: dict[str, tk.StringVar] | None = None,
+        month: str | None = None,
+        year: str | None = None,
+    ) -> None:
+        if getattr(self, "_syncing_session", False):
+            return
+        self._syncing_session = True
+        try:
+            ls = dict(self.policy.last_session) if isinstance(self.policy.last_session, dict) else {}
+            if form_j is not None:
+                val = form_j.strip()
+                ls["form_j_path"] = val
+                for v in (self.gen_src_var, self.upd_src_var):
+                    if v.get().strip() != val:
+                        v.set(val)
+            if finalised is not None:
+                val = finalised.strip()
+                ls["finalised_path"] = val
+                for v in (self.upd_fin_var, self.lv_file_var, self.mst_sheet_var, self.mail_sheet_var, self.co_fin_var):
+                    if v.get().strip() != val:
+                        v.set(val)
+                if val and os.path.exists(val):
+                    self._load_upd_employees(silent=True)
+                    try:
+                        self.sheet_employees = load_sheet_employees_multi(val)
+                        self.lv_checked_rows.clear()
+                        self._filter_lv_employees()
+                    except Exception:
+                        pass
+            if efsr_map is not None:
+                ef_dict = {k: v.get().strip() for k, v in efsr_map.items()}
+                ls["efsr"] = ef_dict
+                for target_map in (self.efsr_vars, self.upd_efsr_vars):
+                    for k, val in ef_dict.items():
+                        if k in target_map and target_map[k].get().strip() != val:
+                            target_map[k].set(val)
+            if month is not None and month.strip():
+                ls["month"] = month.strip()
+                for v in (self.upd_mo_var, self.lv_mo_var):
+                    if v.get().strip() != ls["month"]:
+                        v.set(str(ls["month"]))
+            if year is not None and year.strip():
+                ls["year"] = year.strip()
+                for v in (self.upd_yr_var, self.lv_yr_var, self.co_yr_var):
+                    if v.get().strip() != ls["year"]:
+                        v.set(str(ls["year"]))
+            self.policy.last_session = ls
+            save_config(self.policy)
+        finally:
+            self._syncing_session = False
+
+    def _restore_last_session(self) -> None:
+        ls = self.policy.last_session if isinstance(self.policy.last_session, dict) else {}
+        if not ls:
+            return
+        self._syncing_session = True
+        try:
+            fj = str(ls.get("form_j_path") or "").strip()
+            if fj:
+                self.gen_src_var.set(fj)
+                self.upd_src_var.set(fj)
+            fin = str(ls.get("finalised_path") or "").strip()
+            if fin:
+                self.upd_fin_var.set(fin)
+                self.lv_file_var.set(fin)
+                self.mst_sheet_var.set(fin)
+                self.mail_sheet_var.set(fin)
+                self.co_fin_var.set(fin)
+                if os.path.exists(fin):
+                    self._load_upd_employees(silent=True)
+                    try:
+                        self.sheet_employees = load_sheet_employees_multi(fin)
+                        self._filter_lv_employees()
+                    except Exception:
+                        pass
+            ef = ls.get("efsr")
+            if isinstance(ef, dict):
+                for target_map in (self.efsr_vars, self.upd_efsr_vars):
+                    for k, val in ef.items():
+                        if k in target_map and str(val or "").strip():
+                            target_map[k].set(str(val).strip())
+            mo = str(ls.get("month") or "").strip()
+            yr = str(ls.get("year") or "").strip()
+            if mo.isdigit():
+                self.upd_mo_var.set(mo)
+                self.lv_mo_var.set(mo)
+            if yr.isdigit():
+                self.upd_yr_var.set(yr)
+                self.lv_yr_var.set(yr)
+                self.co_yr_var.set(yr)
+        finally:
+            self._syncing_session = False
+
+    def _rollback_sheet(self, path_var: tk.StringVar, after_cb=None) -> None:
+        fin = path_var.get().strip()
+        if not fin or not os.path.exists(fin):
+            messagebox.showwarning("Missing File", "Select a valid Finalised Attendance file first.")
+            return
+        fin_p = Path(fin)
+        bak_p = fin_p.with_name(f"{fin_p.stem}_backup{fin_p.suffix}")
+        if not bak_p.exists():
+            messagebox.showwarning("No Backup Found", f"Backup file not found:\n{bak_p}")
+            return
+        if not messagebox.askyesno(
+            "Confirm Rollback Last Update",
+            f"Restore:\n{fin_p.name}\n\nfrom backup:\n{bak_p.name}?\n\nThis will undo the last update saved to {fin_p.name}.",
+        ):
+            return
+        try:
+            res = rollback_finalised_backup(fin, log_cb=self._log)
+            if after_cb:
+                after_cb()
+            messagebox.showinfo(
+                "Rollback Complete",
+                f"Restored:\n{res['restored_path']}\n\nfrom:\n{res['backup_path']}",
+            )
+        except Exception as exc:
+            self._log(f"ERROR: {exc}")
+            messagebox.showerror("Rollback Error", str(exc))
 
     def _stats_text(self) -> str:
         total_mst = len(merged_master(self.policy))
@@ -465,6 +593,7 @@ class AttendanceApp(tk.Tk):
             vmap[key].set(path)
             if key == "attendance" and on_att:
                 on_att(path)
+            self._sync_last_session(efsr_map=vmap)
 
     def _auto_detect_efsr_folder(
         self,
@@ -494,6 +623,8 @@ class AttendanceApp(tk.Tk):
             att_p = vmap["attendance"].get().strip()
             if att_p:
                 on_att(att_p)
+        if matched:
+            self._sync_last_session(efsr_map=vmap)
         self._log(f"EFSR auto-detect matched {matched} file(s) from {folder}")
 
     def _pick_gen_src(self) -> None:
@@ -506,6 +637,7 @@ class AttendanceApp(tk.Tk):
             if not self.gen_out_var.get():
                 p = Path(path)
                 self.gen_out_var.set(str(p.with_name(f"Attendance_{p.stem}.xlsx")))
+            self._sync_last_session(form_j=path)
 
     def _pick_gen_out(self) -> None:
         path = filedialog.asksaveasfilename(
@@ -571,6 +703,7 @@ class AttendanceApp(tk.Tk):
                 )
                 self.after(0, lambda: self.open_file_btn.configure(state="normal"))
                 self.after(0, lambda: self.open_dir_btn.configure(state="normal"))
+                self.after(0, lambda: self._sync_last_session(form_j=src, finalised=str(res["out_path"]), efsr_map=self.efsr_vars))
                 self.after(0, lambda: messagebox.showinfo("Success", msg))
             except Exception as exc:
                 self._log(f"ERROR: {exc}")
@@ -711,6 +844,10 @@ class AttendanceApp(tk.Tk):
         btn_frm.grid(row=6, column=0, columnspan=3, sticky="w", pady=(8, 0))
         self.upd_btn = ttk.Button(btn_frm, text="Update Finalised File", style="Primary.TButton", command=self._run_update)
         self.upd_btn.pack(side="left")
+        ttk.Button(
+            btn_frm, text="Rollback Last Update", style="Secondary.TButton",
+            command=lambda: self._rollback_sheet(self.upd_fin_var, lambda: self._load_upd_employees(silent=True)),
+        ).pack(side="left", padx=(8, 0))
 
     def _pick_upd_src(self) -> None:
         path = filedialog.askopenfilename(
@@ -719,6 +856,7 @@ class AttendanceApp(tk.Tk):
         )
         if path:
             self.upd_src_var.set(path)
+            self._sync_last_session(form_j=path)
 
     def _pick_upd_fin(self) -> None:
         path = filedialog.askopenfilename(
@@ -727,7 +865,7 @@ class AttendanceApp(tk.Tk):
         )
         if path:
             self.upd_fin_var.set(path)
-            self._load_upd_employees(silent=True)
+            self._sync_last_session(finalised=path)
 
     def _load_upd_employees(self, silent: bool = False) -> None:
         path = self.upd_fin_var.get().strip()
@@ -866,6 +1004,10 @@ class AttendanceApp(tk.Tk):
                     f"Type mismatches synced from Master: {res.get('type_updated', 0)}\n"
                     f"Backup: {res['backup_path']}"
                 )
+                self.after(0, lambda: self._sync_last_session(
+                    form_j=src, finalised=fin, efsr_map=self.upd_efsr_vars,
+                    month=str(mo), year=str(yr),
+                ))
                 self.after(0, lambda: messagebox.showinfo("Update Complete", msg))
             except Exception as exc:
                 self._log(f"ERROR: {exc}")
@@ -1745,6 +1887,10 @@ class AttendanceApp(tk.Tk):
             command=self._run_bulk_leave_upload,
         )
         self.lv_bulk_btn.pack(side="left")
+        ttk.Button(
+            bulk_lv_btns, text="Rollback Last Update", style="Secondary.TButton",
+            command=lambda: self._rollback_sheet(self.lv_file_var, self._load_lv_employees),
+        ).pack(side="left", padx=(8, 0))
 
     def _on_lv_status_change(self, _evt=None) -> None:
         st = self.lv_status_var.get()
@@ -1762,7 +1908,7 @@ class AttendanceApp(tk.Tk):
         )
         if path:
             self.lv_file_var.set(path)
-            self._load_lv_employees()
+            self._sync_last_session(finalised=path)
 
     def _load_lv_employees(self) -> None:
         path = self.lv_file_var.get().strip()
@@ -2044,6 +2190,10 @@ class AttendanceApp(tk.Tk):
         ttk.Button(bot, text="Browse...", style="Secondary.TButton", command=self._pick_mst_sheet).grid(row=0, column=2, padx=(0, 6))
         ttk.Button(bot, text="Mark Selected LEFT", style="Danger.TButton", command=self._run_mark_left).grid(row=0, column=3, padx=3)
         ttk.Button(bot, text="Undo Custom LEFT", style="Secondary.TButton", command=self._run_undo_left).grid(row=0, column=4, padx=3)
+        ttk.Button(
+            bot, text="Rollback Sheet", style="Secondary.TButton",
+            command=lambda: self._rollback_sheet(self.mst_sheet_var, self._refresh_master_tree),
+        ).grid(row=0, column=5, padx=3)
 
         bulk_frm = ttk.Frame(wrap, style="Card.TFrame")
         bulk_frm.pack(fill="x", pady=(8, 0))
@@ -2450,6 +2600,7 @@ class AttendanceApp(tk.Tk):
         )
         if path:
             self.mst_sheet_var.set(path)
+            self._sync_last_session(finalised=path)
 
     def _schedule_mst_filter(self) -> None:
         if self._mst_search_after is not None:
@@ -2833,6 +2984,7 @@ class AttendanceApp(tk.Tk):
         )
         if path:
             self.mail_sheet_var.set(path)
+            self._sync_last_session(finalised=path)
 
     def _import_registers_to_db(self) -> None:
         paths = filedialog.askopenfilenames(
@@ -3950,6 +4102,10 @@ class AttendanceApp(tk.Tk):
             btn_row, text="Delete Checked", style="Danger.TButton", command=self._delete_selected_comp_offs,
         ).pack(side="left", padx=8)
         ttk.Button(
+            btn_row, text="Rollback Sheet", style="Secondary.TButton",
+            command=lambda: self._rollback_sheet(self.co_fin_var, self._refresh_co_tree),
+        ).pack(side="left", padx=(0, 8))
+        ttk.Button(
             btn_row, text="Download All Records & Summary (.xlsx)", style="Primary.TButton",
             command=self._download_co_report,
         ).pack(side="right")
@@ -3974,6 +4130,7 @@ class AttendanceApp(tk.Tk):
         )
         if path:
             self.co_fin_var.set(path)
+            self._sync_last_session(finalised=path)
 
     def _refresh_co_tree(self) -> None:
         mo, yr = self._co_month_year_filter()
