@@ -1050,7 +1050,7 @@ def _write_attendance_sheet(
         if max_day >= 1:
             apply_sandwich_to_row(
                 ws, out_row, first_day_col, first_day_col + max_day - 1,
-                yr, mo, ph_set, fills=fills, policy=policy,
+                yr, mo, ph_set, fills=fills, policy=policy, log_changes=False,
             )
 
         _write_summary_formulas(ws, out_row, first_day_col, last_day_col, col_sum, has_efsr=has_efsr)
@@ -1897,6 +1897,7 @@ def apply_sandwich_to_row(
     ph_set: set[str],
     fills: dict[str, PatternFill] | None = None,
     policy: PolicyConfig | None = None,
+    log_changes: bool = True,
 ) -> None:
     """Re-evaluate Sandwich policy (L / WFH / A across WO / PH) for one row."""
     emp_code = _cell_text(ws, r, 2).strip()
@@ -1945,12 +1946,21 @@ def apply_sandwich_to_row(
                     result_val = "A"
 
             if result_val:
+                old_sw = _cell_text(ws, r, c).strip().upper()
                 comments_map = {
                     "L": "EFSR Approved Leave (Sandwich policy)",
                     "WFH": "Mail Received with Approval (Sandwich policy)",
                     "A": "Absent (Sandwich policy)",
                 }
                 _apply_status_cell(cel, result_val, comments_map[result_val], paint=True, fills=fills)
+                if log_changes and old_sw != result_val and getattr(ws, "parent", None) is not None:
+                    emp_id_sw = _cell_text(ws, r, 2).strip()
+                    emp_nm_sw = _cell_text(ws, r, 4).strip() or _cell_text(ws, r, 5).strip() or emp_id_sw
+                    dt_sw = dt_cur.strftime("%d-%b-%Y")
+                    _log_sheet_change(
+                        ws.parent, "Sandwich Policy", emp_id_sw, emp_nm_sw,
+                        f"{dt_sw}: {old_sw or '(Blank)'} -> {result_val} | {comments_map[result_val]}",
+                    )
 
 
 def load_sheet_employees_multi(sheet_path: str) -> list[tuple[str, int, str, str, str, str]]:
@@ -2039,10 +2049,16 @@ def apply_leave_or_override(
         for d in days:
             c = (fdc - 1) + d
             if c <= col_sum - 1:
-                _apply_status_cell(ws.cell(row=r, column=c), status, comment, paint=True, fills=fills)
+                cel = ws.cell(row=r, column=c)
+                old_st = _cell_text(ws, r, c).strip().upper()
+                _apply_status_cell(cel, status, comment, paint=True, fills=fills)
                 updated_cells += 1
+                dt_s = dt_mod.date(yr, mo, d).strftime("%d-%b-%Y")
+                _log_sheet_change(
+                    wb, f"Leave / Override ({status})", emp_id, name,
+                    f"{dt_s}: {old_st or '(Blank)'} -> {status}" + (f" | {comment}" if comment else ""),
+                )
         apply_sandwich_to_row(ws, r, fdc, col_sum - 1, yr, mo, ph_set, fills=fills, policy=policy)
-        _log_sheet_change(wb, status, emp_id, name, f"{comment or status} on {day_list_str}")
 
     wb.save(sheet_path)
     try:
@@ -2874,15 +2890,20 @@ def process_bulk_leave_file(
 
         ws, col_sum, target_r = id_to_target[k]
         fdc = _first_day_col(ws)
+        emp_name = _cell_text(ws, target_r, 4).strip() or _cell_text(ws, target_r, 5).strip()
         for d in days:
             c = (fdc - 1) + d
             if c <= col_sum - 1:
+                old_st = _cell_text(ws, target_r, c).strip().upper()
                 _apply_status_cell(ws.cell(row=target_r, column=c), status, cmt, paint=True, fills=fills)
                 updated_cells += 1
+                dt_s = dt_mod.date(yr, mo, d).strftime("%d-%b-%Y")
+                _log_sheet_change(
+                    wb, f"Bulk Leave ({status})", emp_id, emp_name,
+                    f"{dt_s}: {old_st or '(Blank)'} -> {status}" + (f" | {cmt}" if cmt else ""),
+                )
 
         touched_rows[(ws.title, target_r)] = (ws, col_sum, yr, mo)
-        emp_name = _cell_text(ws, target_r, 4).strip() or _cell_text(ws, target_r, 5).strip()
-        _log_sheet_change(wb, status, emp_id, emp_name, f"Bulk: {cmt or status} on {days_s}")
 
     for (_, target_r), (ws, col_sum, yr, mo) in touched_rows.items():
         apply_sandwich_to_row(ws, target_r, _first_day_col(ws), col_sum - 1, yr, mo, ph_set, fills=fills, policy=policy)
@@ -3677,6 +3698,11 @@ def auto_utilise_comp_offs(
                 prev_cmt = cel.comment.text.strip() if cel.comment and cel.comment.text else ""
                 full_cmt = f"{cmt}\n{prev_cmt}" if prev_cmt else cmt
                 _apply_status_cell(cel, new_st, full_cmt, paint=True, fills=fills)
+                emp_name_co = _cell_text(ws, r, 4).strip() or _cell_text(ws, r, 5).strip() or (mrec[0] if mrec else raw_id)
+                _log_sheet_change(
+                    wb, f"Comp-OFF ({new_st})", raw_id, emp_name_co,
+                    f"{dt_cur.strftime('%d-%b-%Y')}: {cur_st} -> {new_st} | {cmt}",
+                )
                 cells_updated += 1
                 qty_consumed = round(qty_consumed + total_taken, 2)
                 emp_touched = True

@@ -883,6 +883,9 @@ class TestCompOffRegister(unittest.TestCase):
             self.assertIn("Comp-Off utilised", wb_chk["IAM"].cell(row=6, column=9).comment.text)
             self.assertEqual(wb_chk["IAM"].cell(row=6, column=10).value, "COHD")
             self.assertEqual(wb_chk["KIAM"].cell(row=6, column=9).value, "CO")
+            self.assertIn("Change Log", wb_chk.sheetnames)
+            cl_co = list(wb_chk["Change Log"].iter_rows(min_row=2, values_only=True))
+            self.assertTrue(any("Comp-OFF" in str(r[2]) and str(r[3]) == "1062" for r in cl_co))
 
             # Verify 1062's Aug 1 grant is Expired (untouched), Nov 10 grant is Used (1.5 consumed)
             rows_1062 = list_comp_offs(emp_id="1062", ref_date="2026-12-05", db_file=db_tmp)
