@@ -1982,7 +1982,7 @@ class AttendanceApp(tk.Tk):
                 messagebox.showerror("Error", str(exc), parent=dlg)
 
         btns = ttk.Frame(frm, style="Card.TFrame")
-        btns.grid(row=8, column=0, columnspan=2, pady=(14, 4))
+        btns.grid(row=11, column=0, columnspan=2, pady=(14, 4))
         ttk.Button(btns, text="Add Employee", style="Primary.TButton", command=on_save).pack(side="left", padx=6)
         ttk.Button(btns, text="Cancel", style="Secondary.TButton", command=dlg.destroy).pack(side="left", padx=6)
 
@@ -2113,7 +2113,7 @@ class AttendanceApp(tk.Tk):
                 messagebox.showerror("Error", str(exc), parent=dlg)
 
         btns = ttk.Frame(frm, style="Card.TFrame")
-        btns.grid(row=8, column=0, columnspan=2, pady=(14, 4))
+        btns.grid(row=11, column=0, columnspan=2, pady=(14, 4))
         ttk.Button(btns, text="Save Changes", style="Primary.TButton", command=on_save).pack(side="left", padx=6)
         ttk.Button(btns, text="Cancel", style="Secondary.TButton", command=dlg.destroy).pack(side="left", padx=6)
 
@@ -2133,8 +2133,11 @@ class AttendanceApp(tk.Tk):
         self._setup_modal_dialog(dlg)
 
         v_dept = tk.StringVar()
+        v_region = tk.StringVar()
+        v_base = tk.StringVar()
         v_comp = tk.StringVar(value="(Keep Existing)")
         v_type = tk.StringVar(value="(Keep Existing)")
+        v_co = tk.StringVar(value="(Keep Existing)")
         v_email = tk.StringVar()
         sheet_path = self.mst_sheet_var.get().strip()
         v_upd_sheet = tk.BooleanVar(value=bool(sheet_path))
@@ -2149,26 +2152,37 @@ class AttendanceApp(tk.Tk):
             style="Muted.TLabel",
         ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
 
-        ttk.Label(frm, text="Department:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=5)
-        ttk.Entry(frm, textvariable=v_dept).grid(row=1, column=1, sticky="ew", padx=8, pady=5)
+        ttk.Label(frm, text="Department:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=v_dept).grid(row=1, column=1, sticky="ew", padx=8, pady=4)
 
-        ttk.Label(frm, text="Company:", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=5)
+        ttk.Label(frm, text="Region:", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=v_region).grid(row=2, column=1, sticky="ew", padx=8, pady=4)
+
+        ttk.Label(frm, text="Base Location:", style="Card.TLabel").grid(row=3, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=v_base).grid(row=3, column=1, sticky="ew", padx=8, pady=4)
+
+        ttk.Label(frm, text="Company:", style="Card.TLabel").grid(row=4, column=0, sticky="w", pady=4)
         ttk.Combobox(frm, textvariable=v_comp, values=["(Keep Existing)", "IESG", "IAM", "KIAM"], state="readonly").grid(
-            row=2, column=1, sticky="w", padx=8, pady=5
+            row=4, column=1, sticky="w", padx=8, pady=4
         )
 
-        ttk.Label(frm, text="Type:", style="Card.TLabel").grid(row=3, column=0, sticky="w", pady=5)
+        ttk.Label(frm, text="Type:", style="Card.TLabel").grid(row=5, column=0, sticky="w", pady=4)
         ttk.Combobox(frm, textvariable=v_type, values=["(Keep Existing)", "ESSL", "EFSR", "ESSL+EFSR", "CMS", "RCP"], state="readonly").grid(
-            row=3, column=1, sticky="w", padx=8, pady=5
+            row=5, column=1, sticky="w", padx=8, pady=4
         )
 
-        ttk.Label(frm, text="E-mail or @domain:", style="Card.TLabel").grid(row=4, column=0, sticky="w", pady=5)
-        ttk.Entry(frm, textvariable=v_email).grid(row=4, column=1, sticky="ew", padx=8, pady=5)
+        ttk.Label(frm, text="CO Applicable:", style="Card.TLabel").grid(row=6, column=0, sticky="w", pady=4)
+        ttk.Combobox(frm, textvariable=v_co, values=["(Keep Existing)", "Yes", "No"], state="readonly").grid(
+            row=6, column=1, sticky="w", padx=8, pady=4
+        )
+
+        ttk.Label(frm, text="E-mail or @domain:", style="Card.TLabel").grid(row=7, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=v_email).grid(row=7, column=1, sticky="ew", padx=8, pady=4)
         ttk.Label(
             frm,
             text="Tip: Enter '@company.com' to auto-set first.last@company.com, or a specific email.",
             style="Muted.TLabel",
-        ).grid(row=5, column=1, sticky="w", padx=8, pady=(0, 6))
+        ).grid(row=8, column=1, sticky="w", padx=8, pady=(0, 6))
 
         chk = ttk.Checkbutton(
             frm,
@@ -2177,14 +2191,17 @@ class AttendanceApp(tk.Tk):
             style="Card.TCheckbutton",
             state="normal" if sheet_path else "disabled",
         )
-        chk.grid(row=6, column=0, columnspan=2, sticky="w", pady=(6, 6))
+        chk.grid(row=9, column=0, columnspan=2, sticky="w", pady=(6, 6))
 
         def on_apply() -> None:
             new_dept = v_dept.get().strip()
+            new_reg = v_region.get().strip()
+            new_base = v_base.get().strip()
             new_comp = "" if v_comp.get() == "(Keep Existing)" else v_comp.get().strip()
             new_type = "" if v_type.get() == "(Keep Existing)" else v_type.get().strip()
+            new_co = "" if v_co.get() == "(Keep Existing)" else v_co.get().strip()
             new_email = v_email.get().strip()
-            if not any((new_dept, new_comp, new_type, new_email)):
+            if not any((new_dept, new_reg, new_base, new_comp, new_type, new_co, new_email)):
                 messagebox.showwarning("Nothing to Update", "Specify at least one field to update.", parent=dlg)
                 return
 
@@ -2195,14 +2212,18 @@ class AttendanceApp(tk.Tk):
                 rec = mst.get(nid)
                 if not rec:
                     continue
-                cur_mis, cur_dept, cur_essl, cur_raw, cur_type, cur_comp = rec
+                cur_mis, cur_dept, cur_essl, cur_raw, cur_type, cur_comp, cur_reg, cur_base, cur_co = rec
                 fin_dept = new_dept or cur_dept
+                fin_reg = new_reg or cur_reg
+                fin_base = new_base or cur_base
                 fin_comp = new_comp or cur_comp
                 fin_type = new_type or cur_type
-                if new_dept or new_comp or new_type:
+                fin_co = new_co or cur_co
+                if any((new_dept, new_reg, new_base, new_comp, new_type, new_co)):
                     update_employee_details(
                         cur_raw, cur_mis, fin_dept, cur_essl, fin_comp, fin_type,
                         self.policy, sheet_path=target_sheet, log_cb=None,
+                        region=fin_reg, base_location=fin_base, co_applicable=fin_co,
                     )
                 if new_email:
                     if new_email.startswith("@"):
@@ -2221,7 +2242,7 @@ class AttendanceApp(tk.Tk):
             dlg.destroy()
 
         btns = ttk.Frame(frm, style="Card.TFrame")
-        btns.grid(row=7, column=0, columnspan=2, pady=(12, 4))
+        btns.grid(row=10, column=0, columnspan=2, pady=(12, 4))
         ttk.Button(btns, text=f"Update {len(checked_nids)} Employee(s)", style="Primary.TButton", command=on_apply).pack(side="left", padx=6)
         ttk.Button(btns, text="Cancel", style="Secondary.TButton", command=dlg.destroy).pack(side="left", padx=6)
 
