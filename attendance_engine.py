@@ -988,8 +988,7 @@ def _write_attendance_sheet(
                         st, ef_note, c_fill, late_used, is_out, ex_d = _evaluate_efsr_day_with_policy(
                             emp_code, dt_cur, efsr_emp, late_used, policy, ph_set, master_map, dept_rules_map,
                         )
-                        if ef_note:
-                            note = ef_note
+                        note = ef_note
                         if is_out:
                             outstation_days += 1
                         extra_days_total += ex_d
@@ -1365,10 +1364,12 @@ def update_finalised_attendance(
     till_current_date: bool = True,
     as_of_date: dt_mod.date | None = None,
     target_emp_ids: set[str] | list[str] | None = None,
+    overwrite_existing: bool = False,
 ) -> dict[str, object]:
     """Update a finalised .xlsx/.xlsm attendance sheet for day range [lo..hi] from Form J and/or EFSR.
 
     When target_emp_ids is provided (non-empty), only matching employee IDs are updated.
+    When overwrite_existing is True (or an employee's Type was just synced from Master), existing cells in [lo..hi] are re-evaluated.
     """
     def log(msg: str) -> None:
         if log_cb:
@@ -1444,15 +1445,20 @@ def update_finalised_attendance(
             raise ValueError("Could not find day header row in the finalised sheet.")
 
         row_map: dict[str, tuple[object, int, dict[int, int]]] = {}
+        type_col_map: dict[int, int] = {}
         dup_keys: set[str] = set()
         for ws_fin, f_hdr, f_day in fin_sheets:
             f_code = 2
+            f_type: int | None = None
             for r_chk in range(max(1, f_hdr - 1), f_hdr + 2):
                 for c_chk in range(1, 13):
                     txt = _cell_text(ws_fin, r_chk, c_chk).strip().lower()
                     if txt == "id" or "code" in txt or ("emp" in txt and "id" in txt):
                         f_code = c_chk
-                        break
+                    elif txt == "type":
+                        f_type = c_chk
+            if f_type is not None:
+                type_col_map[id(ws_fin)] = f_type
 
             for r in range(f_hdr + 1, ws_fin.max_row + 1):
                 k = key_id(_cell_text(ws_fin, r, f_code))
@@ -1470,8 +1476,39 @@ def update_finalised_attendance(
         skipped_existing = 0
         left_skipped = 0
         dup_skipped = 0
+        type_updated = 0
+        type_changed_ids: set[str] = set()
         fj_punched_days: dict[str, set[int]] = {}
         fj_filled_absent: dict[str, set[int]] = {}
+
+        # Sync Type column in finalised workbook from Database Master if mismatched
+        for k, (ws_fin, f_row, _f_day) in row_map.items():
+            if k in dup_keys:
+                continue
+            t_col = type_col_map.get(id(ws_fin))
+            if t_col is None:
+                continue
+            emp_code = _cell_text(ws_fin, f_row, 2).strip() or k
+            nid = norm_id(emp_code)
+            if nid in excl_set or is_left_id(emp_code, policy):
+                continue
+            if target_set is not None and nid not in target_set:
+                continue
+            rec = master_map.get(nid)
+            if not rec:
+                continue
+            master_type = (rec[4] or "").strip()
+            sheet_type = _cell_text(ws_fin, f_row, t_col).strip()
+            if master_type and sheet_type.upper() != master_type.upper():
+                ws_fin.cell(row=f_row, column=t_col, value=master_type)
+                type_updated += 1
+                type_changed_ids.add(nid)
+                emp_nm = _cell_text(ws_fin, f_row, 4).strip() or rec[0] or emp_code
+                _log_sheet_change(
+                    wb_fin, "Update Finalised (Master Sync)", emp_code, emp_nm,
+                    f"Type mismatch corrected: {sheet_type or '(Blank)'} -> {master_type}",
+                )
+                log(f"Synced Type for {emp_code} ({emp_nm}): {sheet_type or '(Blank)'} -> {master_type}")
 
         for src, hdr_row, name_col, s_day_col, s_max_day in parsed_sheets:
             for r in range(hdr_row + 1, src.max_row + 1):
@@ -1545,18 +1582,21 @@ def update_finalised_attendance(
                             )
                         else:
                             off_kept += 1
-                    elif ex_val == "":
+                    elif ex_val == "" or overwrite_existing or (nid in type_changed_ids and ex_val not in ("L", "WFH", "CO", "LWP", "L_NA", "LR")):
                         st = st_a.get(d, "")
                         if st:
                             n_txt = note_a.get(d, "")
-                            _apply_status_cell(cel, st, n_txt, paint=True, fills=fills)
-                            filled_blank += 1
-                            dt_s = dt_mod.date(yr, mo, d).strftime("%d-%b-%Y")
-                            emp_nm = _cell_text(ws_fin, f_row, 4).strip() or code
-                            _log_sheet_change(
-                                wb_fin, "Update Finalised (Form J)", code, emp_nm,
-                                f"{dt_s}: (Blank) -> {st}" + (f" | {n_txt}" if n_txt else ""),
-                            )
+                            old_note = cel.comment.text if cel.comment else ""
+                            if ex_val != st or old_note != n_txt:
+                                _apply_status_cell(cel, st, n_txt, paint=True, fills=fills)
+                                filled_blank += 1
+                                dt_s = dt_mod.date(yr, mo, d).strftime("%d-%b-%Y")
+                                emp_nm = _cell_text(ws_fin, f_row, 4).strip() or code
+                                old_disp = ex_val if ex_val else "(Blank)"
+                                _log_sheet_change(
+                                    wb_fin, "Update Finalised (Form J)", code, emp_nm,
+                                    f"{dt_s}: {old_disp} -> {st}" + (f" | {n_txt}" if n_txt else ""),
+                                )
                             if st == "A" and d not in fj_punched_days[k]:
                                 fj_filled_absent.setdefault(k, set()).add(d)
                     else:
@@ -1633,7 +1673,7 @@ def update_finalised_attendance(
                     new_note = ef_note_map.get(d, "")
                     new_fill = ef_fill_map.get(d)
 
-                    if ex_val == "" or d in fj_abs_set or (ex_val in ("WO", "PH") and new_st in ("PW", "HW")) or new_st in ("L", "L_NA"):
+                    if ex_val == "" or overwrite_existing or (nid in type_changed_ids and ex_val not in ("L", "WFH", "CO", "LWP", "L_NA", "LR")) or d in fj_abs_set or (ex_val in ("WO", "PH") and new_st in ("PW", "HW")) or new_st in ("L", "L_NA"):
                         if ex_val == new_st and _cell_text(ws_fin, f_row, col_idx).strip():
                             continue
                         _apply_status_cell(cel, new_st, new_note, paint=True, fills=fills, custom_fill=new_fill)
@@ -1697,6 +1737,7 @@ def update_finalised_attendance(
             "skipped_existing": skipped_existing,
             "left_skipped": left_skipped,
             "dup_skipped": dup_skipped,
+            "type_updated": type_updated,
             "backup_path": backup_path,
         }
     finally:

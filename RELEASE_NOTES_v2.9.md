@@ -22,9 +22,18 @@ AttendanceGen is a standalone Windows desktop application (`AttendanceGen_2.9.ex
   - **`Select Pending CO Dates...`** (`scan_pending_comp_off_targets`): scans Finalised Attendance and lists all employees with Pending CO and their eligible non-sandwich dates with checkboxes for single/multi-date selection before applying.
 - **CO Applicability & Sandwich Exclusion** (`auto_utilise_comp_offs` in [attendance_engine.py](file:///c:/Users/SmartiAM/Attendance/attendance_engine.py)):
   - CO applies **only** to **`L`**, **`A`**, **`HD`**, **`WFH`**, and **`LWP`** cells, and **never** overwrites **Sandwich `WO`/`PH`** days.
-- **Master `Base Location`, `Type`, & `CO Applicable` Checkbox**:
-  - Added **`Base Location`**, **`Type`** (`ESSL`, `EFSR`, `ESSL+EFSR`, `CMS`, `RCP`), and **`CO Applicable`** checkbox (`Yes`/`No`) to Add/Edit Employee dialogs, Master table, `master_employees` SQLite table, and Bulk Employee Template/Upload (`Bulk_Employees`).
+- **Master `Base Location`, `Type`, `Scheme`, & `CO Applicable` Checkbox**:
+  - Added **`Base Location`**, **`Type`** (`ESSL`, `EFSR`, `ESSL+EFSR` — `CMS` and `RCP` removed), **`Scheme`** (`CMYKPY` active), and **`CO Applicable`** checkbox (`Yes`/`No`) to Add/Edit/Bulk Edit Employee dialogs, Master table, `master_employees` & `attendance_records` SQLite tables, Bulk Employee Template/Upload (`Bulk_Employees`), and Master Export.
+  - Added searchable **`Scheme`** column across all GUI tabs (**Tab 4**, **Tab 5**, **Tab 6**, **Tab 7**, **Tab 8**) and column `9` (`I`) in generated/updated attendance Excel sheets (day columns now start at column `10` / `J`).
   - Entering **`Yes`** in `CO Applicable` during bulk upload automatically marks the employee's `CO Applicable` checkbox.
+- **`2. Update Finalised` Enhancements** ([app.py](file:///c:/Users/SmartiAM/Attendance/app.py), [attendance_engine.py](file:///c:/Users/SmartiAM/Attendance/attendance_engine.py)):
+  - **Searchable Single/Multi-Employee Filter**: Search by Name, ID, Department, Company, or Scheme and check 1+ employees (`target_emp_ids`) to update only selected rows (leave unchecked to update all).
+  - **Master `Type` Mismatch Sync**: Automatically detects `Type` mismatches between the finalised Excel sheet and Database Master (`merged_master`), updates the sheet's `Type` cell, logs `Type mismatch corrected: <Old> -> <New>` to `Change Log`, and automatically re-evaluates non-leave cells (`A`, `P`, `LM`, `EG`, `HD`, etc.) while protecting manual overrides (`L`, `WFH`, `CO`, `LWP`, `L_NA`, `LR`).
+  - **`Overwrite existing cells`** checkbox (unchecked by default) to force re-evaluation of existing cells in the selected date range when needed.
+  - **Record-Wise `Change Log` Audit**: Every cell updated by Form J, EFSR, or Master Sync during `Update Finalised` is logged record-wise in the **`Change Log`** worksheet (`Date / Time`, `User`, `Action`, `Emp ID`, `Name`, `Details`).
+- **EFSR Name Matching & Hybrid Comment Fix** ([efsr_engine.py](file:///c:/Users/SmartiAM/Attendance/efsr_engine.py), [attendance_engine.py](file:///c:/Users/SmartiAM/Attendance/attendance_engine.py)):
+  - Added unambiguous **First + Last** name fallback matching (`_first_last_key` in `_build_master_name_map` and `EFSRDataset.get_emp`) so EFSR names omitting middle names (e.g. `Salman Mulla` $\leftrightarrow$ `Salman Abu Mulla`) link accurately to Master IDs.
+  - Cleared stale Form J comments when EFSR replaces a day's status in `generate_attendance`.
 - **Version-Switch Data Preservation** ([config_store.py](file:///c:/Users/SmartiAM/Attendance/config_store.py), [attendance_db.py](file:///c:/Users/SmartiAM/Attendance/attendance_db.py)):
   - Shared `%APPDATA%\AttenGen\config.json` and `attendance.db` with legacy local fallback (`%LOCALAPPDATA%\AttenGen\` and `.exe` directory).
   - One-time pre-version backups in `%APPDATA%\AttenGen\backups\` (`config_pre_v2.9.json`, `attendance_pre_v2.9.db`).

@@ -398,13 +398,15 @@ class TestAttendanceEngine(unittest.TestCase):
             )
             self.assertEqual(lv_multi["updated_cells"], 2)
 
-            # Multi-sheet update_finalised_attendance on 3-sheet workbook (single-employee filter first)
+            # Multi-sheet update_finalised_attendance on 3-sheet workbook (single-employee filter + Type mismatch sync)
             wb_all_edit = openpyxl.load_workbook(all_out)
             for sh_nm, eid_t in (("KIAM", "1374"), ("IESG", "10002")):
                 ws_t = wb_all_edit[sh_nm]
                 for rr in range(6, ws_t.max_row + 1):
                     if str(ws_t.cell(row=rr, column=2).value) == eid_t:
                         ws_t.cell(row=rr, column=11, value="")
+                        if eid_t == "1374":
+                            ws_t.cell(row=rr, column=7, value="EFSR")  # mismatch vs Master 'ESSL'
                         break
             wb_all_edit.save(all_out)
             upd_one = update_finalised_attendance(
@@ -412,9 +414,15 @@ class TestAttendanceEngine(unittest.TestCase):
             )
             self.assertEqual(upd_one["updated"], 1)
             self.assertEqual(upd_one["filled_blank"], 1)
+            self.assertEqual(upd_one["type_updated"], 1)
             wb_cl = openpyxl.load_workbook(all_out, data_only=True)
             self.assertIn("Change Log", wb_cl.sheetnames)
-            self.assertTrue(any(str(r[3]) == "1374" and "Update Finalised" in str(r[2]) for r in wb_cl["Change Log"].iter_rows(min_row=2, values_only=True)))
+            cl_rows = list(wb_cl["Change Log"].iter_rows(min_row=2, values_only=True))
+            self.assertTrue(any(str(r[3]) == "1374" and "Update Finalised" in str(r[2]) for r in cl_rows))
+            self.assertTrue(any(str(r[3]) == "1374" and "Type mismatch corrected" in str(r[5]) for r in cl_rows))
+            kiam_ws = wb_cl["KIAM"]
+            r_1374 = next(rr for rr in range(6, kiam_ws.max_row + 1) if str(kiam_ws.cell(row=rr, column=2).value) == "1374")
+            self.assertEqual(kiam_ws.cell(row=r_1374, column=7).value, "ESSL")
             wb_cl.close()
             upd_all = update_finalised_attendance(str(fj_path), str(all_out), 1, 5, self.policy)
             self.assertGreaterEqual(upd_all["filled_blank"], 1)

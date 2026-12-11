@@ -600,6 +600,7 @@ class AttendanceApp(tk.Tk):
         self.upd_lo_var = tk.StringVar(value="1")
         self.upd_hi_var = tk.StringVar(value="31")
         self.upd_till_today_var = tk.BooleanVar(value=True)
+        self.upd_overwrite_var = tk.BooleanVar(value=False)
         self.upd_efsr_vars: dict[str, tk.StringVar] = {
             "attendance": tk.StringVar(),
             "checkin": tk.StringVar(),
@@ -640,6 +641,9 @@ class AttendanceApp(tk.Tk):
         ttk.Checkbutton(
             rng_frm, text="Calculate till current date", variable=self.upd_till_today_var,
         ).pack(side="left", padx=(14, 0))
+        ttk.Checkbutton(
+            rng_frm, text="Overwrite existing cells", variable=self.upd_overwrite_var,
+        ).pack(side="left", padx=(12, 0))
 
         self._build_efsr_picker_box(card, self.upd_efsr_vars, row=4)
 
@@ -819,6 +823,7 @@ class AttendanceApp(tk.Tk):
         src = self.upd_src_var.get().strip()
         fin = self.upd_fin_var.get().strip()
         till_today = bool(self.upd_till_today_var.get())
+        overwrite_ex = bool(self.upd_overwrite_var.get())
         efsr_paths = {k: v.get().strip() for k, v in self.upd_efsr_vars.items() if v.get().strip()}
         has_src = bool(src and os.path.exists(src))
         if not has_src and not efsr_paths.get("attendance"):
@@ -852,11 +857,13 @@ class AttendanceApp(tk.Tk):
                     efsr_paths=efsr_paths or None,
                     till_current_date=till_today,
                     target_emp_ids=target_ids,
+                    overwrite_existing=overwrite_ex,
                 )
                 msg = (
                     f"Updated {res['updated']} employee(s).\n"
                     f"WO/PH -> PW/HW: {res['off_updated']} | WO/PH kept: {res['off_kept']}\n"
                     f"Blank cells filled: {res['filled_blank']} | Existing kept: {res['skipped_existing']}\n"
+                    f"Type mismatches synced from Master: {res.get('type_updated', 0)}\n"
                     f"Backup: {res['backup_path']}"
                 )
                 self.after(0, lambda: messagebox.showinfo("Update Complete", msg))
