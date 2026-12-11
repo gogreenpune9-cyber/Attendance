@@ -782,6 +782,24 @@ def _iter_form_j_sheets(
     return mo, yr, all_day_col, max_day, parsed_sheets
 
 
+def _combine_essl_efsr_punches(
+    fj_in_m: int,
+    fj_out_m: int,
+    efsr_emp: EFSREmployeeData | None,
+    dt_cur: dt_mod.date,
+) -> tuple[int, int]:
+    """Combine Form J and EFSR check-in/out times: earliest In and latest Out."""
+    ef_ci_m = -1
+    ef_co_m = -1
+    if efsr_emp is not None and dt_cur in efsr_emp.checkins:
+        ci_rec = efsr_emp.checkins[dt_cur]
+        ef_ci_m = time_str_to_mins(ci_rec.get("in", ""))
+        ef_co_m = time_str_to_mins(ci_rec.get("out", ""))
+    ins = [t for t in (fj_in_m, ef_ci_m) if t >= 0]
+    outs = [t for t in (fj_out_m, ef_co_m) if t >= 0]
+    return (min(ins) if ins else -1), (max(outs) if outs else -1)
+
+
 def _evaluate_efsr_day_with_policy(
     emp_code: str,
     dt_cur: dt_mod.date,
@@ -913,17 +931,36 @@ def _write_attendance_sheet(
 
     for idx, b in enumerate(sheet_blocks, start=1):
         emp_code = str(b["code"])
+        rec = b["rec"]
+        emp_type = rec[4].strip().upper() if rec else ""
+        efsr_emp = (
+            efsr_ds.get_emp(
+                emp_code,
+                rec[0] if rec else str(b["name"]),
+                rec[2] if rec else "",
+            )
+            if efsr_ds is not None
+            else None
+        )
+        eff_in_a = dict(b["in_a"])
+        eff_out_a = dict(b["out_a"])
+        if emp_type == "ESSL+EFSR" and efsr_emp is not None:
+            for d in range(1, max_day + 1):
+                c_in, c_out = _combine_essl_efsr_punches(
+                    eff_in_a.get(d, -1), eff_out_a.get(d, -1), efsr_emp, dt_mod.date(yr, mo, d),
+                )
+                eff_in_a[d] = c_in
+                eff_out_a[d] = c_out
+
         st_a, note_a, late_used = compute_month(
             emp_code, yr, mo, max_day, day_col,
-            b["in_a"], b["out_a"], 1, max_day, {}, policy, ph_set,
+            eff_in_a, eff_out_a, 1, max_day, {}, policy, ph_set,
             master_map=master_map, dept_rules_map=dept_rules_map,
         )
         ws.cell(row=out_row, column=1, value=idx)
         id_cell = ws.cell(row=out_row, column=2, value=emp_code)
         id_cell.number_format = "@"
 
-        rec = b["rec"]
-        emp_type = rec[4].strip().upper() if rec else ""
         if rec:
             ws.cell(row=out_row, column=3, value=rec[1])
             ws.cell(row=out_row, column=4, value=rec[0])
@@ -942,15 +979,6 @@ def _write_attendance_sheet(
             ws.cell(row=out_row, column=8, value="")
             ws.cell(row=out_row, column=9, value="")
 
-        efsr_emp = (
-            efsr_ds.get_emp(
-                emp_code,
-                rec[0] if rec else str(b["name"]),
-                rec[2] if rec else "",
-            )
-            if efsr_ds is not None
-            else None
-        )
         outstation_days = 0
         extra_days_total = 0.0
         final_st: dict[int, str] = {}
@@ -965,7 +993,7 @@ def _write_attendance_sheet(
             c_fill: PatternFill | None = None
 
             if efsr_emp is not None and emp_type in ("EFSR", "ESSL+EFSR", ""):
-                has_fj_punch = b["in_a"].get(d, -1) >= 0 or b["out_a"].get(d, -1) >= 0
+                has_fj_punch = eff_in_a.get(d, -1) >= 0 or eff_out_a.get(d, -1) >= 0
                 has_ef_day = (
                     dt_cur in efsr_emp.days
                     or dt_cur in efsr_emp.checkins
@@ -1541,6 +1569,22 @@ def update_finalised_attendance(
                 done_ids.add(k)
                 ws_fin, f_row, f_day = row_map[k]
                 in_a, out_a = read_block(src, r, s_day_col, s_max_day)
+                rec_u = master_map.get(nid)
+                t_col_u = type_col_map.get(id(ws_fin), 7)
+                emp_type_u = rec_u[4].strip().upper() if rec_u else _cell_text(ws_fin, f_row, t_col_u).strip().upper()
+                eval_max = min(s_max_day, eff_hi)
+                if emp_type_u == "ESSL+EFSR" and efsr_ds is not None:
+                    mis_u = rec_u[0] if rec_u else _cell_text(ws_fin, f_row, 4).strip()
+                    essl_u = rec_u[2] if rec_u else _cell_text(ws_fin, f_row, 5).strip()
+                    ef_u = efsr_ds.get_emp(code, mis_u, essl_u)
+                    if ef_u is not None:
+                        eval_max = eff_hi
+                        for d in range(1, days_in_mo + 1):
+                            c_in, c_out = _combine_essl_efsr_punches(
+                                in_a.get(d, -1), out_a.get(d, -1), ef_u, dt_mod.date(yr, mo, d),
+                            )
+                            in_a[d] = c_in
+                            out_a[d] = c_out
                 fj_punched_days[k] = {d for d in range(lo, eff_hi + 1) if in_a.get(d, -1) >= 0 or out_a.get(d, -1) >= 0}
                 ext_st: dict[int, str] = {}
                 for d in range(1, days_in_mo + 1):
@@ -1549,7 +1593,7 @@ def update_finalised_attendance(
 
                 if eff_hi >= lo:
                     st_a, note_a, _ = compute_month(
-                        code, yr, mo, min(s_max_day, eff_hi), s_day_col, in_a, out_a, lo, eff_hi, ext_st, policy, ph_set,
+                        code, yr, mo, eval_max, s_day_col, in_a, out_a, lo, eff_hi, ext_st, policy, ph_set,
                         master_map=master_map, dept_rules_map=dept_rules_map,
                     )
                 else:

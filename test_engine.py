@@ -753,6 +753,54 @@ class TestEFSREngine(unittest.TestCase):
             self.assertEqual(emp.emp_key, "1232")
             self.assertIn(dt_mod.date(2026, 12, 1), emp.days)
 
+    def test_essl_efsr_combined_first_in_last_out(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            # Form J: Day 1 = 11:35-20:37, Day 2 = 08:58-14:56
+            fj_p = tdir / "FormJ_Dec2026.xlsx"
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws["A1"] = "Month Ending : December 2026"
+            ws["A3"] = "Sr No."
+            ws["D3"] = "Employee Name"
+            for d in range(1, 3):
+                ws.cell(row=3, column=5 + d, value=d)
+            ws["D4"] = "Name: Hybrid Worker"
+            ws["D5"] = "Emp Code: 9002"
+            ws["E5"] = "InTime"
+            ws["E6"] = "OutTime"
+            ws.cell(row=5, column=6, value=dt_mod.time(11, 35))
+            ws.cell(row=6, column=6, value=dt_mod.time(20, 37))
+            ws.cell(row=5, column=7, value=dt_mod.time(8, 58))
+            ws.cell(row=6, column=7, value=dt_mod.time(14, 56))
+            wb.save(fj_p)
+
+            # EFSR Check-in/Out: Day 1 = 08:57-11:34, Day 2 = 14:57-19:33
+            ci_p = tdir / "Checkin.xlsx"
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.append(["employee_id", "name", "attendance_date", "check_in_time", "check_out_time"])
+            ws.append(["9002", "Hybrid Worker", "2026-12-01", "08:57:33", "11:34:50"])
+            ws.append(["9002", "Hybrid Worker", "2026-12-02", "14:57:37", "19:33:17"])
+            wb.save(ci_p)
+
+            out_p = tdir / "Combined_Out.xlsx"
+            generate_attendance(
+                str(fj_p), str(out_p), "IAM", self.policy,
+                efsr_paths={"checkin": str(ci_p)},
+                till_current_date=True,
+                as_of_date=dt_mod.date(2026, 12, 2),
+            )
+            wb_out = openpyxl.load_workbook(out_p, data_only=True)
+            ws_out = wb_out.active
+            r2 = next(
+                r for r in range(6, ws_out.max_row + 1)
+                if str(ws_out.cell(row=r, column=2).value or "").strip() == "9002"
+            )
+            self.assertEqual(ws_out.cell(row=r2, column=10).value, "P")
+            self.assertEqual(ws_out.cell(row=r2, column=11).value, "P")
+            wb_out.close()
+
 
 class TestCompOffRegister(unittest.TestCase):
     def setUp(self) -> None:
