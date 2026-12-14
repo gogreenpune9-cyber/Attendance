@@ -32,7 +32,9 @@ AttendanceGen is a standalone Windows desktop application (`AttendanceGen_2.9.ex
   - **`Overwrite existing cells`** checkbox (unchecked by default) to force re-evaluation of existing cells in the selected date range when needed.
   - **Record-Wise `Change Log` Audit**: Every cell updated by **Update Finalised** (`Form J`, `EFSR`, `Master Sync`), **Comp-OFF** adjustments (`CO`/`COHD`), **Leave / Override**, **Bulk Leave**, and **Sandwich Policy** is logged record-wise in the **`Change Log`** worksheet (`Date / Time`, `User`, `Action`, `Emp ID`, `Name`, `Details` with `<Date>: <Old> -> <New>`).
 - **Modern Sidebar Dashboard UI** ([app.py](file:///c:/Users/SmartiAM/Attendance/app.py)):
-  - Redesigned into a modern **Slate + Indigo** dashboard with a **dark left navigation sidebar** (`#0F172A`, active `#4F46E5` pill), minimalist top section header, and database stats card in the sidebar footer.
+  - Redesigned into a modern **Slate + Indigo** dashboard with a **dark left navigation sidebar** (`#0F172A`, active `#4F46E5` pill, crisp section icons), minimalist top section header, and database stats card in the sidebar footer.
+  - **Live 4-Card KPI Summary Strip**: Shows **Active Employees**, **EFSR / Hybrid Staff**, **Pending Deviations**, and **Active Comp-OFFs** above the workspace (clicking any KPI card jumps directly to that tab).
+  - **Dark / Light Theme Toggle**: One-click `Dark Mode` / `Light Mode` button in the top header bar, persisted in `config.json` (`last_session["theme"]`).
   - Collapsible **Activity Log** (`Show Log` / `Hide Log` toggle in the status bar; collapsed by default and auto-opens on errors).
   - Compact collapsible **EFSR Reports** panel (`0/5 EFSR files loaded` live badge + `Show Files` / `Hide Files` toggle).
   - Vertically scrollable containers (`_make_scrollable_card`) on **1. Generate** and **2. Update Finalised**, plus horizontal scrollbars on wide tables (**Tab 5**, **Tab 8**).

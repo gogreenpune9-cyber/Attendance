@@ -67,19 +67,54 @@ from attendance_engine import (
 from config_store import PolicyConfig, load_config, save_config
 from master_data import LEFT_DATA
 
-# Modern SaaS Slate + Indigo Palette
-BG_APP = "#F8FAFC"
-BG_CARD = "#FFFFFF"
-BG_HEADER = "#FFFFFF"
-BG_SIDEBAR = "#0F172A"
-BG_SIDEBAR_HOVER = "#1E293B"
-BORDER_COL = "#E2E8F0"
-TEXT_MAIN = "#0F172A"
-TEXT_MUTED = "#64748B"
+THEMES: dict[str, dict[str, str]] = {
+    "light": {
+        "bg_app": "#F8FAFC",
+        "bg_card": "#FFFFFF",
+        "bg_header": "#FFFFFF",
+        "bg_sidebar": "#0F172A",
+        "bg_sidebar_hover": "#1E293B",
+        "border": "#E2E8F0",
+        "text_main": "#0F172A",
+        "text_muted": "#64748B",
+        "sec_bg": "#F1F5F9",
+        "sec_hover": "#E2E8F0",
+        "tree_head": "#F1F5F9",
+        "tree_head_fg": "#334155",
+        "entry_bg": "#FFFFFF",
+        "kpi_bg": "#FFFFFF",
+    },
+    "dark": {
+        "bg_app": "#0B1120",
+        "bg_card": "#111827",
+        "bg_header": "#111827",
+        "bg_sidebar": "#070B14",
+        "bg_sidebar_hover": "#1E293B",
+        "border": "#1F2937",
+        "text_main": "#F1F5F9",
+        "text_muted": "#94A3B8",
+        "sec_bg": "#1E293B",
+        "sec_hover": "#334155",
+        "tree_head": "#1E293B",
+        "tree_head_fg": "#E2E8F0",
+        "entry_bg": "#0F172A",
+        "kpi_bg": "#111827",
+    },
+}
+
+# Modern SaaS Slate + Indigo Palette (defaults to Light; dynamically updated by theme toggle)
+BG_APP = THEMES["light"]["bg_app"]
+BG_CARD = THEMES["light"]["bg_card"]
+BG_HEADER = THEMES["light"]["bg_header"]
+BG_SIDEBAR = THEMES["light"]["bg_sidebar"]
+BG_SIDEBAR_HOVER = THEMES["light"]["bg_sidebar_hover"]
+BORDER_COL = THEMES["light"]["border"]
+TEXT_MAIN = THEMES["light"]["text_main"]
+TEXT_MUTED = THEMES["light"]["text_muted"]
 ACCENT = "#4F46E5"
 ACCENT_HOVER = "#4338CA"
-SEC_BG = "#F1F5F9"
-SEC_HOVER = "#E2E8F0"
+SEC_BG = THEMES["light"]["sec_bg"]
+SEC_HOVER = THEMES["light"]["sec_hover"]
 DANGER = "#E11D48"
 DANGER_HOVER = "#BE123C"
 TEAL_ACCENT = "#0F766E"
@@ -129,68 +164,93 @@ class AttendanceApp(tk.Tk):
         self.bind("<Unmap>", self._on_root_unmap)
         self.bind("<Map>", self._on_root_map)
 
+        self.theme_mode: str = str((self.policy.last_session or {}).get("theme") or "light").lower()
+        if self.theme_mode not in THEMES:
+            self.theme_mode = "light"
+        self._themed_canvases: list[tk.Canvas] = []
+        self._themed_shells: list[tk.Frame] = []
+        self._themed_headers: list[tk.Frame] = []
+        self._themed_borders: list[tk.Frame] = []
+        self._themed_hdr_labels: list[tuple[tk.Label, str]] = []
+        self._kpi_widgets: list[tuple[tk.Frame, tk.Frame, tk.Label, tk.Label]] = []
         self._setup_styles()
         self._build_ui()
 
+    def _cur_theme(self) -> dict[str, str]:
+        return THEMES.get(self.theme_mode, THEMES["light"])
+
     def _setup_styles(self) -> None:
+        th = self._cur_theme()
+        bg_app = th["bg_app"]
+        bg_card = th["bg_card"]
+        border = th["border"]
+        fg_main = th["text_main"]
+        fg_muted = th["text_muted"]
+        sec_bg = th["sec_bg"]
+        sec_hover = th["sec_hover"]
+        entry_bg = th["entry_bg"]
+
+        self.configure(bg=bg_app)
         style = ttk.Style(self)
         style.theme_use("clam")
 
-        style.configure(".", font=("Segoe UI", 9), background=BG_APP, foreground=TEXT_MAIN)
-        style.configure("TFrame", background=BG_APP)
-        style.configure("Card.TFrame", background=BG_CARD)
-        style.configure("Card.TLabel", background=BG_CARD, foreground=TEXT_MAIN)
-        style.configure("Muted.TLabel", background=BG_CARD, foreground=TEXT_MUTED, font=("Segoe UI", 8))
-        style.configure("Card.TCheckbutton", background=BG_CARD, foreground=TEXT_MAIN)
+        style.configure(".", font=("Segoe UI", 9), background=bg_app, foreground=fg_main)
+        style.configure("TFrame", background=bg_app)
+        style.configure("Card.TFrame", background=bg_card)
+        style.configure("TLabel", background=bg_app, foreground=fg_main)
+        style.configure("Card.TLabel", background=bg_card, foreground=fg_main)
+        style.configure("Muted.TLabel", background=bg_card, foreground=fg_muted, font=("Segoe UI", 8))
+        style.configure("Card.TCheckbutton", background=bg_card, foreground=fg_main)
+        style.configure("TCheckbutton", background=bg_card, foreground=fg_main)
         style.map(
             "Card.TCheckbutton",
-            background=[("active", BG_CARD), ("disabled", BG_CARD)],
-            foreground=[("disabled", "#94A3B8")],
+            background=[("active", bg_card), ("disabled", bg_card)],
+            foreground=[("disabled", "#64748B")],
         )
 
         style.configure(
             "TLabelframe",
-            background=BG_CARD,
-            bordercolor=BORDER_COL,
+            background=bg_card,
+            bordercolor=border,
             relief="solid",
             borderwidth=1,
         )
         style.configure(
             "TLabelframe.Label",
-            background=BG_CARD,
-            foreground="#4338CA",
+            background=bg_card,
+            foreground="#818CF8" if self.theme_mode == "dark" else "#4338CA",
             font=("Segoe UI", 9, "bold"),
         )
         style.configure(
             "Card.TLabelframe",
-            background=BG_CARD,
-            bordercolor=BORDER_COL,
+            background=bg_card,
+            bordercolor=border,
             relief="solid",
             borderwidth=1,
         )
         style.configure(
             "Card.TLabelframe.Label",
-            background=BG_CARD,
-            foreground=TEAL_ACCENT,
+            background=bg_card,
+            foreground="#2DD4BF" if self.theme_mode == "dark" else TEAL_ACCENT,
             font=("Segoe UI", 9, "bold"),
         )
 
         # Notebook (tab strip hidden; driven by modern left sidebar)
-        style.configure("Hidden.TNotebook", background=BG_APP, borderwidth=0)
+        style.configure("Hidden.TNotebook", background=bg_app, borderwidth=0)
         style.layout("Hidden.TNotebook.Tab", [])
-        style.configure("TNotebook", background=BG_APP, borderwidth=0)
+        style.configure("TNotebook", background=bg_app, borderwidth=0)
         style.configure(
             "TNotebook.Tab",
-            background="#F1F5F9",
-            foreground="#475569",
+            background=sec_bg,
+            foreground=fg_muted,
             padding=(12, 6),
             font=("Segoe UI", 9, "bold"),
             borderwidth=0,
         )
         style.map(
             "TNotebook.Tab",
-            background=[("selected", BG_CARD), ("active", "#E2E8F0")],
-            foreground=[("selected", ACCENT), ("active", TEXT_MAIN)],
+            background=[("selected", bg_card), ("active", sec_hover)],
+            foreground=[("selected", "#818CF8" if self.theme_mode == "dark" else ACCENT), ("active", fg_main)],
         )
 
         # Buttons
@@ -202,17 +262,17 @@ class AttendanceApp(tk.Tk):
             padding=(14, 8),
             borderwidth=0,
         )
-        style.map("Primary.TButton", background=[("active", ACCENT_HOVER), ("disabled", "#94A3B8")])
+        style.map("Primary.TButton", background=[("active", ACCENT_HOVER), ("disabled", "#64748B")])
 
         style.configure(
             "Secondary.TButton",
-            background=SEC_BG,
-            foreground=TEXT_MAIN,
+            background=sec_bg,
+            foreground=fg_main,
             font=("Segoe UI", 9, "bold"),
             padding=(11, 7),
             borderwidth=0,
         )
-        style.map("Secondary.TButton", background=[("active", SEC_HOVER), ("disabled", "#E2E8F0")])
+        style.map("Secondary.TButton", background=[("active", sec_hover), ("disabled", border)])
 
         style.configure(
             "Danger.TButton",
@@ -225,23 +285,24 @@ class AttendanceApp(tk.Tk):
         style.map("Danger.TButton", background=[("active", DANGER_HOVER), ("disabled", "#FCA5A5")])
 
         # Inputs
-        style.configure("TEntry", fieldbackground="#FFFFFF", bordercolor="#CBD5E1", padding=5)
-        style.configure("TCombobox", fieldbackground="#FFFFFF", bordercolor="#CBD5E1", padding=4)
+        style.configure("TEntry", fieldbackground=entry_bg, foreground=fg_main, bordercolor=border, insertcolor=fg_main, padding=5)
+        style.configure("TCombobox", fieldbackground=entry_bg, foreground=fg_main, background=sec_bg, bordercolor=border, padding=4)
+        style.map("TCombobox", fieldbackground=[("readonly", entry_bg)], foreground=[("readonly", fg_main)])
 
         # Treeview
         style.configure(
             "Modern.Treeview",
-            background="#FFFFFF",
-            fieldbackground="#FFFFFF",
-            foreground=TEXT_MAIN,
+            background=bg_card,
+            fieldbackground=bg_card,
+            foreground=fg_main,
             rowheight=28,
-            bordercolor=BORDER_COL,
+            bordercolor=border,
             borderwidth=1,
         )
         style.configure(
             "Modern.Treeview.Heading",
-            background="#F1F5F9",
-            foreground="#334155",
+            background=th["tree_head"],
+            foreground=th["tree_head_fg"],
             font=("Segoe UI", 9, "bold"),
             relief="flat",
             padding=(8, 6),
@@ -249,14 +310,47 @@ class AttendanceApp(tk.Tk):
         style.map("Modern.Treeview", background=[("selected", ACCENT)], foreground=[("selected", "#FFFFFF")])
 
         # Progressbar
-        style.configure("Modern.Horizontal.TProgressbar", troughcolor="#E2E8F0", background=EMERALD_ACCENT, thickness=6)
+        style.configure("Modern.Horizontal.TProgressbar", troughcolor=border, background=EMERALD_ACCENT, thickness=6)
+
+    def _toggle_theme(self) -> None:
+        self.theme_mode = "dark" if self.theme_mode == "light" else "light"
+        th = self._cur_theme()
+        self._setup_styles()
+        for f in self._themed_shells:
+            f.configure(bg=th["bg_app"])
+        for f in self._themed_headers:
+            f.configure(bg=th["bg_header"])
+        for f in self._themed_borders:
+            f.configure(bg=th["border"])
+        for lbl, role in self._themed_hdr_labels:
+            lbl.configure(bg=th["bg_header"], fg=th["text_main"] if role == "main" else th["text_muted"])
+        for c in self._themed_canvases:
+            c.configure(bg=th["bg_card"])
+        for card_f, inner_f, val_l, ttl_l in self._kpi_widgets:
+            card_f.configure(bg=th["kpi_bg"], highlightbackground=th["border"])
+            inner_f.configure(bg=th["kpi_bg"])
+            val_l.configure(bg=th["kpi_bg"], fg=th["text_main"])
+            ttl_l.configure(bg=th["kpi_bg"], fg=th["text_muted"])
+        if hasattr(self, "log_box"):
+            self.log_box.configure(bg=th["entry_bg"], fg=th["text_main"])
+        if hasattr(self, "theme_btn"):
+            self.theme_btn.configure(text="\u2600 Light Mode" if self.theme_mode == "dark" else "\u263E Dark Mode")
+        ls = dict(self.policy.last_session) if isinstance(self.policy.last_session, dict) else {}
+        ls["theme"] = self.theme_mode
+        self.policy.last_session = ls
+        try:
+            save_config(self.policy)
+        except Exception:
+            pass
 
     def _build_ui(self) -> None:
+        th = self._cur_theme()
         # Modern Left Sidebar + Main Workspace Layout
-        shell = tk.Frame(self, bg=BG_APP)
+        shell = tk.Frame(self, bg=th["bg_app"])
         shell.pack(fill="both", expand=True)
+        self._themed_shells.append(shell)
 
-        sidebar = tk.Frame(shell, bg=BG_SIDEBAR, width=228)
+        sidebar = tk.Frame(shell, bg=BG_SIDEBAR, width=236)
         sidebar.pack(side="left", fill="y")
         sidebar.pack_propagate(False)
 
@@ -267,7 +361,7 @@ class AttendanceApp(tk.Tk):
             font=("Segoe UI", 14, "bold"), anchor="w",
         ).pack(fill="x")
         tk.Label(
-            brand, text=f"v{APP_VERSION}  •  HR & EFSR Suite", bg=BG_SIDEBAR, fg="#94A3B8",
+            brand, text=f"v{APP_VERSION}  \u2022  HR & EFSR Suite", bg=BG_SIDEBAR, fg="#94A3B8",
             font=("Segoe UI", 8, "bold"), anchor="w",
         ).pack(fill="x", pady=(2, 0))
         tk.Frame(sidebar, bg="#1E293B", height=1).pack(fill="x", padx=14, pady=(0, 10))
@@ -288,30 +382,87 @@ class AttendanceApp(tk.Tk):
         )
         self.stats_lbl.pack(fill="x", pady=(2, 0))
 
-        # Right main area: Top header + Notebook + Status + Log
-        main_area = tk.Frame(shell, bg=BG_APP)
+        # Right main area: Top header + KPI Strip + Notebook + Status + Log
+        main_area = tk.Frame(shell, bg=th["bg_app"])
         main_area.pack(side="left", fill="both", expand=True)
+        self._themed_shells.append(main_area)
 
-        header = tk.Frame(main_area, bg=BG_HEADER, height=54)
+        header = tk.Frame(main_area, bg=th["bg_header"], height=56)
         header.pack(fill="x")
         header.pack_propagate(False)
+        self._themed_headers.append(header)
         self.page_title_var = tk.StringVar(value="Generate Attendance")
         self.page_sub_var = tk.StringVar(value="Create a new monthly attendance register from Form J and/or EFSR")
-        hdr_txt = tk.Frame(header, bg=BG_HEADER)
+        hdr_txt = tk.Frame(header, bg=th["bg_header"])
         hdr_txt.pack(side="left", padx=20, pady=8)
-        tk.Label(
-            hdr_txt, textvariable=self.page_title_var, bg=BG_HEADER, fg=TEXT_MAIN,
+        self._themed_headers.append(hdr_txt)
+        l_title = tk.Label(
+            hdr_txt, textvariable=self.page_title_var, bg=th["bg_header"], fg=th["text_main"],
             font=("Segoe UI", 12, "bold"), anchor="w",
-        ).pack(anchor="w")
-        tk.Label(
-            hdr_txt, textvariable=self.page_sub_var, bg=BG_HEADER, fg=TEXT_MUTED,
+        )
+        l_title.pack(anchor="w")
+        l_sub = tk.Label(
+            hdr_txt, textvariable=self.page_sub_var, bg=th["bg_header"], fg=th["text_muted"],
             font=("Segoe UI", 8), anchor="w",
-        ).pack(anchor="w")
-        tk.Frame(main_area, bg=BORDER_COL, height=1).pack(fill="x")
+        )
+        l_sub.pack(anchor="w")
+        self._themed_hdr_labels.extend([(l_title, "main"), (l_sub, "muted")])
+
+        self.theme_btn = ttk.Button(
+            header,
+            text="\u2600 Light Mode" if self.theme_mode == "dark" else "\u263E Dark Mode",
+            style="Secondary.TButton",
+            command=self._toggle_theme,
+        )
+        self.theme_btn.pack(side="right", padx=18)
+
+        b_hdr = tk.Frame(main_area, bg=th["border"], height=1)
+        b_hdr.pack(fill="x")
+        self._themed_borders.append(b_hdr)
+
+        # Compact Live KPI Summary Cards Strip
+        kpi_strip = tk.Frame(main_area, bg=th["bg_app"])
+        kpi_strip.pack(fill="x", padx=16, pady=(10, 2))
+        self._themed_shells.append(kpi_strip)
+        self._kpi_vars: dict[str, tk.StringVar] = {
+            "active": tk.StringVar(value="0"),
+            "efsr": tk.StringVar(value="0"),
+            "devs": tk.StringVar(value="0"),
+            "co": tk.StringVar(value="0"),
+        }
+        kpi_specs = [
+            ("active", "Active Employees", "#4F46E5", 4),
+            ("efsr", "EFSR / Hybrid Staff", "#06B6D4", 0),
+            ("devs", "Pending Deviations", "#F59E0B", 6),
+            ("co", "Active Comp-OFFs", "#10B981", 7),
+        ]
+        for idx_k, (k_key, k_title, k_col, target_tab) in enumerate(kpi_specs):
+            kpi_strip.columnconfigure(idx_k, weight=1)
+            card_f = tk.Frame(
+                kpi_strip, bg=th["kpi_bg"], highlightthickness=1,
+                highlightbackground=th["border"], cursor="hand2",
+            )
+            card_f.grid(row=0, column=idx_k, sticky="ew", padx=(0 if idx_k == 0 else 6, 0))
+            tk.Frame(card_f, bg=k_col, height=3).pack(fill="x")
+            inner_f = tk.Frame(card_f, bg=th["kpi_bg"], padx=12, pady=6)
+            inner_f.pack(fill="both", expand=True)
+            val_l = tk.Label(
+                inner_f, textvariable=self._kpi_vars[k_key], bg=th["kpi_bg"], fg=th["text_main"],
+                font=("Segoe UI", 14, "bold"), anchor="w", cursor="hand2",
+            )
+            val_l.pack(anchor="w")
+            ttl_l = tk.Label(
+                inner_f, text=k_title, bg=th["kpi_bg"], fg=th["text_muted"],
+                font=("Segoe UI", 8), anchor="w", cursor="hand2",
+            )
+            ttl_l.pack(anchor="w")
+            self._kpi_widgets.append((card_f, inner_f, val_l, ttl_l))
+            for w_clk in (card_f, inner_f, val_l, ttl_l):
+                w_clk.bind("<Button-1>", lambda _e, ti=target_tab: self.nb.select(self.nb.tabs()[ti]))
 
         # Notebook (tab strip hidden; driven by sidebar)
         self.nb = ttk.Notebook(main_area, style="Hidden.TNotebook")
-        self.nb.pack(fill="both", expand=True, padx=16, pady=(12, 6))
+        self.nb.pack(fill="both", expand=True, padx=16, pady=(8, 6))
 
         self._build_generate_tab()
         self._build_update_tab()
@@ -323,14 +474,14 @@ class AttendanceApp(tk.Tk):
         self._build_comp_off_tab()
 
         nav_meta = [
-            ("1. Generate", "Create new monthly attendance register from Form J / EFSR"),
-            ("2. Update Finalised", "Sync dates, Master Type & employee updates into existing Excel"),
-            ("3. Rules & Lists", "Configure timings, grace limits, holidays, exclusions & colors"),
-            ("4. Leave / WFH", "Apply Leave, WFH, CO, or bulk overrides with Sandwich Policy"),
-            ("5. Employees & LEFT", "Manage Master employees, Scheme, Region, Bulk upload & LEFT"),
-            ("6. Send Mail", "Scan register deviations and send proof emails via Outlook/SMTP"),
-            ("7. Deviations", "Track pending/completed attendance deviations in SQLite"),
-            ("8. Comp-OFF Register", "Track 90-day Comp-OFF grants, dashboard & auto-utilisation"),
+            ("\u26A1  1. Generate", "1. Generate", "Create new monthly attendance register from Form J / EFSR"),
+            ("\u21BB  2. Update Finalised", "2. Update Finalised", "Sync dates, Master Type & employee updates into existing Excel"),
+            ("\u2699  3. Rules & Lists", "3. Rules & Lists", "Configure timings, grace limits, holidays, exclusions & colors"),
+            ("\U0001F4C5  4. Leave / WFH", "4. Leave / WFH", "Apply Leave, WFH, CO, or bulk overrides with Sandwich Policy"),
+            ("\U0001F465  5. Employees & LEFT", "5. Employees & LEFT", "Manage Master employees, Scheme, Region, Bulk upload & LEFT"),
+            ("\u2709  6. Send Mail", "6. Send Mail", "Scan register deviations and send proof emails via Outlook/SMTP"),
+            ("\u26A0  7. Deviations", "7. Deviations", "Track pending/completed attendance deviations in SQLite"),
+            ("\U0001F381  8. Comp-OFF Register", "8. Comp-OFF Register", "Track 90-day Comp-OFF grants, dashboard & auto-utilisation"),
         ]
         self._nav_buttons: list[tuple[tk.Button, str, str]] = []
         tab_ids = self.nb.tabs()
@@ -350,10 +501,10 @@ class AttendanceApp(tk.Tk):
                     btn.configure(bg=BG_SIDEBAR, fg="#CBD5E1", activebackground=BG_SIDEBAR_HOVER, activeforeground="#FFFFFF")
 
         for idx_t, _tid in enumerate(tab_ids):
-            t_lbl, t_sub = nav_meta[idx_t] if idx_t < len(nav_meta) else (self.nb.tab(_tid, "text"), "")
+            nav_lbl, t_lbl, t_sub = nav_meta[idx_t] if idx_t < len(nav_meta) else (self.nb.tab(_tid, "text"), self.nb.tab(_tid, "text"), "")
             btn = tk.Button(
                 nav_host,
-                text=f"  {t_lbl}",
+                text=f"  {nav_lbl}",
                 anchor="w",
                 bd=0,
                 relief="flat",
@@ -377,7 +528,7 @@ class AttendanceApp(tk.Tk):
         status_frm = ttk.Frame(main_area)
         status_frm.pack(fill="x", padx=16, pady=(0, 8))
         self.status_var = tk.StringVar(value="Ready")
-        ttk.Label(status_frm, textvariable=self.status_var, foreground=TEXT_MUTED).pack(side="left")
+        ttk.Label(status_frm, textvariable=self.status_var).pack(side="left")
         self.log_visible = False
         self.log_toggle_btn = ttk.Button(
             status_frm, text="Show Log", style="Secondary.TButton", command=self._toggle_log_panel,
@@ -390,11 +541,31 @@ class AttendanceApp(tk.Tk):
         self.log_frame = ttk.LabelFrame(main_area, text="Activity Log", style="Card.TLabelframe")
         self.log_box = scrolledtext.ScrolledText(
             self.log_frame, height=6, state="disabled", font=("Consolas", 9),
-            bg="#F8FAFC", fg=TEXT_MAIN, relief="flat", borderwidth=0,
+            bg=th["entry_bg"], fg=th["text_main"], relief="flat", borderwidth=0,
         )
         self.log_box.pack(fill="both", expand=True, padx=8, pady=6)
         self._syncing_session = False
         self._restore_last_session()
+        self._refresh_kpi_cards()
+
+    def _refresh_kpi_cards(self) -> None:
+        try:
+            mst = merged_master(self.policy)
+            active_cnt = sum(1 for nid in mst if not is_left_id(nid, self.policy) and nid not in self.policy.exclude_ids)
+            efsr_cnt = sum(
+                1 for nid, rec in mst.items()
+                if not is_left_id(nid, self.policy) and nid not in self.policy.exclude_ids
+                and (rec[4] or "").strip().upper() in ("EFSR", "ESSL+EFSR")
+            )
+            dev_cnt = len(list_deviations(completion_status="Pending"))
+            co_rows = list_comp_offs(status_filter="Active")
+            co_qty = sum(float(r["available_qty"]) for r in co_rows)
+            self._kpi_vars["active"].set(str(active_cnt))
+            self._kpi_vars["efsr"].set(str(efsr_cnt))
+            self._kpi_vars["devs"].set(str(dev_cnt))
+            self._kpi_vars["co"].set(f"{co_qty:g}d")
+        except Exception:
+            pass
 
     def _toggle_log_panel(self, force: bool | None = None) -> None:
         show = (not self.log_visible) if force is None else bool(force)
@@ -545,6 +716,8 @@ class AttendanceApp(tk.Tk):
                 self.progress.start(12)
             else:
                 self.progress.stop()
+                if hasattr(self, "_kpi_vars"):
+                    self._refresh_kpi_cards()
         self.after(0, _apply)
 
     def _log(self, msg: str) -> None:
@@ -559,7 +732,8 @@ class AttendanceApp(tk.Tk):
 
     def _make_scrollable_card(self, tab: ttk.Frame, padding: int = 16) -> ttk.Frame:
         """Create a vertically scrollable card frame that stretches to the tab width."""
-        canvas = tk.Canvas(tab, bg=BG_CARD, highlightthickness=0, borderwidth=0)
+        canvas = tk.Canvas(tab, bg=self._cur_theme()["bg_card"], highlightthickness=0, borderwidth=0)
+        self._themed_canvases.append(canvas)
         vsb = ttk.Scrollbar(tab, orient="vertical", command=canvas.yview)
         canvas.configure(yscrollcommand=vsb.set)
         vsb.pack(side="right", fill="y")
