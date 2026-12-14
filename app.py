@@ -1289,20 +1289,24 @@ class AttendanceApp(tk.Tk):
         rng_frm = ttk.Frame(card, style="Card.TFrame")
         rng_frm.grid(row=3, column=1, columnspan=2, sticky="w", padx=10, pady=4)
         ttk.Label(card, text="Date Range:", style="Card.TLabel").grid(row=3, column=0, sticky="w", pady=4)
-        ttk.Label(rng_frm, text="Month (1-12):", style="Card.TLabel").pack(side="left")
-        ttk.Entry(rng_frm, textvariable=self.upd_mo_var, width=5).pack(side="left", padx=(6, 14))
-        ttk.Label(rng_frm, text="Year:", style="Card.TLabel").pack(side="left")
-        ttk.Entry(rng_frm, textvariable=self.upd_yr_var, width=7).pack(side="left", padx=(6, 14))
-        ttk.Label(rng_frm, text="From Day:", style="Card.TLabel").pack(side="left")
-        ttk.Entry(rng_frm, textvariable=self.upd_lo_var, width=5).pack(side="left", padx=(6, 14))
-        ttk.Label(rng_frm, text="To Day:", style="Card.TLabel").pack(side="left")
-        ttk.Entry(rng_frm, textvariable=self.upd_hi_var, width=5).pack(side="left", padx=6)
+        rng_r1 = ttk.Frame(rng_frm, style="Card.TFrame")
+        rng_r1.pack(fill="x", anchor="w")
+        ttk.Label(rng_r1, text="Month (1-12):", style="Card.TLabel").pack(side="left")
+        ttk.Entry(rng_r1, textvariable=self.upd_mo_var, width=5).pack(side="left", padx=(6, 14))
+        ttk.Label(rng_r1, text="Year:", style="Card.TLabel").pack(side="left")
+        ttk.Entry(rng_r1, textvariable=self.upd_yr_var, width=7).pack(side="left", padx=(6, 14))
+        ttk.Label(rng_r1, text="From Day:", style="Card.TLabel").pack(side="left")
+        ttk.Entry(rng_r1, textvariable=self.upd_lo_var, width=5).pack(side="left", padx=(6, 14))
+        ttk.Label(rng_r1, text="To Day:", style="Card.TLabel").pack(side="left")
+        ttk.Entry(rng_r1, textvariable=self.upd_hi_var, width=5).pack(side="left", padx=6)
+        rng_r2 = ttk.Frame(rng_frm, style="Card.TFrame")
+        rng_r2.pack(fill="x", anchor="w", pady=(4, 0))
         ttk.Checkbutton(
-            rng_frm, text="Calculate till current date", variable=self.upd_till_today_var,
-        ).pack(side="left", padx=(14, 0))
+            rng_r2, text="Calculate till current date", variable=self.upd_till_today_var,
+        ).pack(side="left")
         ttk.Checkbutton(
-            rng_frm, text="Overwrite existing cells", variable=self.upd_overwrite_var,
-        ).pack(side="left", padx=(12, 0))
+            rng_r2, text="Overwrite existing cells", variable=self.upd_overwrite_var,
+        ).pack(side="left", padx=(16, 0))
 
         self._build_efsr_picker_box(card, self.upd_efsr_vars, row=4)
 
@@ -1615,18 +1619,21 @@ class AttendanceApp(tk.Tk):
         ttk.Entry(pol_frm, textvariable=self.grace_upto_var, width=7).grid(row=0, column=3, padx=4, pady=(8, 4), sticky="w")
         ttk.Label(pol_frm, text="Grace / Month:", style="Card.TLabel").grid(row=0, column=4, padx=(10, 4), pady=(8, 4), sticky="w")
         ttk.Entry(pol_frm, textvariable=self.grace_max_var, width=5).grid(row=0, column=5, padx=4, pady=(8, 4), sticky="w")
-        ttk.Button(pol_frm, text="Save Rules", style="Primary.TButton", command=self._save_rules).grid(row=0, column=6, padx=(12, 4), pady=(8, 4))
-        ttk.Button(pol_frm, text="Reset Default", style="Secondary.TButton", command=self._reset_global_rules).grid(row=0, column=7, padx=4, pady=(8, 4))
-        ttk.Button(pol_frm, text="Status Colors...", style="Secondary.TButton", command=self._open_status_colors_dialog).grid(row=0, column=8, padx=(4, 10), pady=(8, 4))
 
-        ttk.Label(pol_frm, text="Full Day Hrs:", style="Card.TLabel").grid(row=1, column=0, padx=(10, 4), pady=(0, 8), sticky="w")
-        ttk.Entry(pol_frm, textvariable=self.full_day_var, width=7).grid(row=1, column=1, padx=4, pady=(0, 8), sticky="w")
-        ttk.Label(pol_frm, text="Early Going <:", style="Card.TLabel").grid(row=1, column=2, padx=(10, 4), pady=(0, 8), sticky="w")
-        ttk.Entry(pol_frm, textvariable=self.eg_min_var, width=7).grid(row=1, column=3, padx=4, pady=(0, 8), sticky="w")
-        ttk.Label(pol_frm, text="Half Day <:", style="Card.TLabel").grid(row=1, column=4, padx=(10, 4), pady=(0, 8), sticky="w")
-        ttk.Entry(pol_frm, textvariable=self.hd_min_var, width=5).grid(row=1, column=5, padx=4, pady=(0, 8), sticky="w")
-        ttk.Label(pol_frm, text="WO/PH Full Hrs:", style="Card.TLabel").grid(row=1, column=6, padx=(12, 4), pady=(0, 8), sticky="e")
-        ttk.Entry(pol_frm, textvariable=self.woph_full_var, width=7).grid(row=1, column=7, padx=4, pady=(0, 8), sticky="w")
+        ttk.Label(pol_frm, text="Full Day Hrs:", style="Card.TLabel").grid(row=1, column=0, padx=(10, 4), pady=(0, 6), sticky="w")
+        ttk.Entry(pol_frm, textvariable=self.full_day_var, width=7).grid(row=1, column=1, padx=4, pady=(0, 6), sticky="w")
+        ttk.Label(pol_frm, text="Early Going <:", style="Card.TLabel").grid(row=1, column=2, padx=(10, 4), pady=(0, 6), sticky="w")
+        ttk.Entry(pol_frm, textvariable=self.eg_min_var, width=7).grid(row=1, column=3, padx=4, pady=(0, 6), sticky="w")
+        ttk.Label(pol_frm, text="Half Day <:", style="Card.TLabel").grid(row=1, column=4, padx=(10, 4), pady=(0, 6), sticky="w")
+        ttk.Entry(pol_frm, textvariable=self.hd_min_var, width=5).grid(row=1, column=5, padx=4, pady=(0, 6), sticky="w")
+        ttk.Label(pol_frm, text="WO/PH Full Hrs:", style="Card.TLabel").grid(row=1, column=6, padx=(10, 4), pady=(0, 6), sticky="w")
+        ttk.Entry(pol_frm, textvariable=self.woph_full_var, width=7).grid(row=1, column=7, padx=(4, 10), pady=(0, 6), sticky="w")
+
+        pol_btns = ttk.Frame(pol_frm, style="Card.TFrame")
+        pol_btns.grid(row=2, column=0, columnspan=8, sticky="w", padx=10, pady=(0, 8))
+        ttk.Button(pol_btns, text="Save Rules", style="Primary.TButton", command=self._save_rules).pack(side="left", padx=(0, 6))
+        ttk.Button(pol_btns, text="Reset Default", style="Secondary.TButton", command=self._reset_global_rules).pack(side="left", padx=(0, 6))
+        ttk.Button(pol_btns, text="Status Colors...", style="Secondary.TButton", command=self._open_status_colors_dialog).pack(side="left")
 
         lists_frm = ttk.Frame(wrap, style="Card.TFrame")
         lists_frm.pack(fill="both", expand=True)
@@ -2772,19 +2779,21 @@ class AttendanceApp(tk.Tk):
         bot = ttk.Frame(wrap, style="Card.TFrame")
         bot.pack(fill="x", pady=(8, 0))
         bot.columnconfigure(1, weight=1)
-        ttk.Label(bot, text="Attendance Sheet (optional for Add/Edit/LEFT/Bulk):", style="Card.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(bot, text="Attendance Sheet (optional):", style="Card.TLabel").grid(row=0, column=0, sticky="w")
         ttk.Entry(bot, textvariable=self.mst_sheet_var).grid(row=0, column=1, sticky="ew", padx=8)
-        ttk.Button(bot, text="Browse...", style="Secondary.TButton", command=self._pick_mst_sheet).grid(row=0, column=2, padx=(0, 6))
-        ttk.Button(bot, text="Mark Selected LEFT", style="Danger.TButton", command=self._run_mark_left).grid(row=0, column=3, padx=3)
-        ttk.Button(bot, text="Undo Custom LEFT", style="Secondary.TButton", command=self._run_undo_left).grid(row=0, column=4, padx=3)
+        ttk.Button(bot, text="Browse...", style="Secondary.TButton", command=self._pick_mst_sheet).grid(row=0, column=2)
+        bot_acts = ttk.Frame(bot, style="Card.TFrame")
+        bot_acts.grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        ttk.Button(bot_acts, text="Mark Selected LEFT", style="Danger.TButton", command=self._run_mark_left).pack(side="left", padx=(0, 6))
+        ttk.Button(bot_acts, text="Undo Custom LEFT", style="Secondary.TButton", command=self._run_undo_left).pack(side="left", padx=(0, 6))
         ttk.Button(
-            bot, text="Rollback Sheet", style="Secondary.TButton",
+            bot_acts, text="Rollback Sheet", style="Secondary.TButton",
             command=lambda: self._rollback_sheet(self.mst_sheet_var, self._refresh_master_tree),
-        ).grid(row=0, column=5, padx=3)
+        ).pack(side="left")
 
         bulk_frm = ttk.Frame(wrap, style="Card.TFrame")
         bulk_frm.pack(fill="x", pady=(8, 0))
-        ttk.Label(bulk_frm, text="Bulk Operations (Add / Update / Left via Excel):", style="Muted.TLabel").pack(side="left")
+        ttk.Label(bulk_frm, text="Bulk (Excel):", style="Muted.TLabel").pack(side="left")
         ttk.Button(
             bulk_frm, text="Bulk Upload (.xlsx)", style="Primary.TButton", command=self._run_bulk_upload,
         ).pack(side="right", padx=(6, 0))
@@ -3497,7 +3506,7 @@ class AttendanceApp(tk.Tk):
         ).grid(row=0, column=4, sticky="w")
 
         flt = ttk.Frame(wrap, style="Card.TFrame")
-        flt.pack(fill="x", pady=(0, 6))
+        flt.pack(fill="x", pady=(0, 4))
         ttk.Label(flt, text="Statuses:", style="Card.TLabel").pack(side="left")
         self.mail_status_vars: dict[str, tk.BooleanVar] = {}
         for code in ("LM", "EG", "A", "HD", "CIN", "LWP"):
@@ -3507,15 +3516,18 @@ class AttendanceApp(tk.Tk):
         ttk.Label(flt, text="Extra:", style="Card.TLabel").pack(side="left", padx=(8, 2))
         self.mail_extra_status_var = tk.StringVar()
         ttk.Entry(flt, textvariable=self.mail_extra_status_var, width=10).pack(side="left", padx=(0, 8))
-        ttk.Label(flt, text="Days:", style="Card.TLabel").pack(side="left")
-        ttk.Entry(flt, textvariable=self.mail_day_from_var, width=4).pack(side="left", padx=2)
-        ttk.Label(flt, text="to", style="Card.TLabel").pack(side="left")
-        ttk.Entry(flt, textvariable=self.mail_day_to_var, width=4).pack(side="left", padx=2)
-        ttk.Label(flt, text="Search:", style="Card.TLabel").pack(side="left", padx=(10, 4))
+
+        flt2 = ttk.Frame(wrap, style="Card.TFrame")
+        flt2.pack(fill="x", pady=(0, 6))
+        ttk.Label(flt2, text="Days:", style="Card.TLabel").pack(side="left")
+        ttk.Entry(flt2, textvariable=self.mail_day_from_var, width=4).pack(side="left", padx=2)
+        ttk.Label(flt2, text="to", style="Card.TLabel").pack(side="left")
+        ttk.Entry(flt2, textvariable=self.mail_day_to_var, width=4).pack(side="left", padx=2)
+        ttk.Label(flt2, text="Search:", style="Card.TLabel").pack(side="left", padx=(10, 4))
         self.mail_search_var = tk.StringVar()
-        ttk.Entry(flt, textvariable=self.mail_search_var, width=20).pack(side="left", padx=(0, 6))
+        ttk.Entry(flt2, textvariable=self.mail_search_var, width=22).pack(side="left", padx=(0, 6))
         self.mail_search_var.trace_add("write", lambda *_: self._schedule_mail_filter())
-        ttk.Button(flt, text="Edit Selected E-mail", style="Secondary.TButton", command=self._edit_mail_recipient_email).pack(side="right")
+        ttk.Button(flt2, text="Edit Selected E-mail", style="Secondary.TButton", command=self._edit_mail_recipient_email).pack(side="right")
 
         cols = ("sel", "id", "name", "dept", "scheme", "email", "issues")
         tree_frm = ttk.Frame(wrap, style="Card.TFrame")
@@ -4034,23 +4046,26 @@ class AttendanceApp(tk.Tk):
         self.dev_search_var = tk.StringVar()
 
         top = ttk.Frame(wrap, style="Card.TFrame")
-        top.pack(fill="x", pady=(0, 6))
+        top.pack(fill="x", pady=(0, 4))
         ttk.Label(top, text="Month (MM/YYYY):", style="Card.TLabel").pack(side="left")
         ttk.Entry(top, textvariable=self.dev_month_var, width=9).pack(side="left", padx=(4, 4))
         ttk.Button(top, text="Load", style="Primary.TButton", command=self._refresh_deviations_tree).pack(side="left", padx=2)
         ttk.Button(top, text="Sync from DB", style="Secondary.TButton", command=self._sync_deviations_from_db).pack(side="left", padx=4)
-        ttk.Label(top, text="Company:", style="Card.TLabel").pack(side="left", padx=(6, 3))
-        comp_cb = ttk.Combobox(top, textvariable=self.dev_comp_var, values=["ALL", "IESG", "IAM", "KIAM"], state="readonly", width=7)
-        comp_cb.pack(side="left")
-        comp_cb.bind("<<ComboboxSelected>>", lambda _e: self._refresh_deviations_tree())
-        ttk.Label(top, text="Status:", style="Card.TLabel").pack(side="left", padx=(6, 3))
-        cb = ttk.Combobox(top, textvariable=self.dev_filter_var, values=["All", "Pending", "Complete"], state="readonly", width=9)
-        cb.pack(side="left")
-        cb.bind("<<ComboboxSelected>>", lambda _e: self._refresh_deviations_tree())
-        ttk.Label(top, text="Search:", style="Card.TLabel").pack(side="left", padx=(6, 3))
-        ttk.Entry(top, textvariable=self.dev_search_var, width=14).pack(side="left")
-        self.dev_search_var.trace_add("write", lambda *_: self._refresh_deviations_tree())
         ttk.Button(top, text="+ Mark Deviation", style="Primary.TButton", command=self._open_add_deviation_dialog).pack(side="right")
+
+        top2 = ttk.Frame(wrap, style="Card.TFrame")
+        top2.pack(fill="x", pady=(0, 6))
+        ttk.Label(top2, text="Company:", style="Card.TLabel").pack(side="left", padx=(0, 4))
+        comp_cb = ttk.Combobox(top2, textvariable=self.dev_comp_var, values=["ALL", "IESG", "IAM", "KIAM"], state="readonly", width=7)
+        comp_cb.pack(side="left", padx=(0, 10))
+        comp_cb.bind("<<ComboboxSelected>>", lambda _e: self._refresh_deviations_tree())
+        ttk.Label(top2, text="Status:", style="Card.TLabel").pack(side="left", padx=(0, 4))
+        cb = ttk.Combobox(top2, textvariable=self.dev_filter_var, values=["All", "Pending", "Complete"], state="readonly", width=9)
+        cb.pack(side="left", padx=(0, 10))
+        cb.bind("<<ComboboxSelected>>", lambda _e: self._refresh_deviations_tree())
+        ttk.Label(top2, text="Search:", style="Card.TLabel").pack(side="left", padx=(0, 4))
+        ttk.Entry(top2, textvariable=self.dev_search_var, width=20).pack(side="left")
+        self.dev_search_var.trace_add("write", lambda *_: self._refresh_deviations_tree())
 
         cols = ("sel", "dev_id", "emp_id", "name", "comp", "scheme", "date", "status", "days", "comp_off", "note", "state", "completed_at")
         tree_frm = ttk.Frame(wrap, style="Card.TFrame")
@@ -4544,15 +4559,15 @@ class AttendanceApp(tk.Tk):
         self.co_note_var = tk.StringVar()
 
         ttk.Label(add_box, text="Employee:", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=3)
-        self.co_emp_cb = ttk.Combobox(add_box, textvariable=self.co_emp_var, values=emp_choices, width=36)
+        self.co_emp_cb = ttk.Combobox(add_box, textvariable=self.co_emp_var, values=emp_choices, width=26)
         self.co_emp_cb.grid(row=0, column=1, sticky="ew", padx=8, pady=3)
         self._bind_combobox_partial_search(self.co_emp_cb, emp_choices)
 
-        ttk.Label(add_box, text="Earn Date (YYYY-MM-DD):", style="Card.TLabel").grid(row=0, column=2, sticky="w", padx=(8, 4))
-        ttk.Entry(add_box, textvariable=self.co_earn_dt_var, width=13).grid(row=0, column=3, padx=4)
+        ttk.Label(add_box, text="Earn Date:", style="Card.TLabel").grid(row=0, column=2, sticky="w", padx=(6, 4))
+        ttk.Entry(add_box, textvariable=self.co_earn_dt_var, width=11).grid(row=0, column=3, padx=4)
 
-        ttk.Label(add_box, text="CO Qty:", style="Card.TLabel").grid(row=0, column=4, sticky="w", padx=(8, 4))
-        ttk.Combobox(add_box, textvariable=self.co_qty_var, values=["0.5", "1", "1.5", "2", "2.5", "3"], width=6).grid(row=0, column=5, padx=4)
+        ttk.Label(add_box, text="CO Qty:", style="Card.TLabel").grid(row=0, column=4, sticky="w", padx=(6, 4))
+        ttk.Combobox(add_box, textvariable=self.co_qty_var, values=["0.5", "1", "1.5", "2", "2.5", "3"], width=5).grid(row=0, column=5, padx=4)
 
         ttk.Label(add_box, text="Note:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=3)
         ttk.Entry(add_box, textvariable=self.co_note_var).grid(row=1, column=1, columnspan=3, sticky="ew", padx=8, pady=3)
@@ -4710,15 +4725,18 @@ class AttendanceApp(tk.Tk):
         ttk.Button(
             btn_row, text="Rollback Sheet", style="Secondary.TButton",
             command=lambda: self._rollback_sheet(self.co_fin_var, self._refresh_co_tree),
-        ).pack(side="left", padx=(0, 8))
+        ).pack(side="left")
+
+        btn_row2 = ttk.Frame(act, style="Card.TFrame")
+        btn_row2.grid(row=2, column=0, columnspan=5, sticky="ew", pady=(6, 0))
         ttk.Button(
-            btn_row, text="Download All Records & Summary (.xlsx)", style="Primary.TButton",
-            command=self._download_co_report,
-        ).pack(side="right")
-        ttk.Button(
-            btn_row, text="Download Individual CO (.xlsx)", style="Secondary.TButton",
+            btn_row2, text="Download Individual CO (.xlsx)", style="Secondary.TButton",
             command=self._download_individual_co_report,
-        ).pack(side="right", padx=(0, 8))
+        ).pack(side="left")
+        ttk.Button(
+            btn_row2, text="Download All Records & Summary (.xlsx)", style="Primary.TButton",
+            command=self._download_co_report,
+        ).pack(side="left", padx=(8, 0))
 
         self._refresh_co_tree()
 
