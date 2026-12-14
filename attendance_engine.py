@@ -1338,8 +1338,8 @@ def generate_attendance(
         try:
             sync_master_to_db(policy)
             import_register_to_db(out_path)
-        except Exception:
-            pass
+        except Exception as exc:
+            log(f"Warning: DB sync skipped ({exc})")
         log(f"Saved attendance register to: {out_path}")
         return {
             "employees": len(blocks),
@@ -1663,7 +1663,7 @@ def update_finalised_attendance(
                 if target_set is not None and nid not in target_set:
                     continue
                 rec = master_map.get(nid)
-                emp_type = rec[4].strip().upper() if rec else _cell_text(ws_fin, f_row, 7).strip().upper()
+                emp_type = rec[4].strip().upper() if rec else _cell_text(ws_fin, f_row, type_col_map.get(id(ws_fin), 7)).strip().upper()
                 if emp_type not in ("EFSR", "ESSL+EFSR", ""):
                     continue
                 mis_nm = rec[0] if rec else _cell_text(ws_fin, f_row, 4).strip()
@@ -1774,8 +1774,8 @@ def update_finalised_attendance(
         wb_fin.save(finalised_path)
         try:
             import_register_to_db(finalised_path)
-        except Exception:
-            pass
+        except Exception as exc:
+            log(f"Warning: DB sync skipped ({exc})")
         log(f"Updated finalised file: {finalised_path}")
         return {
             "updated": updated,
@@ -1878,8 +1878,9 @@ def rollback_finalised_backup(
     shutil.copy2(str(backup_p), str(fin_p))
     try:
         import_register_to_db(str(fin_p), db_file=db_file)
-    except Exception:
-        pass
+    except Exception as exc:
+        if log_cb:
+            log_cb(f"Warning: DB sync skipped ({exc})")
     if log_cb:
         log_cb(f"Rolled back {fin_p.name} from {backup_p.name}.")
     return {"restored_path": str(fin_p), "backup_path": str(backup_p)}
@@ -2085,8 +2086,8 @@ def apply_leave_or_override(
     wb.save(sheet_path)
     try:
         import_register_to_db(sheet_path)
-    except Exception:
-        pass
+    except Exception as exc:
+        log(f"Warning: DB sync skipped ({exc})")
     log(f"Updated {updated_cells} cell(s) across {len(emp_rows)} employee(s) -> {status}.")
     return {
         "updated_cells": updated_cells,
@@ -2933,8 +2934,8 @@ def process_bulk_leave_file(
     wb.save(sheet_path)
     try:
         import_register_to_db(sheet_path)
-    except Exception:
-        pass
+    except Exception as exc:
+        log(f"Warning: DB sync skipped ({exc})")
     log(f"Bulk Leave/Override: {updated_cells} cell(s) across {len(touched_rows)} employee(s), {len(errors)} error(s).")
     return {
         "updated_cells": updated_cells,
@@ -3735,8 +3736,8 @@ def auto_utilise_comp_offs(
     wb.save(finalised_path)
     try:
         import_register_to_db(finalised_path, db_file=db_file)
-    except Exception:
-        pass
+    except Exception as exc:
+        log(f"Warning: DB sync skipped ({exc})")
     log(
         f"Auto-utilised {qty_consumed:g} Comp-OFF day(s) across {cells_updated} cell(s) "
         f"({employees_updated} employee(s)) in {finalised_path}."

@@ -335,6 +335,7 @@ class AttendanceApp(tk.Tk):
             self.log_box.configure(bg=th["entry_bg"], fg=th["text_main"])
         if hasattr(self, "theme_btn"):
             self.theme_btn.configure(text="\u2600 Light Mode" if self.theme_mode == "dark" else "\u263E Dark Mode")
+        self._apply_tree_tag_colors()
         ls = dict(self.policy.last_session) if isinstance(self.policy.last_session, dict) else {}
         ls["theme"] = self.theme_mode
         self.policy.last_session = ls
@@ -545,7 +546,41 @@ class AttendanceApp(tk.Tk):
         self.log_box.pack(fill="both", expand=True, padx=8, pady=6)
         self._syncing_session = False
         self._restore_last_session()
+        self._apply_tree_tag_colors()
         self._refresh_kpi_cards()
+
+    def _apply_tree_tag_colors(self) -> None:
+        is_dark = self.theme_mode == "dark"
+        odd_bg = "#1E293B" if is_dark else "#F8FAFC"
+        even_bg = "#111827" if is_dark else "#FFFFFF"
+        left_fg = "#FCA5A5" if is_dark else "#B91C1C"
+        for attr in ("upd_tree", "mst_tree", "co_dash_tree"):
+            tr = getattr(self, attr, None)
+            if tr is not None:
+                tr.tag_configure("odd", background=odd_bg)
+                tr.tag_configure("even", background=even_bg)
+                if attr == "mst_tree":
+                    tr.tag_configure("left_row", foreground=left_fg)
+        co_tr = getattr(self, "co_tree", None)
+        if co_tr is not None:
+            if is_dark:
+                co_tr.tag_configure("Active", background="#064E3B", foreground="#A7F3D0")
+                co_tr.tag_configure("Used", background="#1E3A8A", foreground="#BFDBFE")
+                co_tr.tag_configure("Expired", background="#7F1D1D", foreground="#FECACA")
+            else:
+                co_tr.tag_configure("Active", background="#ECFDF5", foreground="#065F46")
+                co_tr.tag_configure("Used", background="#EFF6FF", foreground="#1E3A8A")
+                co_tr.tag_configure("Expired", background="#FEF2F2", foreground="#991B1B")
+
+    @staticmethod
+    def _friendly_error(exc: Exception) -> str:
+        if isinstance(exc, PermissionError):
+            fn = getattr(exc, "filename", None) or "the target Excel file"
+            return (
+                f"Cannot access {fn} because it is currently open in Excel or locked by OneDrive.\n\n"
+                "Please close the file in Excel and try again."
+            )
+        return str(exc)
 
     def _refresh_kpi_cards(self) -> None:
         try:
@@ -756,8 +791,14 @@ class AttendanceApp(tk.Tk):
         def _on_canvas_cfg(event) -> None:
             canvas.itemconfigure(win_id, width=event.width)
 
+        def _on_mousewheel(event) -> None:
+            if event.delta:
+                canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
         card.bind("<Configure>", _on_card_cfg)
         canvas.bind("<Configure>", _on_canvas_cfg)
+        canvas.bind("<Enter>", lambda _e: canvas.bind_all("<MouseWheel>", _on_mousewheel))
+        canvas.bind("<Leave>", lambda _e: canvas.unbind_all("<MouseWheel>"))
         return card
 
     def _open_path(self, path: str, folder_only: bool = False) -> None:
@@ -1045,7 +1086,8 @@ class AttendanceApp(tk.Tk):
                 self.after(0, lambda: messagebox.showinfo("Success", msg))
             except Exception as exc:
                 self._log(f"ERROR: {exc}")
-                self.after(0, lambda: messagebox.showerror("Error", str(exc)))
+                err_msg = self._friendly_error(exc)
+                self.after(0, lambda m=err_msg: messagebox.showerror("Error", m))
             finally:
                 self._set_busy(False, "Ready")
                 self.after(0, lambda: self.gen_btn.configure(state="normal"))
@@ -1218,7 +1260,7 @@ class AttendanceApp(tk.Tk):
         except Exception as exc:
             self._log(f"ERROR: {exc}")
             if not silent:
-                messagebox.showerror("Error", str(exc))
+                messagebox.showerror("Error", self._friendly_error(exc))
 
     def _schedule_upd_filter(self) -> None:
         if self._upd_search_after is not None:
@@ -1348,7 +1390,8 @@ class AttendanceApp(tk.Tk):
                 self.after(0, lambda: messagebox.showinfo("Update Complete", msg))
             except Exception as exc:
                 self._log(f"ERROR: {exc}")
-                self.after(0, lambda: messagebox.showerror("Error", str(exc)))
+                err_msg = self._friendly_error(exc)
+                self.after(0, lambda m=err_msg: messagebox.showerror("Error", m))
             finally:
                 self._set_busy(False, "Ready")
                 self.after(0, lambda: self.upd_btn.configure(state="normal"))
@@ -2258,7 +2301,7 @@ class AttendanceApp(tk.Tk):
             self._filter_lv_employees()
             self._log(f"Loaded {len(self.sheet_employees)} employees from {Path(path).name}.")
         except Exception as exc:
-            messagebox.showerror("Error", str(exc))
+            messagebox.showerror("Error", self._friendly_error(exc))
 
     def _schedule_lv_filter(self) -> None:
         if self._lv_search_after is not None:
@@ -2367,7 +2410,8 @@ class AttendanceApp(tk.Tk):
                 )
             except Exception as exc:
                 self._log(f"ERROR: {exc}")
-                self.after(0, lambda: messagebox.showerror("Error", str(exc)))
+                err_msg = self._friendly_error(exc)
+                self.after(0, lambda m=err_msg: messagebox.showerror("Error", m))
             finally:
                 self._set_busy(False, "Ready")
                 self.after(0, lambda: self.lv_apply_btn.configure(state="normal"))
@@ -2400,7 +2444,7 @@ class AttendanceApp(tk.Tk):
                 self._open_path(path, folder_only=False)
         except Exception as exc:
             self._log(f"ERROR: {exc}")
-            messagebox.showerror("Error", str(exc))
+            messagebox.showerror("Error", self._friendly_error(exc))
 
     def _run_bulk_leave_upload(self) -> None:
         sheet_path = self.lv_file_var.get().strip()
@@ -2450,7 +2494,8 @@ class AttendanceApp(tk.Tk):
                 self.after(0, lambda: messagebox.showinfo("Bulk Leave Upload Result", msg))
             except Exception as exc:
                 self._log(f"ERROR: {exc}")
-                self.after(0, lambda: messagebox.showerror("Error", str(exc)))
+                err_msg = self._friendly_error(exc)
+                self.after(0, lambda m=err_msg: messagebox.showerror("Error", m))
             finally:
                 self._set_busy(False, "Ready")
                 self.after(0, lambda: self.lv_bulk_btn.configure(state="normal"))
@@ -3078,7 +3123,7 @@ class AttendanceApp(tk.Tk):
             )
         except Exception as exc:
             self._log(f"ERROR: {exc}")
-            messagebox.showerror("Error", str(exc))
+            messagebox.showerror("Error", self._friendly_error(exc))
 
     def _run_undo_left(self) -> None:
         items = self._get_mst_target_items()
@@ -3115,7 +3160,7 @@ class AttendanceApp(tk.Tk):
                 self._open_path(path, folder_only=False)
         except Exception as exc:
             self._log(f"ERROR: {exc}")
-            messagebox.showerror("Error", str(exc))
+            messagebox.showerror("Error", self._friendly_error(exc))
 
     def _download_master_and_left(self) -> None:
         path = filedialog.asksaveasfilename(
@@ -3137,7 +3182,7 @@ class AttendanceApp(tk.Tk):
                 self._open_path(path, folder_only=False)
         except Exception as exc:
             self._log(f"ERROR: {exc}")
-            messagebox.showerror("Error", str(exc))
+            messagebox.showerror("Error", self._friendly_error(exc))
 
     def _run_bulk_upload(self) -> None:
         bulk_path = filedialog.askopenfilename(
@@ -3176,7 +3221,8 @@ class AttendanceApp(tk.Tk):
                 self.after(0, lambda: messagebox.showinfo("Bulk Upload Result", msg))
             except Exception as exc:
                 self._log(f"ERROR: {exc}")
-                self.after(0, lambda: messagebox.showerror("Error", str(exc)))
+                err_msg = self._friendly_error(exc)
+                self.after(0, lambda m=err_msg: messagebox.showerror("Error", m))
             finally:
                 self._set_busy(False, "Ready")
 
@@ -4634,7 +4680,7 @@ class AttendanceApp(tk.Tk):
         try:
             targets = scan_pending_comp_off_targets(fin, self.policy)
         except Exception as exc:
-            messagebox.showerror("Error", str(exc))
+            messagebox.showerror("Error", self._friendly_error(exc))
             return
         if not targets:
             messagebox.showinfo(
@@ -4775,7 +4821,7 @@ class AttendanceApp(tk.Tk):
             )
         except Exception as exc:
             self._log(f"ERROR: {exc}")
-            messagebox.showerror("Error", str(exc))
+            messagebox.showerror("Error", self._friendly_error(exc))
 
     def _run_auto_utilise_co(self) -> None:
         fin = self.co_fin_var.get().strip()
@@ -4802,7 +4848,8 @@ class AttendanceApp(tk.Tk):
                 )
             except Exception as exc:
                 self._log(f"ERROR: {exc}")
-                self.after(0, lambda: messagebox.showerror("Error", str(exc)))
+                err_msg = self._friendly_error(exc)
+                self.after(0, lambda m=err_msg: messagebox.showerror("Error", m))
             finally:
                 self._set_busy(False, "Ready")
                 self.after(0, lambda: self.co_util_btn.configure(state="normal"))
@@ -4832,7 +4879,7 @@ class AttendanceApp(tk.Tk):
             )
         except Exception as exc:
             self._log(f"ERROR: {exc}")
-            messagebox.showerror("Error", str(exc))
+            messagebox.showerror("Error", self._friendly_error(exc))
 
     def _download_individual_co_report(self) -> None:
         raw_id = ""
@@ -4874,7 +4921,7 @@ class AttendanceApp(tk.Tk):
             )
         except Exception as exc:
             self._log(f"ERROR: {exc}")
-            messagebox.showerror("Error", str(exc))
+            messagebox.showerror("Error", self._friendly_error(exc))
 
     def _on_root_map(self, _event=None) -> None:
         dlg = self._active_modal

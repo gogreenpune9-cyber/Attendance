@@ -8,9 +8,13 @@ import re
 import shutil
 import sqlite3
 import sys
+import threading
 from pathlib import Path
 
 from version import APP_VERSION
+
+_DB_INIT_LOCK = threading.Lock()
+_INITIALIZED_DBS: set[str] = set()
 
 
 def db_path() -> Path:
@@ -34,26 +38,39 @@ def _legacy_db_candidates() -> list[Path]:
 def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
     """Open (and safely migrate/backup if needed) the SQLite attendance database."""
     target = db_file or db_path()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if not target.exists() and db_file is None:
-        for cand in _legacy_db_candidates():
-            if cand != target and cand.exists():
+    try:
+        cache_key = str(target.resolve())
+    except Exception:
+        cache_key = str(target)
+
+    bkp_file = target.parent / "backups" / f"attendance_pre_v{APP_VERSION}.db"
+    if cache_key in _INITIALIZED_DBS and target.exists() and bkp_file.exists():
+        return sqlite3.connect(str(target), timeout=15.0)
+
+    with _DB_INIT_LOCK:
+        if cache_key in _INITIALIZED_DBS and target.exists() and bkp_file.exists():
+            return sqlite3.connect(str(target), timeout=15.0)
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not target.exists() and db_file is None:
+            for cand in _legacy_db_candidates():
+                if cand != target and cand.exists():
+                    try:
+                        shutil.copy2(cand, target)
+                        break
+                    except Exception:
+                        pass
+        if target.exists():
+            bkp_dir = target.parent / "backups"
+            bkp_file = bkp_dir / f"attendance_pre_v{APP_VERSION}.db"
+            if not bkp_file.exists():
                 try:
-                    shutil.copy2(cand, target)
-                    break
+                    bkp_dir.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(target, bkp_file)
                 except Exception:
                     pass
-    if target.exists():
-        bkp_dir = target.parent / "backups"
-        bkp_file = bkp_dir / f"attendance_pre_v{APP_VERSION}.db"
-        if not bkp_file.exists():
-            try:
-                bkp_dir.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(target, bkp_file)
-            except Exception:
-                pass
-    conn = sqlite3.connect(str(target), timeout=15.0)
-    conn.execute("PRAGMA journal_mode=WAL;")
+        conn = sqlite3.connect(str(target), timeout=15.0)
+        conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS attendance_records (
@@ -171,6 +188,7 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
         "CREATE INDEX IF NOT EXISTS idx_co_emp_status ON comp_off_register (emp_id, status, expiry_date)"
     )
     conn.commit()
+    _INITIALIZED_DBS.add(cache_key)
     return conn
 
 
