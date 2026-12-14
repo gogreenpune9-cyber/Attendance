@@ -1029,6 +1029,81 @@ class TestCompOffRegister(unittest.TestCase):
             rec = merged_master(reopened)["9955"]
             self.assertEqual((rec[6], rec[7], rec[8]), ("West", "Pune", "Yes"))
 
+    def test_preflight_payroll_summary_and_co_rollback(self) -> None:
+        from attendance_db import add_comp_off, list_comp_offs
+        from attendance_engine import (
+            auto_utilise_comp_offs,
+            generate_payroll_summary,
+            list_backup_snapshots,
+            rollback_finalised_backup,
+            run_preflight_check,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            db_tmp = tdir / "pf_co.db"
+
+            # 1. Pre-flight check detects month mismatch & unmatched EFSR name
+            fj_p = tdir / "FormJ_Nov2026.xlsx"
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws["A1"] = "Month Ending : November 2026"
+            ws["A3"] = "Sr No."
+            ws["D3"] = "Employee Name"
+            ws.cell(row=3, column=6, value=1)
+            ws["D4"] = "Name: Akash Mohan Kumbhar"
+            ws["D5"] = "Emp Code: 1062"
+            ws["E5"] = "InTime"
+            ws["E6"] = "OutTime"
+            ws.cell(row=5, column=6, value=dt_mod.time(9, 25))
+            ws.cell(row=6, column=6, value=dt_mod.time(18, 10))
+            wb.save(fj_p)
+
+            att_p = tdir / "Attendance_Report-Dec_2026.xlsx"
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.append(["ID", "Employee", "Reporting Manager", "Type", "01-Dec-2026 Auto", "01-Dec-2026 Actual", "01-Dec-2026 Task"])
+            ws.append(["888", "Unknown Ghost Person", "", "attendance", "P", "P", "1"])
+            wb.save(att_p)
+
+            pf = run_preflight_check(str(fj_p), {"attendance": str(att_p)}, self.policy, month=11, year=2026)
+            self.assertEqual(pf["fj_ym"], (2026, 11))
+            self.assertEqual(pf["ef_ym"], (2026, 12))
+            self.assertIn("Unknown Ghost Person", pf["unmatched_efsr"])
+            self.assertGreaterEqual(len(pf["warnings"]), 2)
+
+            # 2. Payroll summary + Multi-step CO DB rollback
+            out_p = tdir / "Finalised_Nov2026.xlsx"
+            generate_attendance(str(fj_p), str(out_p), "IAM", self.policy)
+
+            # Force day 2 of 1062 to A so CO can consume it
+            wb_e = openpyxl.load_workbook(out_p)
+            ws_e = wb_e.active
+            r_1062 = next(r for r in range(6, ws_e.max_row + 1) if str(ws_e.cell(row=r, column=2).value) == "1062")
+            ws_e.cell(row=r_1062, column=11, value="A")
+            wb_e.save(out_p)
+
+            pay_xl = tdir / "Payroll_Summary.xlsx"
+            pay_res = generate_payroll_summary(str(out_p), out_path=str(pay_xl))
+            self.assertGreaterEqual(pay_res["employees"], 1)
+            self.assertIn("IAM", pay_res["companies"])
+            self.assertTrue(pay_xl.exists())
+
+            add_comp_off("1062", "1062", "IAM", "Akash Mohan Kumbhar", "2026-11-01", 1.0, db_file=db_tmp)
+            auto_utilise_comp_offs(
+                str(out_p), self.policy, day_from=2, day_to=2, ref_date="2026-11-10", db_file=db_tmp,
+            )
+            self.assertEqual(list_comp_offs(emp_id="1062", db_file=db_tmp)[0]["available_qty"], 0.0)
+
+            snaps = list_backup_snapshots(str(out_p))
+            self.assertGreaterEqual(len(snaps), 1)
+            rb = rollback_finalised_backup(str(out_p), snapshot_path=snaps[0]["path"], db_file=db_tmp)
+            self.assertTrue(rb["co_restored"])
+            self.assertEqual(list_comp_offs(emp_id="1062", db_file=db_tmp)[0]["available_qty"], 1.0)
+            wb_after = openpyxl.load_workbook(out_p, data_only=True)
+            self.assertEqual(wb_after.active.cell(row=r_1062, column=11).value, "A")
+            wb_after.close()
+
 
 if __name__ == "__main__":
     unittest.main()

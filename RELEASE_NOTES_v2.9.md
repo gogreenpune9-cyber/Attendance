@@ -34,13 +34,16 @@ AttendanceGen is a standalone Windows desktop application (`AttendanceGen_2.9.ex
 - **Modern Sidebar Dashboard UI** ([app.py](file:///c:/Users/SmartiAM/Attendance/app.py)):
   - Redesigned into a modern **Slate + Indigo** dashboard with a **dark left navigation sidebar** (`#0F172A`, active `#4F46E5` pill, crisp section icons), minimalist top section header, and database stats card in the sidebar footer.
   - **Live 4-Card KPI Summary Strip**: Shows **Active Employees**, **EFSR / Hybrid Staff**, **Pending Deviations**, and **Active Comp-OFFs** above the workspace (clicking any KPI card jumps directly to that tab).
-  - **Dark / Light Theme Toggle**: One-click `Dark Mode` / `Light Mode` button in the top header bar, persisted in `config.json` (`last_session["theme"]`).
-  - Collapsible **Activity Log** (`Show Log` / `Hide Log` toggle in the status bar; collapsed by default and auto-opens on errors).
-  - Compact collapsible **EFSR Reports** panel (`0/5 EFSR files loaded` live badge + `Show Files` / `Hide Files` toggle).
-  - Vertically scrollable containers (`_make_scrollable_card`) on **1. Generate** and **2. Update Finalised**, plus horizontal scrollbars on wide tables (**Tab 5**, **Tab 8**).
-- **Cross-Tab Session Carry-Over & Rollback Last Update** ([app.py](file:///c:/Users/SmartiAM/Attendance/app.py), [attendance_engine.py](file:///c:/Users/SmartiAM/Attendance/attendance_engine.py), [config_store.py](file:///c:/Users/SmartiAM/Attendance/config_store.py)):
+  - **Dark / Light Theme Toggle**: One-click `Dark Mode` / `Light Mode` button in the top header bar, persisted in `config.json` (`last_session["theme"]`), including modal dialogs and Treeview row tags.
+  - **Quick Filter Pills & Recent Files Dropdowns**: Added `Company`, `Type`, and `Scheme` quick filters in **2. Update Finalised** and **5. Employees & LEFT**, plus Recent Files combobox dropdowns on Form J and Finalised File pickers.
+  - **Monthly Payroll Summary & Pre-Flight Check** ([attendance_engine.py](file:///c:/Users/SmartiAM/Attendance/attendance_engine.py)):
+    - Added **`Payroll Summary (.xlsx)`** viewer and 2-sheet Excel export (`Company_Summary` + `Employee_Payroll_Summary` with `Payable Days`) on **1. Generate** and **2. Update Finalised**.
+    - Added **Pre-Flight Check** (`run_preflight_check`) warning on Form J vs EFSR month/year mismatches or unmatched EFSR employee names before running.
+  - Collapsible **Activity Log** (`Show Log` / `Hide Log` toggle in the status bar; collapsed by default and auto-opens on errors) and compact collapsible **EFSR Reports** panel (`0/5 EFSR files loaded`).
+  - Vertically scrollable containers (`_make_scrollable_card` with mousewheel support) on **1. Generate** and **2. Update Finalised**, plus horizontal scrollbars on wide tables (**Tab 5**, **Tab 8**).
+- **Cross-Tab Session Carry-Over & Multi-Step Rollback (with CO DB Sync)** ([app.py](file:///c:/Users/SmartiAM/Attendance/app.py), [attendance_engine.py](file:///c:/Users/SmartiAM/Attendance/attendance_engine.py), [attendance_db.py](file:///c:/Users/SmartiAM/Attendance/attendance_db.py), [config_store.py](file:///c:/Users/SmartiAM/Attendance/config_store.py)):
   - Last-used **Form J**, **Finalised Attendance**, **EFSR** folder/files, **Month**, and **Year** automatically sync across tabs (**Tab 1**, **Tab 2**, **Tab 4**, **Tab 5**, **Tab 6**, **Tab 8**) and persist in `config.json` (`last_session`) across restarts.
-  - Added **`Rollback Last Update` / `Rollback Sheet`** (`rollback_finalised_backup`) across **Tab 2**, **Tab 4**, **Tab 5**, and **Tab 8** to restore the automatic `*_backup.xlsx` file and re-sync SQLite.
+  - Added timestamped multi-step backups in `_backups/` (`list_backup_snapshots`, keeping last 15 per file) alongside `*_backup.xlsx`, plus **Comp-OFF DB snapshot & restore** (`snapshot_comp_off_state` / `restore_comp_off_state`) when rolling back after `Auto-Utilise CO`.
 - **ESSL+EFSR Combined First-In / Last-Out Timings** ([attendance_engine.py](file:///c:/Users/SmartiAM/Attendance/attendance_engine.py)):
   - Added `_combine_essl_efsr_punches` in both `generate_attendance` and `update_finalised_attendance` for `ESSL+EFSR` employees: compares Form J (`InTime`/`OutTime`) and EFSR (`check_in_time`/`check_out_time`) to take **`First In = min(Ins)`** and **`Last Out = max(Outs)`**, then runs `evaluate_day` on the combined working hours (while still honoring EFSR `L`/`L_NA` leave overrides).
 - **Grace Period Exhaustion Rule** ([attendance_engine.py](file:///c:/Users/SmartiAM/Attendance/attendance_engine.py)):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import calendar
 import datetime as dt_mod
+import json
 import os
 import re
 import shutil
@@ -30,6 +31,8 @@ from attendance_db import (
     load_master_extra_from_db,
     parse_months_input,
     query_proofs_for_months,
+    restore_comp_off_state,
+    snapshot_comp_off_state,
     upsert_attendance_rows,
     upsert_master_employees,
 )
@@ -1383,6 +1386,50 @@ def _find_day_header(ws, mo: int, yr: int) -> tuple[int, dict[int, int]] | None:
     return None
 
 
+def _sync_master_types_in_fin(
+    wb_fin,
+    row_map: dict[str, tuple[object, int, dict[int, int]]],
+    type_col_map: dict[int, int],
+    dup_keys: set[str],
+    excl_set: set[str],
+    target_set: set[str] | None,
+    master_map: dict[str, tuple[str, ...]],
+    policy: PolicyConfig,
+    log: Callable[[str], None],
+) -> tuple[int, set[str]]:
+    """Sync Type column mismatches in finalised workbook from Database Master."""
+    type_updated = 0
+    type_changed_ids: set[str] = set()
+    for k, (ws_fin, f_row, _f_day) in row_map.items():
+        if k in dup_keys:
+            continue
+        t_col = type_col_map.get(id(ws_fin))
+        if t_col is None:
+            continue
+        emp_code = _cell_text(ws_fin, f_row, 2).strip() or k
+        nid = norm_id(emp_code)
+        if nid in excl_set or is_left_id(emp_code, policy):
+            continue
+        if target_set is not None and nid not in target_set:
+            continue
+        rec = master_map.get(nid)
+        if not rec:
+            continue
+        master_type = (rec[4] or "").strip()
+        sheet_type = _cell_text(ws_fin, f_row, t_col).strip()
+        if master_type and sheet_type.upper() != master_type.upper():
+            ws_fin.cell(row=f_row, column=t_col, value=master_type)
+            type_updated += 1
+            type_changed_ids.add(nid)
+            emp_nm = _cell_text(ws_fin, f_row, 4).strip() or rec[0] or emp_code
+            _log_sheet_change(
+                wb_fin, "Update Finalised (Master Sync)", emp_code, emp_nm,
+                f"Type mismatch corrected: {sheet_type or '(Blank)'} -> {master_type}",
+            )
+            log(f"Synced Type for {emp_code} ({emp_nm}): {sheet_type or '(Blank)'} -> {master_type}")
+    return type_updated, type_changed_ids
+
+
 def update_finalised_attendance(
     form_j_path: str,
     finalised_path: str,
@@ -1460,8 +1507,7 @@ def update_finalised_attendance(
         if lo < 1 or hi < lo or hi > days_in_mo:
             raise ValueError(f"Invalid day range {lo}..{hi} for {mo}/{yr} (daysInMonth={days_in_mo}).")
 
-        backup_path = str(fin_p.with_name(f"{fin_p.stem}_backup{fin_p.suffix}"))
-        shutil.copy2(finalised_path, backup_path)
+        backup_path = _create_backup_snapshot(finalised_path)
         log(f"Backup saved: {backup_path}")
 
         keep_vba = fin_p.suffix.lower() == ".xlsm"
@@ -1513,34 +1559,9 @@ def update_finalised_attendance(
         fj_punched_days: dict[str, set[int]] = {}
         fj_filled_absent: dict[str, set[int]] = {}
 
-        # Sync Type column in finalised workbook from Database Master if mismatched
-        for k, (ws_fin, f_row, _f_day) in row_map.items():
-            if k in dup_keys:
-                continue
-            t_col = type_col_map.get(id(ws_fin))
-            if t_col is None:
-                continue
-            emp_code = _cell_text(ws_fin, f_row, 2).strip() or k
-            nid = norm_id(emp_code)
-            if nid in excl_set or is_left_id(emp_code, policy):
-                continue
-            if target_set is not None and nid not in target_set:
-                continue
-            rec = master_map.get(nid)
-            if not rec:
-                continue
-            master_type = (rec[4] or "").strip()
-            sheet_type = _cell_text(ws_fin, f_row, t_col).strip()
-            if master_type and sheet_type.upper() != master_type.upper():
-                ws_fin.cell(row=f_row, column=t_col, value=master_type)
-                type_updated += 1
-                type_changed_ids.add(nid)
-                emp_nm = _cell_text(ws_fin, f_row, 4).strip() or rec[0] or emp_code
-                _log_sheet_change(
-                    wb_fin, "Update Finalised (Master Sync)", emp_code, emp_nm,
-                    f"Type mismatch corrected: {sheet_type or '(Blank)'} -> {master_type}",
-                )
-                log(f"Synced Type for {emp_code} ({emp_nm}): {sheet_type or '(Blank)'} -> {master_type}")
+        type_updated, type_changed_ids = _sync_master_types_in_fin(
+            wb_fin, row_map, type_col_map, dup_keys, excl_set, target_set, master_map, policy, log,
+        )
 
         for src, hdr_row, name_col, s_day_col, s_max_day in parsed_sheets:
             for r in range(hdr_row + 1, src.max_row + 1):
@@ -1863,16 +1884,74 @@ def _get_attendance_sheet(wb) -> tuple[object, int, int]:
     raise ValueError("Selected sheet does not look like an attendance register (missing 'Sr No' in A4).")
 
 
+def _create_backup_snapshot(
+    file_path: str,
+    save_co_snapshot: bool = False,
+    db_file: Path | None = None,
+) -> str:
+    """Save *_backup.<ext> plus a timestamped snapshot in _backups/ (and optional CO DB snapshot)."""
+    src = Path(file_path)
+    backup_p = src.with_name(f"{src.stem}_backup{src.suffix}")
+    shutil.copy2(str(src), str(backup_p))
+    ts = dt_mod.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    bkp_dir = src.parent / "_backups"
+    ts_p = bkp_dir / f"{src.stem}_{ts}{src.suffix}"
+    try:
+        bkp_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(str(src), str(ts_p))
+        existing = sorted(bkp_dir.glob(f"{src.stem}_*{src.suffix}"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in existing[15:]:
+            try:
+                old.unlink()
+                co_old = old.with_name(old.name + ".co.json")
+                if co_old.exists():
+                    co_old.unlink()
+            except Exception:
+                pass
+    except Exception:
+        pass
+    if save_co_snapshot:
+        try:
+            co_rows = snapshot_comp_off_state(db_file=db_file)
+            payload = json.dumps(co_rows)
+            backup_p.with_name(backup_p.name + ".co.json").write_text(payload, encoding="utf-8")
+            if ts_p.exists():
+                ts_p.with_name(ts_p.name + ".co.json").write_text(payload, encoding="utf-8")
+        except Exception:
+            pass
+    return str(backup_p)
+
+
+def list_backup_snapshots(finalised_path: str) -> list[dict[str, str]]:
+    """Return available backup snapshots (newest first) for a finalised workbook."""
+    fin_p = Path(finalised_path)
+    snaps: list[dict[str, str]] = []
+    bkp_dir = fin_p.parent / "_backups"
+    if bkp_dir.exists():
+        files = sorted(bkp_dir.glob(f"{fin_p.stem}_*{fin_p.suffix}"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for p in files:
+            ts_lbl = dt_mod.datetime.fromtimestamp(p.stat().st_mtime).strftime("%d-%b-%Y %H:%M:%S")
+            has_co = " (with CO DB)" if p.with_name(p.name + ".co.json").exists() else ""
+            snaps.append({"path": str(p), "label": f"{ts_lbl} — {p.name}{has_co}"})
+    latest_p = fin_p.with_name(f"{fin_p.stem}_backup{fin_p.suffix}")
+    if latest_p.exists():
+        ts_lbl = dt_mod.datetime.fromtimestamp(latest_p.stat().st_mtime).strftime("%d-%b-%Y %H:%M:%S")
+        has_co = " (with CO DB)" if latest_p.with_name(latest_p.name + ".co.json").exists() else ""
+        snaps.append({"path": str(latest_p), "label": f"Latest Backup ({ts_lbl}) — {latest_p.name}{has_co}"})
+    return snaps
+
+
 def rollback_finalised_backup(
     finalised_path: str,
+    snapshot_path: str | None = None,
     log_cb: Callable[[str], None] | None = None,
     db_file: Path | None = None,
-) -> dict[str, str]:
-    """Restore a finalised Excel file from its automatic *_backup file and sync SQLite."""
+) -> dict[str, object]:
+    """Restore a finalised Excel file from *_backup or a timestamped snapshot, syncing SQLite & CO DB."""
     fin_p = Path(finalised_path)
     if not finalised_path or not str(finalised_path).strip():
         raise ValueError("Please select a Finalised Attendance file first.")
-    backup_p = fin_p.with_name(f"{fin_p.stem}_backup{fin_p.suffix}")
+    backup_p = Path(snapshot_path) if snapshot_path else fin_p.with_name(f"{fin_p.stem}_backup{fin_p.suffix}")
     if not backup_p.exists():
         raise FileNotFoundError(f"No backup file found to rollback: {backup_p}")
     shutil.copy2(str(backup_p), str(fin_p))
@@ -1881,9 +1960,20 @@ def rollback_finalised_backup(
     except Exception as exc:
         if log_cb:
             log_cb(f"Warning: DB sync skipped ({exc})")
+    co_restored = False
+    co_json_p = backup_p.with_name(backup_p.name + ".co.json")
+    if co_json_p.exists():
+        try:
+            co_rows = json.loads(co_json_p.read_text(encoding="utf-8"))
+            if isinstance(co_rows, list):
+                restore_comp_off_state(co_rows, db_file=db_file)
+                co_restored = True
+        except Exception as exc:
+            if log_cb:
+                log_cb(f"Warning: Comp-OFF DB rollback skipped ({exc})")
     if log_cb:
-        log_cb(f"Rolled back {fin_p.name} from {backup_p.name}.")
-    return {"restored_path": str(fin_p), "backup_path": str(backup_p)}
+        log_cb(f"Rolled back {fin_p.name} from {backup_p.name}" + (" (+ Comp-OFF DB restored)." if co_restored else "."))
+    return {"restored_path": str(fin_p), "backup_path": str(backup_p), "co_restored": co_restored}
 
 
 def _log_sheet_change(wb, action: str, emp_id: str, name: str, details: str) -> None:
@@ -2038,8 +2128,7 @@ def apply_leave_or_override(
     if not emp_rows:
         raise ValueError("No employees selected.")
 
-    backup_path = str(p.with_name(f"{p.stem}_backup{p.suffix}"))
-    shutil.copy2(sheet_path, backup_path)
+    backup_path = _create_backup_snapshot(sheet_path)
     log(f"Backup saved: {backup_path}")
 
     keep_vba = p.suffix.lower() == ".xlsm"
@@ -2121,8 +2210,7 @@ def mark_employees_left(
         p = Path(sheet_path)
         if p.suffix.lower() not in (".xlsx", ".xlsm"):
             raise ValueError("Attendance file must be .xlsx or .xlsm.")
-        backup_path = str(p.with_name(f"{p.stem}_backup{p.suffix}"))
-        shutil.copy2(sheet_path, backup_path)
+        backup_path = _create_backup_snapshot(sheet_path)
         log(f"Backup saved: {backup_path}")
 
         keep_vba = p.suffix.lower() == ".xlsm"
@@ -2206,8 +2294,7 @@ def add_employee_to_sheet(
         p = Path(sheet_path)
         if p.suffix.lower() not in (".xlsx", ".xlsm"):
             raise ValueError("Attendance file must be .xlsx or .xlsm.")
-        backup_path = str(p.with_name(f"{p.stem}_backup{p.suffix}"))
-        shutil.copy2(sheet_path, backup_path)
+        backup_path = _create_backup_snapshot(sheet_path)
         log(f"Backup saved: {backup_path}")
 
         keep_vba = p.suffix.lower() == ".xlsm"
@@ -2341,8 +2428,7 @@ def update_employee_details(
         p = Path(sheet_path)
         if p.suffix.lower() not in (".xlsx", ".xlsm"):
             raise ValueError("Attendance file must be .xlsx or .xlsm.")
-        backup_path = str(p.with_name(f"{p.stem}_backup{p.suffix}"))
-        shutil.copy2(sheet_path, backup_path)
+        backup_path = _create_backup_snapshot(sheet_path)
         log(f"Backup saved: {backup_path}")
 
         keep_vba = p.suffix.lower() == ".xlsm"
@@ -2516,8 +2602,7 @@ def process_bulk_employee_file(
         p = Path(sheet_path)
         if p.suffix.lower() not in (".xlsx", ".xlsm"):
             raise ValueError("Attendance file must be .xlsx or .xlsm.")
-        backup_path = str(p.with_name(f"{p.stem}_backup{p.suffix}"))
-        shutil.copy2(sheet_path, backup_path)
+        backup_path = _create_backup_snapshot(sheet_path)
         log(f"Backup saved: {backup_path}")
         wb_sheet = openpyxl.load_workbook(sheet_path, keep_vba=(p.suffix.lower() == ".xlsm"))
         att_sheets = _iter_attendance_sheets(wb_sheet)
@@ -2859,8 +2944,7 @@ def process_bulk_leave_file(
     if not ops:
         raise ValueError("No rows found in the bulk Leave/Override Excel file.")
 
-    backup_path = str(p.with_name(f"{p.stem}_backup{p.suffix}"))
-    shutil.copy2(sheet_path, backup_path)
+    backup_path = _create_backup_snapshot(sheet_path)
     log(f"Backup saved: {backup_path}")
 
     wb = openpyxl.load_workbook(sheet_path, keep_vba=(p.suffix.lower() == ".xlsm"))
@@ -3623,8 +3707,7 @@ def auto_utilise_comp_offs(
     if not fin_p.exists() or fin_p.suffix.lower() not in (".xlsx", ".xlsm"):
         raise ValueError("Finalised Attendance file must be an existing .xlsx or .xlsm.")
 
-    backup_path = str(fin_p.with_name(f"{fin_p.stem}_backup{fin_p.suffix}"))
-    shutil.copy2(finalised_path, backup_path)
+    backup_path = _create_backup_snapshot(finalised_path, save_co_snapshot=True, db_file=db_file)
     log(f"Backup saved: {backup_path}")
 
     ph_set = set(policy.public_holidays)
@@ -3877,4 +3960,205 @@ def export_comp_off_report(
         "pending": tot_pend,
         "expired": tot_exp,
         "out_path": out_path,
+    }
+
+
+def run_preflight_check(
+    form_j_path: str,
+    efsr_paths: dict[str, str] | None,
+    policy: PolicyConfig,
+    month: int | None = None,
+    year: int | None = None,
+) -> dict[str, object]:
+    """Validate Form J vs EFSR month/year alignment and detect unmatched EFSR names before running."""
+    warnings: list[str] = []
+    fj_ym: tuple[int, int] | None = None
+    ef_ym: tuple[int, int] | None = None
+    unmatched_efsr: list[str] = []
+
+    has_fj = bool(form_j_path and str(form_j_path).strip() and os.path.exists(form_j_path))
+    if has_fj:
+        wb_src = None
+        tmp_dir = None
+        try:
+            wb_src, tmp_dir = _open_workbook_with_xls_support(form_j_path, data_only=True)
+            mo_fj, yr_fj, _, _, _ = _iter_form_j_sheets(wb_src)
+            fj_ym = (yr_fj, mo_fj)
+        except Exception as exc:
+            warnings.append(f"Form J header check failed: {exc}")
+        finally:
+            if wb_src is not None:
+                wb_src.close()
+            if tmp_dir and os.path.isdir(tmp_dir):
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    master_map = merged_master(policy)
+    if efsr_paths and any(str(v).strip() for v in efsr_paths.values()):
+        try:
+            ds = load_efsr_dataset(efsr_paths, master_map)
+            if ds.year and ds.month:
+                ef_ym = (ds.year, ds.month)
+            unmatched_efsr = sorted(
+                emp.emp_name or k[5:]
+                for k, emp in ds.employees.items()
+                if k.startswith("NAME:")
+            )
+            if unmatched_efsr:
+                preview = ", ".join(unmatched_efsr[:6])
+                extra = f" (+{len(unmatched_efsr) - 6} more)" if len(unmatched_efsr) > 6 else ""
+                warnings.append(f"{len(unmatched_efsr)} EFSR name(s) not matched in Master: {preview}{extra}")
+        except Exception as exc:
+            warnings.append(f"EFSR pre-flight check failed: {exc}")
+
+    if fj_ym and ef_ym and fj_ym != ef_ym:
+        warnings.append(
+            f"Month/Year mismatch: Form J is {fj_ym[1]:02d}/{fj_ym[0]}, while EFSR is {ef_ym[1]:02d}/{ef_ym[0]}."
+        )
+    if month and year:
+        req_ym = (int(year), int(month))
+        if fj_ym and fj_ym != req_ym:
+            warnings.append(f"Selected Month/Year ({month:02d}/{year}) differs from Form J ({fj_ym[1]:02d}/{fj_ym[0]}).")
+        if ef_ym and ef_ym != req_ym:
+            warnings.append(f"Selected Month/Year ({month:02d}/{year}) differs from EFSR ({ef_ym[1]:02d}/{ef_ym[0]}).")
+
+    return {
+        "warnings": warnings,
+        "fj_ym": fj_ym,
+        "ef_ym": ef_ym,
+        "unmatched_efsr": unmatched_efsr,
+    }
+
+
+def generate_payroll_summary(register_path: str, out_path: str | None = None) -> dict[str, object]:
+    """Compute company-wise and employee-wise monthly payroll summary from a Finalised Attendance workbook."""
+    if not register_path or not os.path.exists(register_path):
+        raise FileNotFoundError(f"Attendance file not found: {register_path}")
+
+    wb = openpyxl.load_workbook(register_path, data_only=True)
+    try:
+        sheets = _iter_attendance_sheets(wb)
+        if not sheets:
+            raise ValueError("No valid attendance sheets found in workbook.")
+
+        emp_rows: list[dict[str, object]] = []
+        comp_totals: dict[str, dict[str, float]] = {}
+        codes = ("P", "LM", "EG", "HD", "A", "WO", "PH", "L", "WFH", "CO", "COHD", "PW", "HW", "P-NT")
+
+        for ws, _, col_sum in sheets:
+            fdc = _first_day_col(ws)
+            last_day_c = col_sum - 1
+            hdr_map = {
+                _cell_text(ws, 4, c).strip().lower(): c
+                for c in range(1, ws.max_column + 1)
+            }
+            c_out = hdr_map.get("outstation days")
+            c_ext = hdr_map.get("extra days")
+
+            for r in range(6, ws.max_row + 1):
+                eid = _cell_text(ws, r, 2).strip()
+                if not eid:
+                    continue
+                comp = _cell_text(ws, r, 6).strip() or ws.title
+                name = _cell_text(ws, r, 4).strip() or _cell_text(ws, r, 5).strip()
+                dept = _cell_text(ws, r, 3).strip()
+                emp_type = _cell_text(ws, r, 7).strip()
+                scheme = _cell_text(ws, r, 9).strip() if fdc >= 10 else ""
+
+                counts = {k: 0 for k in codes}
+                for c in range(fdc, last_day_c + 1):
+                    st = _cell_text(ws, r, c).strip().upper()
+                    if st in counts:
+                        counts[st] += 1
+
+                try:
+                    out_d = float(ws.cell(row=r, column=c_out).value or 0) if c_out else 0.0
+                except (TypeError, ValueError):
+                    out_d = 0.0
+                try:
+                    ext_d = float(ws.cell(row=r, column=c_ext).value or 0) if c_ext else 0.0
+                except (TypeError, ValueError):
+                    ext_d = 0.0
+
+                payable = (
+                    counts["P"] + counts["LM"] + counts["EG"] + counts["WO"] + counts["PH"]
+                    + counts["L"] + counts["WFH"] + counts["CO"] + counts["PW"] + counts["P-NT"]
+                    + 0.5 * (counts["HD"] + counts["COHD"] + counts["HW"])
+                    + ext_d
+                )
+                row_d = {
+                    "emp_id": eid, "name": name, "dept": dept, "company": comp,
+                    "type": emp_type, "scheme": scheme, **counts,
+                    "outstation_days": out_d, "extra_days": ext_d, "payable_days": round(payable, 2),
+                }
+                emp_rows.append(row_d)
+
+                ct = comp_totals.setdefault(comp, {**{k: 0.0 for k in codes}, "employees": 0.0, "outstation_days": 0.0, "extra_days": 0.0, "payable_days": 0.0})
+                ct["employees"] += 1
+                for k in codes:
+                    ct[k] += counts[k]
+                ct["outstation_days"] += out_d
+                ct["extra_days"] += ext_d
+                ct["payable_days"] += payable
+    finally:
+        wb.close()
+
+    if out_path:
+        out_wb = openpyxl.Workbook()
+        ws_c = out_wb.active
+        ws_c.title = "Company_Summary"
+        thin = Side(style="thin", color="CBD5E1")
+        bdr = Border(left=thin, right=thin, top=thin, bottom=thin)
+        hdr_fill = PatternFill(start_color="312E81", end_color="312E81", fill_type="solid")
+        hdr_font = Font(color="FFFFFF", bold=True)
+        center = Alignment(horizontal="center", vertical="center")
+
+        c_headers = ["Company", "Employees", "P", "LM", "EG", "HD", "A", "WO", "PH", "L", "WFH", "CO", "COHD", "PW", "HW", "P-NT", "Outstation Days", "Extra Days", "Payable Days"]
+        ws_c.append(c_headers)
+        for ci in range(1, len(c_headers) + 1):
+            cel = ws_c.cell(row=1, column=ci)
+            cel.fill = hdr_fill
+            cel.font = hdr_font
+            cel.alignment = center
+            cel.border = bdr
+
+        for comp, ct in sorted(comp_totals.items()):
+            vals = [comp, int(ct["employees"]), *(int(ct[k]) for k in codes), round(ct["outstation_days"], 2), round(ct["extra_days"], 2), round(ct["payable_days"], 2)]
+            ws_c.append(vals)
+            for ci in range(1, len(c_headers) + 1):
+                cel = ws_c.cell(row=ws_c.max_row, column=ci)
+                cel.border = bdr
+                if ci >= 2:
+                    cel.alignment = center
+
+        ws_e = out_wb.create_sheet("Employee_Payroll_Summary")
+        e_headers = ["Emp ID", "Name", "Department", "Company", "Type", "Scheme", *codes, "Outstation Days", "Extra Days", "Payable Days"]
+        ws_e.append(e_headers)
+        for ci in range(1, len(e_headers) + 1):
+            cel = ws_e.cell(row=1, column=ci)
+            cel.fill = hdr_fill
+            cel.font = hdr_font
+            cel.alignment = center
+            cel.border = bdr
+        for er in emp_rows:
+            vals = [er["emp_id"], er["name"], er["dept"], er["company"], er["type"], er["scheme"], *(er[k] for k in codes), er["outstation_days"], er["extra_days"], er["payable_days"]]
+            ws_e.append(vals)
+            for ci in range(1, len(e_headers) + 1):
+                cel = ws_e.cell(row=ws_e.max_row, column=ci)
+                cel.border = bdr
+                if ci == 1:
+                    cel.number_format = "@"
+                if ci >= 7:
+                    cel.alignment = center
+
+        for ws_x in (ws_c, ws_e):
+            ws_x.freeze_panes = "A2"
+            for ci in range(1, ws_x.max_column + 1):
+                ws_x.column_dimensions[get_column_letter(ci)].width = 16 if ci <= 4 else 11
+        out_wb.save(out_path)
+
+    return {
+        "employees": len(emp_rows),
+        "companies": comp_totals,
+        "rows": emp_rows,
+        "out_path": out_path or "",
     }

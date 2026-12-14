@@ -37,6 +37,7 @@ from attendance_engine import (
     export_comp_off_report,
     export_master_and_left,
     generate_attendance,
+    generate_payroll_summary,
     get_employee_email,
     get_status_colors,
     hm,
@@ -44,6 +45,7 @@ from attendance_engine import (
     import_register_to_db,
     is_left_id,
     list_available_months,
+    list_backup_snapshots,
     load_sheet_employees,
     load_sheet_employees_multi,
     mark_employees_left,
@@ -57,6 +59,7 @@ from attendance_engine import (
     query_db_for_emails,
     restore_master_extra_from_db,
     rollback_finalised_backup,
+    run_preflight_check,
     scan_attendance_for_emails,
     scan_pending_comp_off_targets,
     send_attendance_emails,
@@ -639,12 +642,25 @@ class AttendanceApp(tk.Tk):
             if form_j is not None:
                 val = form_j.strip()
                 ls["form_j_path"] = val
+                if val:
+                    rec_fj = [x for x in ls.get("recent_form_j", []) if isinstance(x, str) and x != val]
+                    ls["recent_form_j"] = [val] + rec_fj[:7]
+                    for cb_nm in ("gen_src_cb", "upd_src_cb"):
+                        cb = getattr(self, cb_nm, None)
+                        if cb is not None:
+                            cb.configure(values=ls["recent_form_j"])
                 for v in (self.gen_src_var, self.upd_src_var):
                     if v.get().strip() != val:
                         v.set(val)
             if finalised is not None:
                 val = finalised.strip()
                 ls["finalised_path"] = val
+                if val:
+                    rec_fin = [x for x in ls.get("recent_finalised", []) if isinstance(x, str) and x != val]
+                    ls["recent_finalised"] = [val] + rec_fin[:7]
+                    cb_f = getattr(self, "upd_fin_cb", None)
+                    if cb_f is not None:
+                        cb_f.configure(values=ls["recent_finalised"])
                 for v in (self.upd_fin_var, self.lv_file_var, self.mst_sheet_var, self.mail_sheet_var, self.co_fin_var):
                     if v.get().strip() != val:
                         v.set(val)
@@ -685,10 +701,23 @@ class AttendanceApp(tk.Tk):
         self._syncing_session = True
         try:
             fj = str(ls.get("form_j_path") or "").strip()
+            rec_fj = [x for x in ls.get("recent_form_j", []) if isinstance(x, str) and x.strip()]
+            if fj and fj not in rec_fj:
+                rec_fj.insert(0, fj)
+            for cb_nm in ("gen_src_cb", "upd_src_cb"):
+                cb = getattr(self, cb_nm, None)
+                if cb is not None and rec_fj:
+                    cb.configure(values=rec_fj)
             if fj:
                 self.gen_src_var.set(fj)
                 self.upd_src_var.set(fj)
             fin = str(ls.get("finalised_path") or "").strip()
+            rec_fin = [x for x in ls.get("recent_finalised", []) if isinstance(x, str) and x.strip()]
+            if fin and fin not in rec_fin:
+                rec_fin.insert(0, fin)
+            cb_f = getattr(self, "upd_fin_cb", None)
+            if cb_f is not None and rec_fin:
+                cb_f.configure(values=rec_fin)
             if fin:
                 self.upd_fin_var.set(fin)
                 self.lv_file_var.set(fin)
@@ -726,26 +755,127 @@ class AttendanceApp(tk.Tk):
             messagebox.showwarning("Missing File", "Select a valid Finalised Attendance file first.")
             return
         fin_p = Path(fin)
-        bak_p = fin_p.with_name(f"{fin_p.stem}_backup{fin_p.suffix}")
-        if not bak_p.exists():
-            messagebox.showwarning("No Backup Found", f"Backup file not found:\n{bak_p}")
+        snaps = list_backup_snapshots(fin)
+        if not snaps:
+            messagebox.showwarning("No Backup Found", f"No backup snapshots found for:\n{fin_p.name}")
             return
-        if not messagebox.askyesno(
-            "Confirm Rollback Last Update",
-            f"Restore:\n{fin_p.name}\n\nfrom backup:\n{bak_p.name}?\n\nThis will undo the last update saved to {fin_p.name}.",
-        ):
-            return
+
+        chosen_snap = snaps[0]["path"]
+        if len(snaps) > 1:
+            dlg = tk.Toplevel(self)
+            dlg.title(f"Rollback History - {fin_p.name}")
+            dlg.geometry("620x340")
+            self._setup_modal_dialog(dlg)
+            frm = ttk.Frame(dlg, style="Card.TFrame", padding=14)
+            frm.pack(fill="both", expand=True)
+            ttk.Label(frm, text=f"Select backup snapshot to restore into {fin_p.name}:", style="Card.TLabel").pack(anchor="w", pady=(0, 8))
+            lb = tk.Listbox(
+                frm, font=("Segoe UI", 9), height=10,
+                bg=self._cur_theme()["entry_bg"], fg=self._cur_theme()["text_main"],
+                selectbackground=ACCENT, selectforeground="#FFFFFF",
+            )
+            for s in snaps:
+                lb.insert("end", s["label"])
+            lb.selection_set(0)
+            lb.pack(fill="both", expand=True, pady=4)
+            picked = {"path": ""}
+
+            def _ok() -> None:
+                sel = lb.curselection()
+                if sel:
+                    picked["path"] = snaps[sel[0]]["path"]
+                dlg.destroy()
+
+            btns = ttk.Frame(frm, style="Card.TFrame")
+            btns.pack(fill="x", pady=(8, 0))
+            ttk.Button(btns, text="Restore Selected", style="Primary.TButton", command=_ok).pack(side="right", padx=(6, 0))
+            ttk.Button(btns, text="Cancel", style="Secondary.TButton", command=dlg.destroy).pack(side="right")
+            dlg.wait_window()
+            if not picked["path"]:
+                return
+            chosen_snap = picked["path"]
+        else:
+            if not messagebox.askyesno(
+                "Confirm Rollback Last Update",
+                f"Restore:\n{fin_p.name}\n\nfrom backup:\n{Path(chosen_snap).name}?",
+            ):
+                return
+
         try:
-            res = rollback_finalised_backup(fin, log_cb=self._log)
+            res = rollback_finalised_backup(fin, snapshot_path=chosen_snap, log_cb=self._log)
             if after_cb:
                 after_cb()
+            self._refresh_kpi_cards()
+            extra = "\n\nComp-OFF Register DB was also restored to its pre-update state." if res.get("co_restored") else ""
             messagebox.showinfo(
                 "Rollback Complete",
-                f"Restored:\n{res['restored_path']}\n\nfrom:\n{res['backup_path']}",
+                f"Restored:\n{res['restored_path']}\n\nfrom:\n{res['backup_path']}{extra}",
             )
         except Exception as exc:
             self._log(f"ERROR: {exc}")
-            messagebox.showerror("Rollback Error", str(exc))
+            messagebox.showerror("Rollback Error", self._friendly_error(exc))
+
+    def _open_payroll_summary_dialog(self, path_var: tk.StringVar) -> None:
+        fin = path_var.get().strip()
+        if not fin or not os.path.exists(fin):
+            messagebox.showwarning("Missing File", "Select a valid Attendance Register (.xlsx/.xlsm) first.")
+            return
+        try:
+            res = generate_payroll_summary(fin)
+        except Exception as exc:
+            self._log(f"ERROR: {exc}")
+            messagebox.showerror("Payroll Summary Error", self._friendly_error(exc))
+            return
+
+        dlg = tk.Toplevel(self)
+        dlg.title(f"Monthly Payroll Summary - {Path(fin).name}")
+        dlg.geometry("980x420")
+        self._setup_modal_dialog(dlg)
+        frm = ttk.Frame(dlg, style="Card.TFrame", padding=14)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(
+            frm, text=f"Company-wise Summary ({res['employees']} employees) — Source: {Path(fin).name}",
+            style="Card.TLabel", font=("Segoe UI", 10, "bold"),
+        ).pack(anchor="w", pady=(0, 8))
+
+        cols = ("comp", "emp", "P", "LM", "EG", "HD", "A", "L", "WFH", "CO", "ext", "pay")
+        tr = ttk.Treeview(frm, columns=cols, show="headings", style="Modern.Treeview", height=8)
+        for col, ttl, w in (
+            ("comp", "Company", 85), ("emp", "Emps", 60), ("P", "P", 52), ("LM", "LM", 52),
+            ("EG", "EG", 52), ("HD", "HD", 52), ("A", "A", 52), ("L", "L", 52),
+            ("WFH", "WFH", 55), ("CO", "CO", 52), ("ext", "Extra", 62), ("pay", "Payable Days", 105),
+        ):
+            tr.heading(col, text=ttl)
+            tr.column(col, width=w, anchor="center", stretch=(col == "comp"))
+        for comp, ct in sorted(res["companies"].items()):
+            tr.insert("", "end", values=(
+                comp, int(ct["employees"]), int(ct["P"]), int(ct["LM"]), int(ct["EG"]),
+                int(ct["HD"]), int(ct["A"]), int(ct["L"]), int(ct["WFH"]), int(ct["CO"]),
+                f"{ct['extra_days']:g}", f"{ct['payable_days']:g}",
+            ))
+        tr.pack(fill="both", expand=True, pady=4)
+
+        def _export_xl() -> None:
+            out_p = filedialog.asksaveasfilename(
+                parent=dlg,
+                title="Export Payroll Summary",
+                initialdir=str(Path(fin).parent),
+                initialfile=f"Payroll_Summary_{Path(fin).stem}.xlsx",
+                defaultextension=".xlsx",
+                filetypes=[("Excel Workbook", "*.xlsx")],
+            )
+            if not out_p:
+                return
+            try:
+                generate_payroll_summary(fin, out_path=out_p)
+                messagebox.showinfo("Exported", f"Saved Payroll Summary to:\n{out_p}", parent=dlg)
+            except Exception as exc2:
+                messagebox.showerror("Export Error", self._friendly_error(exc2), parent=dlg)
+
+        btns = ttk.Frame(frm, style="Card.TFrame")
+        btns.pack(fill="x", pady=(8, 0))
+        ttk.Button(btns, text="Export Full Payroll Summary (.xlsx)", style="Primary.TButton", command=_export_xl).pack(side="left")
+        ttk.Button(btns, text="Close", style="Secondary.TButton", command=dlg.destroy).pack(side="right")
 
     def _stats_text(self) -> str:
         total_mst = len(merged_master(self.policy))
@@ -845,7 +975,8 @@ class AttendanceApp(tk.Tk):
         ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 10))
 
         ttk.Label(card, text="Form J Report:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=5)
-        ttk.Entry(card, textvariable=self.gen_src_var).grid(row=1, column=1, sticky="ew", padx=10)
+        self.gen_src_cb = ttk.Combobox(card, textvariable=self.gen_src_var, values=[])
+        self.gen_src_cb.grid(row=1, column=1, sticky="ew", padx=10)
         ttk.Button(card, text="Browse...", style="Secondary.TButton", command=self._pick_gen_src).grid(row=1, column=2)
 
         ttk.Label(card, text="Company Filter:", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=5)
@@ -881,6 +1012,10 @@ class AttendanceApp(tk.Tk):
             command=lambda: self._open_path(self.gen_out_var.get().strip(), folder_only=True),
         )
         self.open_dir_btn.pack(side="left")
+        ttk.Button(
+            btn_frm, text="Payroll Summary (.xlsx)", style="Secondary.TButton",
+            command=lambda: self._open_payroll_summary_dialog(self.gen_out_var),
+        ).pack(side="left", padx=(8, 0))
 
     def _on_gen_att_pick(self, path: str) -> None:
         if not self.gen_out_var.get() and path:
@@ -1040,6 +1175,15 @@ class AttendanceApp(tk.Tk):
             )
             return
 
+        pf = run_preflight_check(src, efsr_paths or None, self.policy)
+        if pf["warnings"]:
+            warn_txt = "\n• ".join(pf["warnings"])
+            if not messagebox.askyesno(
+                "Pre-Flight Check Warning",
+                f"Potential issues detected:\n\n• {warn_txt}\n\nDo you want to continue anyway?",
+            ):
+                return
+
         cur_out = self.gen_out_var.get().strip()
         base_src = src if has_src else efsr_paths.get("attendance", "")
         if cur_out:
@@ -1132,11 +1276,13 @@ class AttendanceApp(tk.Tk):
         ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
 
         ttk.Label(card, text="Form J Report:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
-        ttk.Entry(card, textvariable=self.upd_src_var).grid(row=1, column=1, sticky="ew", padx=10)
+        self.upd_src_cb = ttk.Combobox(card, textvariable=self.upd_src_var, values=[])
+        self.upd_src_cb.grid(row=1, column=1, sticky="ew", padx=10)
         ttk.Button(card, text="Browse...", style="Secondary.TButton", command=self._pick_upd_src).grid(row=1, column=2)
 
         ttk.Label(card, text="Finalised File (.xlsx/.xlsm):", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=4)
-        ttk.Entry(card, textvariable=self.upd_fin_var).grid(row=2, column=1, sticky="ew", padx=10)
+        self.upd_fin_cb = ttk.Combobox(card, textvariable=self.upd_fin_var, values=[])
+        self.upd_fin_cb.grid(row=2, column=1, sticky="ew", padx=10)
         ttk.Button(card, text="Browse...", style="Secondary.TButton", command=self._pick_upd_fin).grid(row=2, column=2)
 
         rng_frm = ttk.Frame(card, style="Card.TFrame")
@@ -1163,6 +1309,9 @@ class AttendanceApp(tk.Tk):
         self.upd_checked_ids: set[str] = set()
         self._upd_search_after: str | None = None
         self.upd_search_var = tk.StringVar()
+        self.upd_comp_flt = tk.StringVar(value="ALL")
+        self.upd_type_flt = tk.StringVar(value="ALL")
+        self.upd_scheme_flt = tk.StringVar(value="ALL")
 
         emp_box = ttk.LabelFrame(
             card,
@@ -1175,11 +1324,20 @@ class AttendanceApp(tk.Tk):
 
         eflt = ttk.Frame(emp_box, style="Card.TFrame")
         eflt.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
-        ttk.Label(eflt, text="Search (Name / ID / Dept / Scheme):", style="Card.TLabel").pack(side="left")
-        ttk.Entry(eflt, textvariable=self.upd_search_var, width=28).pack(side="left", padx=8)
+        ttk.Label(eflt, text="Search:", style="Card.TLabel").pack(side="left")
+        ttk.Entry(eflt, textvariable=self.upd_search_var, width=20).pack(side="left", padx=6)
         self.upd_search_var.trace_add("write", lambda *_: self._schedule_upd_filter())
+        for flt_lbl, flt_var, flt_vals, w in (
+            ("Comp:", self.upd_comp_flt, ["ALL", "IAM", "KIAM", "IESG"], 6),
+            ("Type:", self.upd_type_flt, ["ALL", "ESSL", "EFSR", "ESSL+EFSR"], 10),
+            ("Scheme:", self.upd_scheme_flt, ["ALL"] + ACTIVE_SCHEMES, 9),
+        ):
+            ttk.Label(eflt, text=flt_lbl, style="Card.TLabel").pack(side="left", padx=(4, 2))
+            cb_u = ttk.Combobox(eflt, textvariable=flt_var, values=flt_vals, state="readonly", width=w)
+            cb_u.pack(side="left", padx=(0, 4))
+            cb_u.bind("<<ComboboxSelected>>", lambda _e: self._filter_upd_employees())
         self.upd_sel_lbl = ttk.Label(eflt, text="Checked: 0 (All)", style="Muted.TLabel")
-        self.upd_sel_lbl.pack(side="left", padx=(4, 8))
+        self.upd_sel_lbl.pack(side="left", padx=(4, 6))
         ttk.Button(
             eflt, text="Load from File", style="Secondary.TButton",
             command=lambda: self._load_upd_employees(silent=False),
@@ -1227,6 +1385,10 @@ class AttendanceApp(tk.Tk):
             btn_frm, text="Rollback Last Update", style="Secondary.TButton",
             command=lambda: self._rollback_sheet(self.upd_fin_var, lambda: self._load_upd_employees(silent=True)),
         ).pack(side="left", padx=(8, 0))
+        ttk.Button(
+            btn_frm, text="Payroll Summary (.xlsx)", style="Secondary.TButton",
+            command=lambda: self._open_payroll_summary_dialog(self.upd_fin_var),
+        ).pack(side="left", padx=(8, 0))
 
     def _pick_upd_src(self) -> None:
         path = filedialog.askopenfilename(
@@ -1272,12 +1434,23 @@ class AttendanceApp(tk.Tk):
         for item in self.upd_tree.get_children():
             self.upd_tree.delete(item)
         term = self.upd_search_var.get().strip().lower().split()
+        c_flt = self.upd_comp_flt.get().strip().upper()
+        t_flt = self.upd_type_flt.get().strip().upper()
+        s_flt = self.upd_scheme_flt.get().strip().upper()
         mst = merged_master(self.policy)
         row_idx = 0
         for sh_title, row, emp_id, name, dept, comp in self.upd_employees:
             nid = norm_id(emp_id)
             rec_m = mst.get(nid)
             scheme = (rec_m[9] if rec_m else "") or ""
+            emp_t = (rec_m[4] if rec_m else "") or ""
+            comp_eff = (comp or sh_title).strip().upper()
+            if c_flt != "ALL" and comp_eff != c_flt:
+                continue
+            if t_flt != "ALL" and emp_t.strip().upper() != t_flt:
+                continue
+            if s_flt != "ALL" and scheme.strip().upper() != s_flt:
+                continue
             hay = f"{emp_id} {name} {dept} {comp} {scheme} {sh_title}".lower()
             if all(w in hay for w in term):
                 iid = f"{sh_title}::{row}::{nid}"
@@ -1359,6 +1532,15 @@ class AttendanceApp(tk.Tk):
         except ValueError:
             messagebox.showwarning("Invalid Date", "Enter valid Month (1-12), Year (e.g. 2026), and From/To days (1-31).")
             return
+
+        pf = run_preflight_check(src, efsr_paths or None, self.policy, month=mo, year=yr)
+        if pf["warnings"]:
+            warn_txt = "\n• ".join(pf["warnings"])
+            if not messagebox.askyesno(
+                "Pre-Flight Check Warning",
+                f"Potential issues detected:\n\n• {warn_txt}\n\nDo you want to continue anyway?",
+            ):
+                return
 
         target_ids = set(self.upd_checked_ids) if self.upd_checked_ids else None
         scope_txt = f"{len(target_ids)} selected employee(s)" if target_ids else "ALL employees"
@@ -2518,12 +2700,24 @@ class AttendanceApp(tk.Tk):
 
         self.mst_search_var = tk.StringVar()
         self.mst_sheet_var = tk.StringVar()
+        self.mst_comp_flt = tk.StringVar(value="ALL")
+        self.mst_type_flt = tk.StringVar(value="ALL")
+        self.mst_scheme_flt = tk.StringVar(value="ALL")
 
         top = ttk.Frame(wrap, style="Card.TFrame")
         top.pack(fill="x", pady=(0, 8))
-        ttk.Label(top, text="Search (ID / Name / Dept):", style="Card.TLabel").pack(side="left")
-        ttk.Entry(top, textvariable=self.mst_search_var, width=28).pack(side="left", padx=8)
+        ttk.Label(top, text="Search:", style="Card.TLabel").pack(side="left")
+        ttk.Entry(top, textvariable=self.mst_search_var, width=20).pack(side="left", padx=6)
         self.mst_search_var.trace_add("write", lambda *_: self._schedule_mst_filter())
+        for flt_lbl, flt_var, flt_vals, w in (
+            ("Comp:", self.mst_comp_flt, ["ALL", "IAM", "KIAM", "IESG"], 6),
+            ("Type:", self.mst_type_flt, ["ALL", "ESSL", "EFSR", "ESSL+EFSR"], 10),
+            ("Scheme:", self.mst_scheme_flt, ["ALL"] + ACTIVE_SCHEMES, 9),
+        ):
+            ttk.Label(top, text=flt_lbl, style="Card.TLabel").pack(side="left", padx=(4, 2))
+            cb_m = ttk.Combobox(top, textvariable=flt_var, values=flt_vals, state="readonly", width=w)
+            cb_m.pack(side="left", padx=(0, 4))
+            cb_m.bind("<<ComboboxSelected>>", lambda _e: self._refresh_master_tree())
         self.mst_sel_lbl = ttk.Label(top, text="Checked: 0", style="Muted.TLabel")
         self.mst_sel_lbl.pack(side="left", padx=(4, 6))
         ttk.Button(top, text="Clear", style="Secondary.TButton", command=lambda: self._toggle_all_mst(False)).pack(side="left", padx=2)
@@ -3029,7 +3223,16 @@ class AttendanceApp(tk.Tk):
                 rows.append((nid, name, "-", "-", "-", "-", "-", "-", "-", "LEFT (Custom)", ""))
 
         row_idx = 0
+        c_flt = self.mst_comp_flt.get().strip().upper() if hasattr(self, "mst_comp_flt") else "ALL"
+        t_flt = self.mst_type_flt.get().strip().upper() if hasattr(self, "mst_type_flt") else "ALL"
+        s_flt = self.mst_scheme_flt.get().strip().upper() if hasattr(self, "mst_scheme_flt") else "ALL"
         for eid, name, dept, comp, typ, reg, scheme, base_loc, co_app, st, essl_nm in rows:
+            if c_flt != "ALL" and comp.strip().upper() != c_flt:
+                continue
+            if t_flt != "ALL" and typ.strip().upper() != t_flt:
+                continue
+            if s_flt != "ALL" and scheme.strip().upper() != s_flt:
+                continue
             em = get_employee_email(eid, self.policy)
             hay = f"{eid} {name} {essl_nm} {dept} {comp} {typ} {reg} {scheme} {base_loc} {co_app} {em} {st}".lower()
             if all(w in hay for w in term):
@@ -4269,8 +4472,9 @@ class AttendanceApp(tk.Tk):
         messagebox.showinfo("Exported", f"Saved {len(rows)} deviation(s) to:\n{path}")
 
     def _setup_modal_dialog(self, dlg: tk.Toplevel) -> None:
-        """Attach transient + grab_set safely so minimizing/restoring never freezes."""
+        """Attach transient + grab_set safely and apply active theme background."""
         self._active_modal = dlg
+        dlg.configure(bg=self._cur_theme()["bg_card"])
         dlg.transient(self)
         dlg.grab_set()
 

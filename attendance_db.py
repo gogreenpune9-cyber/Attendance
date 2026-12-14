@@ -192,6 +192,45 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
     return conn
 
 
+def snapshot_comp_off_state(db_file: Path | None = None) -> list[dict]:
+    """Return a full snapshot of comp_off_register rows for rollback support."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute("SELECT * FROM comp_off_register ORDER BY id").fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def restore_comp_off_state(rows: list[dict], db_file: Path | None = None) -> int:
+    """Restore comp_off_register from a snapshot captured before Auto-Utilise CO."""
+    conn = get_connection(db_file)
+    try:
+        conn.execute("DELETE FROM comp_off_register")
+        for r in rows:
+            conn.execute(
+                """
+                INSERT INTO comp_off_register (
+                    id, emp_id, raw_emp_id, company, emp_name, earn_date, expiry_date,
+                    earn_qty, used_date_a, used_date_b, used_qty, available_qty,
+                    status, note, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    r["id"], r["emp_id"], r["raw_emp_id"], r.get("company", ""),
+                    r.get("emp_name", ""), r["earn_date"], r["expiry_date"],
+                    r["earn_qty"], r.get("used_date_a", ""), r.get("used_date_b", ""),
+                    r.get("used_qty", 0.0), r["available_qty"], r.get("status", "Active"),
+                    r.get("note", ""), r.get("created_at", ""), r.get("updated_at", ""),
+                ),
+            )
+        conn.commit()
+        return len(rows)
+    finally:
+        conn.close()
+
+
 def upsert_master_employees(
     rows: list[tuple],
     db_file: Path | None = None,
