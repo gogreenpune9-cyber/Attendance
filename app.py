@@ -4690,10 +4690,17 @@ class AttendanceApp(tk.Tk):
         self._log(f"Exported {len(rows)} deviation(s) to {path}")
         messagebox.showinfo("Exported", f"Saved {len(rows)} deviation(s) to:\n{path}")
 
-    def _setup_modal_dialog(self, dlg: tk.Toplevel) -> None:
-        """Attach transient + grab_set safely and apply active theme background."""
+    def _setup_modal_dialog(
+        self,
+        dlg: tk.Toplevel,
+        width: int | None = None,
+        height: int | None = None,
+    ) -> None:
+        """Attach transient + grab_set safely, set optional geometry, and apply active theme background."""
         self._active_modal = dlg
         dlg.configure(bg=self._cur_theme()["bg_card"])
+        if width and height:
+            dlg.geometry(f"{int(width)}x{int(height)}")
         dlg.transient(self)
         dlg.grab_set()
 
