@@ -9,7 +9,7 @@ import os
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import colorchooser, filedialog, messagebox, scrolledtext, ttk
+from tkinter import colorchooser, filedialog, font as tkfont, messagebox, scrolledtext, ttk
 
 from version import APP_VERSION
 
@@ -576,6 +576,45 @@ class AttendanceApp(tk.Tk):
                 co_tr.tag_configure("Used", background="#EFF6FF", foreground="#1E3A8A")
                 co_tr.tag_configure("Expired", background="#FEF2F2", foreground="#991B1B")
 
+    def _autofit_tree_columns(
+        self,
+        tree: ttk.Treeview,
+        min_widths: dict[str, int] | None = None,
+        max_col_width: int = 340,
+    ) -> None:
+        """Auto-size each Treeview column to fit its header and content without cropping."""
+        try:
+            cols = list(tree["columns"])
+            if not cols:
+                return
+            if not hasattr(self, "_tv_cell_font"):
+                self._tv_cell_font = tkfont.Font(family="Segoe UI", size=9)
+                self._tv_hdr_font = tkfont.Font(family="Segoe UI", size=9, weight="bold")
+            cf, hf = self._tv_cell_font, self._tv_hdr_font
+            mins = min_widths or {}
+            items = tree.get_children()[:500]
+            for idx, col in enumerate(cols):
+                hdr_txt = str(tree.heading(col, "text") or "")
+                hdr_w = hf.measure(hdr_txt) + 20
+                if col == "sel":
+                    hdr_w = max(hdr_w, 36)
+                floor_w = max(hdr_w, mins.get(col, 0))
+                best_w = floor_w
+                for iid in items:
+                    vals = tree.item(iid, "values")
+                    if idx < len(vals):
+                        txt = str(vals[idx] if vals[idx] is not None else "")
+                        if txt:
+                            cw = cf.measure(txt) + 18
+                            if cw > best_w:
+                                best_w = cw
+                best_w = min(best_w, max_col_width)
+                if best_w < floor_w:
+                    best_w = floor_w
+                tree.column(col, width=best_w, minwidth=floor_w, stretch=False)
+        except Exception:
+            pass
+
     @staticmethod
     def _friendly_error(exc: Exception) -> str:
         if isinstance(exc, PermissionError):
@@ -854,6 +893,7 @@ class AttendanceApp(tk.Tk):
                 int(ct["HD"]), int(ct["A"]), int(ct["L"]), int(ct["WFH"]), int(ct["CO"]),
                 f"{ct['extra_days']:g}", f"{ct['payable_days']:g}",
             ))
+        self._autofit_tree_columns(tr)
         tr.pack(fill="both", expand=True, pady=4)
 
         def _export_xl() -> None:
@@ -1367,22 +1407,24 @@ class AttendanceApp(tk.Tk):
             selectmode="browse",
             height=6,
         )
-        for col, title, w, anc, stc in (
-            ("sel", CHECK_OFF, 36, "center", False),
-            ("id", "Emp ID", 72, "w", False),
-            ("name", "Name", 210, "w", True),
-            ("dept", "Department", 130, "w", True),
-            ("comp", "Company", 75, "center", False),
-            ("scheme", "Scheme", 80, "center", False),
+        for col, title, w, anc in (
+            ("sel", CHECK_OFF, 36, "center"),
+            ("id", "Emp ID", 72, "w"),
+            ("name", "Name", 210, "w"),
+            ("dept", "Department", 130, "w"),
+            ("comp", "Company", 75, "center"),
+            ("scheme", "Scheme", 80, "center"),
         ):
             self.upd_tree.heading(col, text=title)
-            self.upd_tree.column(col, width=w, anchor=anc, stretch=stc)
+            self.upd_tree.column(col, width=w, minwidth=w, anchor=anc, stretch=False)
         self.upd_tree.tag_configure("odd", background="#F8FAFC")
         self.upd_tree.tag_configure("even", background="#FFFFFF")
         usb = ttk.Scrollbar(emp_box, orient="vertical", command=self.upd_tree.yview)
-        self.upd_tree.configure(yscrollcommand=usb.set)
+        usb_x = ttk.Scrollbar(emp_box, orient="horizontal", command=self.upd_tree.xview)
+        self.upd_tree.configure(yscrollcommand=usb.set, xscrollcommand=usb_x.set)
         self.upd_tree.grid(row=2, column=0, sticky="nsew")
         usb.grid(row=2, column=1, sticky="ns")
+        usb_x.grid(row=3, column=0, sticky="ew")
         self.upd_tree.bind("<Button-1>", self._on_upd_tree_click)
 
         btn_frm = ttk.Frame(card, style="Card.TFrame")
@@ -1471,6 +1513,7 @@ class AttendanceApp(tk.Tk):
                 )
                 row_idx += 1
         self._update_upd_sel_label()
+        self._autofit_tree_columns(self.upd_tree)
 
     def _update_upd_sel_label(self) -> None:
         n = len(self.upd_checked_ids)
@@ -2393,24 +2436,28 @@ class AttendanceApp(tk.Tk):
 
         lst_frm = ttk.Frame(mid, style="Card.TFrame")
         lst_frm.grid(row=1, column=0, sticky="nsew", padx=(0, 10), pady=6)
+        lst_frm.rowconfigure(0, weight=1)
+        lst_frm.columnconfigure(0, weight=1)
         self.lv_tree = ttk.Treeview(
-            lst_frm, columns=("sel", "id", "name", "dept", "scheme"), show="headings", style="Modern.Treeview", selectmode="browse",
+            lst_frm, columns=("sel", "id", "name", "dept", "scheme"), show="headings", style="Modern.Treeview", selectmode="browse", height=8,
         )
         self.lv_tree.heading("sel", text=CHECK_OFF)
         self.lv_tree.heading("id", text="ID")
         self.lv_tree.heading("name", text="Name")
         self.lv_tree.heading("dept", text="Department")
         self.lv_tree.heading("scheme", text="Scheme")
-        self.lv_tree.column("sel", width=36, anchor="center", stretch=False)
-        self.lv_tree.column("id", width=65, anchor="w", stretch=False)
-        self.lv_tree.column("name", width=155, anchor="w")
-        self.lv_tree.column("dept", width=100, anchor="w")
-        self.lv_tree.column("scheme", width=72, anchor="center", stretch=False)
+        self.lv_tree.column("sel", width=36, minwidth=36, anchor="center", stretch=False)
+        self.lv_tree.column("id", width=65, minwidth=50, anchor="w", stretch=False)
+        self.lv_tree.column("name", width=155, minwidth=80, anchor="w", stretch=False)
+        self.lv_tree.column("dept", width=105, minwidth=85, anchor="w", stretch=False)
+        self.lv_tree.column("scheme", width=72, minwidth=65, anchor="center", stretch=False)
         sb = ttk.Scrollbar(lst_frm, orient="vertical", command=self.lv_tree.yview)
-        self.lv_tree.configure(yscrollcommand=sb.set)
-        self.lv_tree.pack(side="left", fill="both", expand=True)
+        sb_x = ttk.Scrollbar(lst_frm, orient="horizontal", command=self.lv_tree.xview)
+        self.lv_tree.configure(yscrollcommand=sb.set, xscrollcommand=sb_x.set)
+        self.lv_tree.grid(row=0, column=0, sticky="nsew")
         self.lv_tree.bind("<Button-1>", self._on_lv_tree_click)
-        sb.pack(side="right", fill="y")
+        sb.grid(row=0, column=1, sticky="ns")
+        sb_x.grid(row=1, column=0, sticky="ew")
 
         opts = ttk.LabelFrame(mid, text="Apply Status & Sandwich Policy", style="Card.TLabelframe")
         opts.grid(row=0, column=1, rowspan=2, sticky="nsew", pady=6)
@@ -2518,6 +2565,7 @@ class AttendanceApp(tk.Tk):
                 chk = CHECK_ON if iid in self.lv_checked_rows else CHECK_OFF
                 self.lv_tree.insert("", "end", iid=iid, values=(chk, emp_id, name, dept, scheme or "-"))
         self._update_lv_sel_label()
+        self._autofit_tree_columns(self.lv_tree)
 
     def _on_lv_tree_click(self, event) -> str | None:
         region = self.lv_tree.identify("region", event.x, event.y)
@@ -2738,28 +2786,56 @@ class AttendanceApp(tk.Tk):
             cb_m.pack(side="left", padx=(0, 10))
             cb_m.bind("<<ComboboxSelected>>", lambda _e: self._refresh_master_tree())
 
+        bulk_frm = ttk.Frame(wrap, style="Card.TFrame")
+        bulk_frm.pack(side="bottom", fill="x", pady=(8, 0))
+        ttk.Label(bulk_frm, text="Bulk (Excel):", style="Muted.TLabel").pack(side="left")
+        ttk.Button(
+            bulk_frm, text="Bulk Upload (.xlsx)", style="Primary.TButton", command=self._run_bulk_upload,
+        ).pack(side="right", padx=(6, 0))
+        ttk.Button(
+            bulk_frm, text="Download Bulk Template (.xlsx)", style="Secondary.TButton", command=self._download_bulk_template,
+        ).pack(side="right")
+        ttk.Button(
+            bulk_frm, text="Download Master & LEFT (.xlsx)", style="Secondary.TButton", command=self._download_master_and_left,
+        ).pack(side="right", padx=(0, 6))
+
+        bot = ttk.Frame(wrap, style="Card.TFrame")
+        bot.pack(side="bottom", fill="x", pady=(8, 0))
+        bot.columnconfigure(1, weight=1)
+        ttk.Label(bot, text="Attendance Sheet (optional):", style="Card.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Entry(bot, textvariable=self.mst_sheet_var).grid(row=0, column=1, sticky="ew", padx=8)
+        ttk.Button(bot, text="Browse...", style="Secondary.TButton", command=self._pick_mst_sheet).grid(row=0, column=2)
+        bot_acts = ttk.Frame(bot, style="Card.TFrame")
+        bot_acts.grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        ttk.Button(bot_acts, text="Mark Selected LEFT", style="Danger.TButton", command=self._run_mark_left).pack(side="left", padx=(0, 6))
+        ttk.Button(bot_acts, text="Undo Custom LEFT", style="Secondary.TButton", command=self._run_undo_left).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            bot_acts, text="Rollback Sheet", style="Secondary.TButton",
+            command=lambda: self._rollback_sheet(self.mst_sheet_var, self._refresh_master_tree),
+        ).pack(side="left")
+
         cols = ("sel", "id", "name", "dept", "comp", "type", "region", "scheme", "base_loc", "co_app", "email", "status")
         tree_frm = ttk.Frame(wrap, style="Card.TFrame")
         tree_frm.pack(fill="both", expand=True, pady=4)
         self.mst_tree = ttk.Treeview(
-            tree_frm, columns=cols, show="headings", selectmode="browse", style="Modern.Treeview",
+            tree_frm, columns=cols, show="headings", selectmode="browse", style="Modern.Treeview", height=6,
         )
         for col, title, w, anc, stc in (
-            ("sel", CHECK_OFF, 34, "center", False),
-            ("id", "Emp ID", 62, "w", False),
-            ("name", "Name", 145, "w", True),
-            ("dept", "Department", 95, "w", True),
-            ("comp", "Company", 60, "w", False),
-            ("type", "Type", 75, "center", False),
-            ("region", "Region", 65, "w", False),
-            ("scheme", "Scheme", 70, "center", False),
-            ("base_loc", "Base Location", 90, "w", False),
-            ("co_app", "CO App", 55, "center", False),
-            ("email", "E-mail", 130, "w", True),
-            ("status", "Status", 90, "w", False),
+            ("sel", CHECK_OFF, 36, "center", False),
+            ("id", "Emp ID", 68, "w", False),
+            ("name", "Name", 150, "w", False),
+            ("dept", "Department", 105, "w", False),
+            ("comp", "Company", 72, "w", False),
+            ("type", "Type", 80, "center", False),
+            ("region", "Region", 70, "w", False),
+            ("scheme", "Scheme", 75, "center", False),
+            ("base_loc", "Base Location", 105, "w", False),
+            ("co_app", "CO App", 65, "center", False),
+            ("email", "E-mail", 140, "w", False),
+            ("status", "Status", 95, "w", False),
         ):
             self.mst_tree.heading(col, text=title)
-            self.mst_tree.column(col, width=w, anchor=anc, stretch=stc)
+            self.mst_tree.column(col, width=w, minwidth=w, anchor=anc, stretch=stc)
 
         self.mst_tree.tag_configure("odd", background="#F8FAFC")
         self.mst_tree.tag_configure("even", background="#FFFFFF")
@@ -2775,34 +2851,6 @@ class AttendanceApp(tk.Tk):
         self.mst_tree.bind("<Double-1>", lambda _e: self._open_edit_employee_dialog())
         sb.grid(row=0, column=1, sticky="ns")
         sb_x.grid(row=1, column=0, sticky="ew")
-
-        bot = ttk.Frame(wrap, style="Card.TFrame")
-        bot.pack(fill="x", pady=(8, 0))
-        bot.columnconfigure(1, weight=1)
-        ttk.Label(bot, text="Attendance Sheet (optional):", style="Card.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Entry(bot, textvariable=self.mst_sheet_var).grid(row=0, column=1, sticky="ew", padx=8)
-        ttk.Button(bot, text="Browse...", style="Secondary.TButton", command=self._pick_mst_sheet).grid(row=0, column=2)
-        bot_acts = ttk.Frame(bot, style="Card.TFrame")
-        bot_acts.grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 0))
-        ttk.Button(bot_acts, text="Mark Selected LEFT", style="Danger.TButton", command=self._run_mark_left).pack(side="left", padx=(0, 6))
-        ttk.Button(bot_acts, text="Undo Custom LEFT", style="Secondary.TButton", command=self._run_undo_left).pack(side="left", padx=(0, 6))
-        ttk.Button(
-            bot_acts, text="Rollback Sheet", style="Secondary.TButton",
-            command=lambda: self._rollback_sheet(self.mst_sheet_var, self._refresh_master_tree),
-        ).pack(side="left")
-
-        bulk_frm = ttk.Frame(wrap, style="Card.TFrame")
-        bulk_frm.pack(fill="x", pady=(8, 0))
-        ttk.Label(bulk_frm, text="Bulk (Excel):", style="Muted.TLabel").pack(side="left")
-        ttk.Button(
-            bulk_frm, text="Bulk Upload (.xlsx)", style="Primary.TButton", command=self._run_bulk_upload,
-        ).pack(side="right", padx=(6, 0))
-        ttk.Button(
-            bulk_frm, text="Download Bulk Template (.xlsx)", style="Secondary.TButton", command=self._download_bulk_template,
-        ).pack(side="right")
-        ttk.Button(
-            bulk_frm, text="Download Master & LEFT (.xlsx)", style="Secondary.TButton", command=self._download_master_and_left,
-        ).pack(side="right", padx=(0, 6))
 
         self._refresh_master_tree()
 
@@ -3260,6 +3308,7 @@ class AttendanceApp(tk.Tk):
                 self.mst_tree.insert("", "end", values=(chk, eid, name, dept, comp, typ, reg, scheme, base_loc, co_app, em, st), tags=tuple(tags))
                 row_idx += 1
         self._update_mst_sel_label()
+        self._autofit_tree_columns(self.mst_tree)
 
     def _on_mst_tree_click(self, event) -> str | None:
         region = self.mst_tree.identify("region", event.x, event.y)
@@ -3529,52 +3578,8 @@ class AttendanceApp(tk.Tk):
         self.mail_search_var.trace_add("write", lambda *_: self._schedule_mail_filter())
         ttk.Button(flt2, text="Edit Selected E-mail", style="Secondary.TButton", command=self._edit_mail_recipient_email).pack(side="right")
 
-        cols = ("sel", "id", "name", "dept", "scheme", "email", "issues")
-        tree_frm = ttk.Frame(wrap, style="Card.TFrame")
-        tree_frm.pack(fill="both", expand=True, pady=4)
-        self.mail_tree = ttk.Treeview(
-            tree_frm, columns=cols, show="headings", selectmode="browse", style="Modern.Treeview",
-        )
-        for col, title, w, anc, stc in (
-            ("sel", CHECK_OFF, 36, "center", False),
-            ("id", "Emp ID", 72, "w", False),
-            ("name", "Name", 165, "w", True),
-            ("dept", "Department", 115, "w", True),
-            ("scheme", "Scheme", 72, "center", False),
-            ("email", "E-mail", 180, "w", True),
-            ("issues", "Matched Issues", 180, "w", True),
-        ):
-            self.mail_tree.heading(col, text=title)
-            self.mail_tree.column(col, width=w, anchor=anc, stretch=stc)
-
-        sb = ttk.Scrollbar(tree_frm, orient="vertical", command=self.mail_tree.yview)
-        self.mail_tree.configure(yscrollcommand=sb.set)
-        self.mail_tree.pack(side="left", fill="both", expand=True)
-        self.mail_tree.bind("<Button-1>", lambda e: self._on_check_tree_click(e, self.mail_tree))
-        self.mail_tree.bind("<Double-1>", lambda _e: self._edit_mail_recipient_email())
-        sb.pack(side="right", fill="y")
-
-        bot = ttk.Frame(wrap, style="Card.TFrame")
-        bot.pack(fill="x", pady=(6, 0))
-        bot.columnconfigure(3, weight=1)
-        ttk.Label(bot, text="Send Via:", style="Card.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Radiobutton(bot, text="Outlook", variable=self.mail_mode_var, value="outlook").grid(row=0, column=1, sticky="w", padx=4)
-        ttk.Radiobutton(bot, text="SMTP", variable=self.mail_mode_var, value="smtp").grid(row=0, column=2, sticky="w", padx=4)
-        ttk.Label(bot, text="CC:", style="Card.TLabel").grid(row=0, column=3, sticky="e", padx=(8, 4))
-        ttk.Entry(bot, textvariable=self.mail_cc_var, width=28).grid(row=0, column=4, sticky="ew", padx=(0, 6))
-        ttk.Button(bot, text="SMTP Settings...", style="Secondary.TButton", command=self._open_smtp_settings_dialog).grid(row=0, column=5, padx=2)
-        ttk.Button(bot, text="Template / Preview...", style="Secondary.TButton", command=self._open_mail_template_dialog).grid(row=0, column=6, padx=2)
-
-        bot2 = ttk.Frame(wrap, style="Card.TFrame")
-        bot2.pack(fill="x", pady=(6, 0))
-        bot2.columnconfigure(1, weight=1)
-        ttk.Label(bot2, text="Subject:", style="Card.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Entry(bot2, textvariable=self.mail_subj_var).grid(row=0, column=1, sticky="ew", padx=8)
-        self.mail_send_btn = ttk.Button(bot2, text="Send Selected Emails", style="Primary.TButton", command=self._send_selected_emails)
-        self.mail_send_btn.grid(row=0, column=2)
-
         body_frm = ttk.Frame(wrap, style="Card.TFrame")
-        body_frm.pack(fill="x", pady=(6, 0))
+        body_frm.pack(side="bottom", fill="x", pady=(6, 0))
         body_hdr = ttk.Frame(body_frm, style="Card.TFrame")
         body_hdr.pack(fill="x")
         ttk.Label(
@@ -3585,6 +3590,54 @@ class AttendanceApp(tk.Tk):
         self.mail_body_box = scrolledtext.ScrolledText(body_frm, height=4, font=("Segoe UI", 9), bg="#FAFBFD")
         self.mail_body_box.pack(fill="x", pady=(2, 0))
         self.mail_body_box.insert("1.0", self.mail_body_tpl)
+
+        bot2 = ttk.Frame(wrap, style="Card.TFrame")
+        bot2.pack(side="bottom", fill="x", pady=(6, 0))
+        bot2.columnconfigure(1, weight=1)
+        ttk.Label(bot2, text="Subject:", style="Card.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Entry(bot2, textvariable=self.mail_subj_var).grid(row=0, column=1, sticky="ew", padx=8)
+        self.mail_send_btn = ttk.Button(bot2, text="Send Selected Emails", style="Primary.TButton", command=self._send_selected_emails)
+        self.mail_send_btn.grid(row=0, column=2)
+
+        bot = ttk.Frame(wrap, style="Card.TFrame")
+        bot.pack(side="bottom", fill="x", pady=(6, 0))
+        bot.columnconfigure(3, weight=1)
+        ttk.Label(bot, text="Send Via:", style="Card.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Radiobutton(bot, text="Outlook", variable=self.mail_mode_var, value="outlook").grid(row=0, column=1, sticky="w", padx=4)
+        ttk.Radiobutton(bot, text="SMTP", variable=self.mail_mode_var, value="smtp").grid(row=0, column=2, sticky="w", padx=4)
+        ttk.Label(bot, text="CC:", style="Card.TLabel").grid(row=0, column=3, sticky="e", padx=(8, 4))
+        ttk.Entry(bot, textvariable=self.mail_cc_var, width=28).grid(row=0, column=4, sticky="ew", padx=(0, 6))
+        ttk.Button(bot, text="SMTP Settings...", style="Secondary.TButton", command=self._open_smtp_settings_dialog).grid(row=0, column=5, padx=2)
+        ttk.Button(bot, text="Template / Preview...", style="Secondary.TButton", command=self._open_mail_template_dialog).grid(row=0, column=6, padx=2)
+
+        cols = ("sel", "id", "name", "dept", "scheme", "email", "issues")
+        tree_frm = ttk.Frame(wrap, style="Card.TFrame")
+        tree_frm.pack(fill="both", expand=True, pady=4)
+        tree_frm.rowconfigure(0, weight=1)
+        tree_frm.columnconfigure(0, weight=1)
+        self.mail_tree = ttk.Treeview(
+            tree_frm, columns=cols, show="headings", selectmode="browse", style="Modern.Treeview", height=5,
+        )
+        for col, title, w, anc in (
+            ("sel", CHECK_OFF, 36, "center"),
+            ("id", "Emp ID", 72, "w"),
+            ("name", "Name", 165, "w"),
+            ("dept", "Department", 115, "w"),
+            ("scheme", "Scheme", 72, "center"),
+            ("email", "E-mail", 180, "w"),
+            ("issues", "Matched Issues", 200, "w"),
+        ):
+            self.mail_tree.heading(col, text=title)
+            self.mail_tree.column(col, width=w, minwidth=w, anchor=anc, stretch=False)
+
+        sb = ttk.Scrollbar(tree_frm, orient="vertical", command=self.mail_tree.yview)
+        sb_x = ttk.Scrollbar(tree_frm, orient="horizontal", command=self.mail_tree.xview)
+        self.mail_tree.configure(yscrollcommand=sb.set, xscrollcommand=sb_x.set)
+        self.mail_tree.grid(row=0, column=0, sticky="nsew")
+        self.mail_tree.bind("<Button-1>", lambda e: self._on_check_tree_click(e, self.mail_tree))
+        self.mail_tree.bind("<Double-1>", lambda _e: self._edit_mail_recipient_email())
+        sb.grid(row=0, column=1, sticky="ns")
+        sb_x.grid(row=1, column=0, sticky="ew")
 
     def _pick_mail_sheet(self) -> None:
         path = filedialog.askopenfilename(
@@ -3713,6 +3766,7 @@ class AttendanceApp(tk.Tk):
                     "", "end",
                     values=(chk, row["emp_id"], row["name"], row["dept"], scheme or "-", row["email"], row["summary"]),
                 )
+        self._autofit_tree_columns(self.mail_tree, max_col_width=420)
 
     def _scan_mail_register(self) -> None:
         path = self.mail_sheet_var.get().strip()
@@ -3984,10 +4038,15 @@ class AttendanceApp(tk.Tk):
             tv.column(col, width=w, anchor="w")
         for r in recs:
             tv.insert("", "end", values=(r["emp_id"], r["name"], r["email"], r["summary"]))
+        self._autofit_tree_columns(tv, max_col_width=400)
         sb = ttk.Scrollbar(tree_frm, orient="vertical", command=tv.yview)
-        tv.configure(yscrollcommand=sb.set)
-        tv.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
+        sb_x = ttk.Scrollbar(tree_frm, orient="horizontal", command=tv.xview)
+        tv.configure(yscrollcommand=sb.set, xscrollcommand=sb_x.set)
+        tree_frm.rowconfigure(0, weight=1)
+        tree_frm.columnconfigure(0, weight=1)
+        tv.grid(row=0, column=0, sticky="nsew")
+        sb.grid(row=0, column=1, sticky="ns")
+        sb_x.grid(row=1, column=0, sticky="ew")
 
         sample = recs[0]
         try:
@@ -4067,13 +4126,21 @@ class AttendanceApp(tk.Tk):
         ttk.Entry(top2, textvariable=self.dev_search_var, width=20).pack(side="left")
         self.dev_search_var.trace_add("write", lambda *_: self._refresh_deviations_tree())
 
+        bot = ttk.Frame(wrap, style="Card.TFrame")
+        bot.pack(side="bottom", fill="x", pady=(6, 0))
+        ttk.Button(bot, text="Mark Complete", style="Primary.TButton", command=lambda: self._set_deviations_completion(True)).pack(side="left", padx=(0, 6))
+        ttk.Button(bot, text="Reopen (Pending)", style="Secondary.TButton", command=lambda: self._set_deviations_completion(False)).pack(side="left", padx=(0, 6))
+        ttk.Button(bot, text="Add / Edit Note", style="Secondary.TButton", command=self._edit_deviation_note).pack(side="left", padx=(0, 6))
+        ttk.Button(bot, text="Delete Checked", style="Danger.TButton", command=self._delete_checked_deviations).pack(side="left")
+        ttk.Button(bot, text="Export Deviations (.xlsx)", style="Secondary.TButton", command=self._export_deviations_excel).pack(side="right")
+
         cols = ("sel", "dev_id", "emp_id", "name", "comp", "scheme", "date", "status", "days", "comp_off", "note", "state", "completed_at")
         tree_frm = ttk.Frame(wrap, style="Card.TFrame")
         tree_frm.pack(fill="both", expand=True, pady=4)
         tree_frm.rowconfigure(0, weight=1)
         tree_frm.columnconfigure(0, weight=1)
         self.dev_tree = ttk.Treeview(
-            tree_frm, columns=cols, show="headings", selectmode="browse", style="Modern.Treeview",
+            tree_frm, columns=cols, show="headings", selectmode="browse", style="Modern.Treeview", height=6,
         )
         for col, title, w, anc, stc in (
             ("sel", CHECK_OFF, 36, "center", False),
@@ -4101,14 +4168,6 @@ class AttendanceApp(tk.Tk):
         sb_x.grid(row=1, column=0, sticky="ew")
         self.dev_tree.bind("<Button-1>", lambda e: self._on_check_tree_click(e, self.dev_tree))
         self.dev_tree.bind("<Double-1>", lambda _e: self._edit_deviation_note())
-
-        bot = ttk.Frame(wrap, style="Card.TFrame")
-        bot.pack(fill="x", pady=(6, 0))
-        ttk.Button(bot, text="Mark Complete", style="Primary.TButton", command=lambda: self._set_deviations_completion(True)).pack(side="left", padx=(0, 6))
-        ttk.Button(bot, text="Reopen (Pending)", style="Secondary.TButton", command=lambda: self._set_deviations_completion(False)).pack(side="left", padx=(0, 6))
-        ttk.Button(bot, text="Add / Edit Note", style="Secondary.TButton", command=self._edit_deviation_note).pack(side="left", padx=(0, 6))
-        ttk.Button(bot, text="Delete Checked", style="Danger.TButton", command=self._delete_checked_deviations).pack(side="left")
-        ttk.Button(bot, text="Export Deviations (.xlsx)", style="Secondary.TButton", command=self._export_deviations_excel).pack(side="right")
 
         self._refresh_deviations_tree()
 
@@ -4171,6 +4230,7 @@ class AttendanceApp(tk.Tk):
                         r["completed_at"],
                     ),
                 )
+        self._autofit_tree_columns(self.dev_tree)
 
     def _sync_deviations_from_db(self) -> None:
         ym = self._parse_dev_month()
@@ -4619,81 +4679,9 @@ class AttendanceApp(tk.Tk):
         cb_cp.pack(side="left")
         cb_cp.bind("<<ComboboxSelected>>", lambda _e: self._refresh_co_tree())
 
-        # Sub-notebook: Dashboard Summary vs Grant Register
-        co_nb = ttk.Notebook(wrap)
-        co_nb.pack(fill="both", expand=True, pady=2)
-
-        # Sub-tab 1: Employee-wise Dashboard
-        dash_tab = ttk.Frame(co_nb, style="Card.TFrame")
-        co_nb.add(dash_tab, text="Dashboard (Employee-wise)")
-        d_cols = ("sr", "id", "comp", "scheme", "name", "alloc", "cons", "pend", "exp", "util")
-        self.co_dash_tree = ttk.Treeview(dash_tab, columns=d_cols, show="headings", selectmode="browse", style="Modern.Treeview")
-        for col, title, w, anc in (
-            ("sr", "Sr", 45, "center"),
-            ("id", "Emp ID", 80, "center"),
-            ("comp", "Company", 75, "center"),
-            ("scheme", "Scheme", 75, "center"),
-            ("name", "Employee Name", 200, "w"),
-            ("alloc", "Total Allocated", 110, "center"),
-            ("cons", "CO Consumed", 105, "center"),
-            ("pend", "Pending (Active)", 115, "center"),
-            ("exp", "Expired", 85, "center"),
-            ("util", "Utilised %", 90, "center"),
-        ):
-            self.co_dash_tree.heading(col, text=title)
-            self.co_dash_tree.column(col, width=w, anchor=anc, stretch=(col == "name"))
-        self.co_dash_tree.tag_configure("odd", background="#F8FAFC")
-        self.co_dash_tree.tag_configure("even", background="#FFFFFF")
-        dash_tab.rowconfigure(0, weight=1)
-        dash_tab.columnconfigure(0, weight=1)
-        dsb = ttk.Scrollbar(dash_tab, orient="vertical", command=self.co_dash_tree.yview)
-        dsb_x = ttk.Scrollbar(dash_tab, orient="horizontal", command=self.co_dash_tree.xview)
-        self.co_dash_tree.configure(yscrollcommand=dsb.set, xscrollcommand=dsb_x.set)
-        self.co_dash_tree.grid(row=0, column=0, sticky="nsew")
-        dsb.grid(row=0, column=1, sticky="ns")
-        dsb_x.grid(row=1, column=0, sticky="ew")
-
-        # Sub-tab 2: Individual Grant Register (with Checkboxes for single/multiple delete)
-        reg_tab = ttk.Frame(co_nb, style="Card.TFrame")
-        co_nb.add(reg_tab, text="CO Register (All Grants)")
-        cols = ("sel", "sr", "id", "comp", "scheme", "name", "earn_dt", "exp_dt", "earn_q", "used_a", "used_b", "used_q", "avail_q", "status")
-        self.co_tree = ttk.Treeview(reg_tab, columns=cols, show="headings", selectmode="browse", style="Modern.Treeview")
-        for col, title, w, anc in (
-            ("sel", CHECK_OFF, 34, "center"),
-            ("sr", "Sr", 38, "center"),
-            ("id", "Emp ID", 68, "center"),
-            ("comp", "Comp", 56, "center"),
-            ("scheme", "Scheme", 68, "center"),
-            ("name", "Employee Name", 155, "w"),
-            ("earn_dt", "Earn Date", 88, "center"),
-            ("exp_dt", "Expiry Date", 88, "center"),
-            ("earn_q", "Earn", 50, "center"),
-            ("used_a", "Used A", 88, "center"),
-            ("used_b", "Used B", 88, "center"),
-            ("used_q", "Used", 50, "center"),
-            ("avail_q", "Avail", 50, "center"),
-            ("status", "Status", 68, "center"),
-        ):
-            self.co_tree.heading(col, text=title)
-            self.co_tree.column(col, width=w, anchor=anc, stretch=(col == "name"))
-
-        self.co_tree.tag_configure("Active", background="#ECFDF5", foreground="#065F46")
-        self.co_tree.tag_configure("Used", background="#EFF6FF", foreground="#1E3A8A")
-        self.co_tree.tag_configure("Expired", background="#FEF2F2", foreground="#991B1B")
-
-        reg_tab.rowconfigure(0, weight=1)
-        reg_tab.columnconfigure(0, weight=1)
-        sb = ttk.Scrollbar(reg_tab, orient="vertical", command=self.co_tree.yview)
-        sb_x = ttk.Scrollbar(reg_tab, orient="horizontal", command=self.co_tree.xview)
-        self.co_tree.configure(yscrollcommand=sb.set, xscrollcommand=sb_x.set)
-        self.co_tree.grid(row=0, column=0, sticky="nsew")
-        self.co_tree.bind("<Button-1>", self._on_co_tree_click)
-        sb.grid(row=0, column=1, sticky="ns")
-        sb_x.grid(row=1, column=0, sticky="ew")
-
-        # Action Bar: Target Finalised Attendance + Auto-Utilise + Import/Download
+        # Action Bar: Target Finalised Attendance + Auto-Utilise + Import/Download (pinned bottom)
         act = ttk.LabelFrame(wrap, text=" Target: Finalised Attendance & Reports ", padding=8)
-        act.pack(fill="x", pady=(6, 0))
+        act.pack(side="bottom", fill="x", pady=(6, 0))
         act.columnconfigure(1, weight=1)
 
         self.co_fin_var = tk.StringVar()
@@ -4737,6 +4725,78 @@ class AttendanceApp(tk.Tk):
             btn_row2, text="Download All Records & Summary (.xlsx)", style="Primary.TButton",
             command=self._download_co_report,
         ).pack(side="left", padx=(8, 0))
+
+        # Sub-notebook: Dashboard Summary vs Grant Register
+        co_nb = ttk.Notebook(wrap)
+        co_nb.pack(fill="both", expand=True, pady=2)
+
+        # Sub-tab 1: Employee-wise Dashboard
+        dash_tab = ttk.Frame(co_nb, style="Card.TFrame")
+        co_nb.add(dash_tab, text="Dashboard (Employee-wise)")
+        d_cols = ("sr", "id", "comp", "scheme", "name", "alloc", "cons", "pend", "exp", "util")
+        self.co_dash_tree = ttk.Treeview(dash_tab, columns=d_cols, show="headings", selectmode="browse", style="Modern.Treeview", height=5)
+        for col, title, w, anc in (
+            ("sr", "Sr", 45, "center"),
+            ("id", "Emp ID", 80, "center"),
+            ("comp", "Company", 75, "center"),
+            ("scheme", "Scheme", 75, "center"),
+            ("name", "Employee Name", 200, "w"),
+            ("alloc", "Total Allocated", 110, "center"),
+            ("cons", "CO Consumed", 105, "center"),
+            ("pend", "Pending (Active)", 115, "center"),
+            ("exp", "Expired", 85, "center"),
+            ("util", "Utilised %", 90, "center"),
+        ):
+            self.co_dash_tree.heading(col, text=title)
+            self.co_dash_tree.column(col, width=w, anchor=anc, stretch=(col == "name"))
+        self.co_dash_tree.tag_configure("odd", background="#F8FAFC")
+        self.co_dash_tree.tag_configure("even", background="#FFFFFF")
+        dash_tab.rowconfigure(0, weight=1)
+        dash_tab.columnconfigure(0, weight=1)
+        dsb = ttk.Scrollbar(dash_tab, orient="vertical", command=self.co_dash_tree.yview)
+        dsb_x = ttk.Scrollbar(dash_tab, orient="horizontal", command=self.co_dash_tree.xview)
+        self.co_dash_tree.configure(yscrollcommand=dsb.set, xscrollcommand=dsb_x.set)
+        self.co_dash_tree.grid(row=0, column=0, sticky="nsew")
+        dsb.grid(row=0, column=1, sticky="ns")
+        dsb_x.grid(row=1, column=0, sticky="ew")
+
+        # Sub-tab 2: Individual Grant Register (with Checkboxes for single/multiple delete)
+        reg_tab = ttk.Frame(co_nb, style="Card.TFrame")
+        co_nb.add(reg_tab, text="CO Register (All Grants)")
+        cols = ("sel", "sr", "id", "comp", "scheme", "name", "earn_dt", "exp_dt", "earn_q", "used_a", "used_b", "used_q", "avail_q", "status")
+        self.co_tree = ttk.Treeview(reg_tab, columns=cols, show="headings", selectmode="browse", style="Modern.Treeview", height=5)
+        for col, title, w, anc in (
+            ("sel", CHECK_OFF, 34, "center"),
+            ("sr", "Sr", 38, "center"),
+            ("id", "Emp ID", 68, "center"),
+            ("comp", "Comp", 56, "center"),
+            ("scheme", "Scheme", 68, "center"),
+            ("name", "Employee Name", 155, "w"),
+            ("earn_dt", "Earn Date", 88, "center"),
+            ("exp_dt", "Expiry Date", 88, "center"),
+            ("earn_q", "Earn", 50, "center"),
+            ("used_a", "Used A", 88, "center"),
+            ("used_b", "Used B", 88, "center"),
+            ("used_q", "Used", 50, "center"),
+            ("avail_q", "Avail", 50, "center"),
+            ("status", "Status", 68, "center"),
+        ):
+            self.co_tree.heading(col, text=title)
+            self.co_tree.column(col, width=w, anchor=anc, stretch=(col == "name"))
+
+        self.co_tree.tag_configure("Active", background="#ECFDF5", foreground="#065F46")
+        self.co_tree.tag_configure("Used", background="#EFF6FF", foreground="#1E3A8A")
+        self.co_tree.tag_configure("Expired", background="#FEF2F2", foreground="#991B1B")
+
+        reg_tab.rowconfigure(0, weight=1)
+        reg_tab.columnconfigure(0, weight=1)
+        sb = ttk.Scrollbar(reg_tab, orient="vertical", command=self.co_tree.yview)
+        sb_x = ttk.Scrollbar(reg_tab, orient="horizontal", command=self.co_tree.xview)
+        self.co_tree.configure(yscrollcommand=sb.set, xscrollcommand=sb_x.set)
+        self.co_tree.grid(row=0, column=0, sticky="nsew")
+        self.co_tree.bind("<Button-1>", self._on_co_tree_click)
+        sb.grid(row=0, column=1, sticky="ns")
+        sb_x.grid(row=1, column=0, sticky="ew")
 
         self._refresh_co_tree()
 
@@ -4822,6 +4882,8 @@ class AttendanceApp(tk.Tk):
         self.co_kpi_vars["cons"].set(f"{tot_c:g}")
         self.co_kpi_vars["pend"].set(f"{tot_p:g}")
         self.co_kpi_vars["exp"].set(f"{tot_e:g}")
+        self._autofit_tree_columns(self.co_tree)
+        self._autofit_tree_columns(self.co_dash_tree)
 
     def _add_manual_comp_off(self) -> None:
         emp_txt = self.co_emp_var.get().strip()
