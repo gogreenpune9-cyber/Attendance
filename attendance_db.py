@@ -290,12 +290,25 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
             full_name TEXT NOT NULL DEFAULT '',
             role TEXT NOT NULL DEFAULT 'HR',
             password_hash TEXT NOT NULL,
+            permissions TEXT NOT NULL DEFAULT '',
             is_active INTEGER NOT NULL DEFAULT 1,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         )
         """
     )
+    u_cols = {r[1] for r in conn.execute("PRAGMA table_info(app_users)").fetchall()}
+    if "permissions" not in u_cols:
+        conn.execute("ALTER TABLE app_users ADD COLUMN permissions TEXT NOT NULL DEFAULT ''")
+    if conn.execute("SELECT 1 FROM app_users LIMIT 1").fetchone() is None:
+        now_u = dt_mod.datetime.now().isoformat(timespec="seconds")
+        conn.execute(
+            """
+            INSERT INTO app_users (username, full_name, role, password_hash, permissions, is_active, created_at, updated_at)
+            VALUES ('test', 'Test User (Limited)', 'Viewer', '', 'deviations,comp_off', 1, ?, ?)
+            """,
+            (now_u, now_u),
+        )
     conn.commit()
     _INITIALIZED_DBS.add(cache_key)
     return conn
@@ -1320,19 +1333,65 @@ def auto_close_matching_deviations(
         conn.close()
 
 
+ALL_APP_PERMISSIONS: list[tuple[str, str]] = [
+    ("generate", "1. Generate"),
+    ("update", "2. Update Finalised"),
+    ("rules", "3. Rules & Lists"),
+    ("leave", "4. Leave / WFH"),
+    ("employees", "5. Employees & LEFT"),
+    ("mail", "6. Send Mail"),
+    ("deviations", "7. Deviations"),
+    ("comp_off", "8. Comp-OFF Register"),
+    ("manage_users", "Manage App Users"),
+]
+
+
+def default_permissions_for_role(role: str) -> list[str]:
+    """Return default permission keys for Admin, HR, or Viewer."""
+    r = (role or "HR").strip()
+    if r == "Admin":
+        return [k for k, _ in ALL_APP_PERMISSIONS]
+    if r == "Viewer":
+        return ["deviations", "comp_off"]
+    return [k for k, _ in ALL_APP_PERMISSIONS if k != "manage_users"]
+
+
+def parse_permissions_str(perms_str: str, role: str = "HR") -> list[str]:
+    """Parse stored comma-separated permissions, falling back to role defaults if empty."""
+    valid = {k for k, _ in ALL_APP_PERMISSIONS}
+    raw = [x.strip() for x in (perms_str or "").split(",") if x.strip() in valid]
+    return raw if raw else default_permissions_for_role(role)
+
+
+def _serialize_permissions(permissions: list[str] | str | None, role: str) -> str:
+    valid = [k for k, _ in ALL_APP_PERMISSIONS]
+    if permissions is None:
+        chosen = default_permissions_for_role(role)
+    elif isinstance(permissions, str):
+        chosen = [x.strip() for x in permissions.split(",") if x.strip() in valid]
+    else:
+        chosen = [str(x).strip() for x in permissions if str(x).strip() in valid]
+    ordered = [k for k in valid if k in set(chosen)]
+    return ",".join(ordered)
+
+
 def _hash_password(password: str, salt: str | None = None) -> str:
-    """Return 'salt$pbkdf2_sha256_hex' for an app user password."""
+    """Return 'salt$pbkdf2_sha256_hex' for an app user password (empty if blank)."""
+    if not password:
+        return ""
     s = salt or secrets.token_hex(16)
     dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), s.encode("utf-8"), 100_000).hex()
     return f"{s}${dk}"
 
 
 def _verify_password(password: str, stored_hash: str) -> bool:
-    """Verify a plaintext password against a stored salted PBKDF2 hash."""
-    if "$" not in (stored_hash or ""):
+    """Verify a plaintext password against a stored salted PBKDF2 hash (empty hash = no password required)."""
+    if not stored_hash:
+        return (password or "") == ""
+    if "$" not in stored_hash:
         return False
     salt, expected = stored_hash.split("$", 1)
-    cand = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 100_000).hex()
+    cand = hashlib.pbkdf2_hmac("sha256", (password or "").encode("utf-8"), salt.encode("utf-8"), 100_000).hex()
     return hmac.compare_digest(cand, expected)
 
 
@@ -1346,33 +1405,48 @@ def has_app_users(db_file: Path | None = None) -> bool:
         conn.close()
 
 
+def has_admin_user(db_file: Path | None = None) -> bool:
+    """Return True if at least one Active Admin account exists."""
+    conn = get_connection(db_file)
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM app_users WHERE role = 'Admin' AND is_active = 1 LIMIT 1"
+        ).fetchone()
+        return row is not None
+    finally:
+        conn.close()
+
+
 def create_app_user(
     username: str,
     full_name: str,
     role: str,
     password: str,
+    permissions: list[str] | str | None = None,
     is_active: bool = True,
+    allow_empty_password: bool = False,
     db_file: Path | None = None,
 ) -> int:
     """Create a new application user account (Admin, HR, or Viewer)."""
     uname = (username or "").strip().lower()
     if not uname or len(uname) < 2:
         raise ValueError("Username must be at least 2 characters.")
-    if not (password or "") or len(password) < 4:
+    if not allow_empty_password and (not (password or "") or len(password) < 4):
         raise ValueError("Password must be at least 4 characters.")
     rl = (role or "HR").strip()
     if rl not in ("Admin", "HR", "Viewer"):
         rl = "HR"
+    perm_s = _serialize_permissions(permissions, rl)
     now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
-    pw_h = _hash_password(password)
+    pw_h = _hash_password(password or "")
     conn = get_connection(db_file)
     try:
         cur = conn.execute(
             """
-            INSERT INTO app_users (username, full_name, role, password_hash, is_active, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO app_users (username, full_name, role, password_hash, permissions, is_active, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (uname, (full_name or "").strip(), rl, pw_h, 1 if is_active else 0, now_iso, now_iso),
+            (uname, (full_name or "").strip(), rl, pw_h, perm_s, 1 if is_active else 0, now_iso, now_iso),
         )
         conn.commit()
         return int(cur.lastrowid or 0)
@@ -1388,9 +1462,14 @@ def list_app_users(db_file: Path | None = None) -> list[dict[str, object]]:
     conn.row_factory = sqlite3.Row
     try:
         rows = conn.execute(
-            "SELECT id, username, full_name, role, is_active, created_at, updated_at FROM app_users ORDER BY username"
+            "SELECT id, username, full_name, role, permissions, is_active, created_at, updated_at FROM app_users ORDER BY username"
         ).fetchall()
-        return [dict(r) for r in rows]
+        out: list[dict[str, object]] = []
+        for r in rows:
+            d = dict(r)
+            d["permissions"] = ",".join(parse_permissions_str(str(d.get("permissions", "")), str(d.get("role", "HR"))))
+            out.append(d)
+        return out
     finally:
         conn.close()
 
@@ -1402,26 +1481,93 @@ def authenticate_app_user(
 ) -> dict[str, object] | None:
     """Authenticate username/password; raises ValueError if account is deactivated, returns None if invalid."""
     uname = (username or "").strip().lower()
-    if not uname or not (password or ""):
+    if not uname:
         return None
     conn = get_connection(db_file)
     conn.row_factory = sqlite3.Row
     try:
         row = conn.execute(
-            "SELECT id, username, full_name, role, password_hash, is_active FROM app_users WHERE username = ?",
+            "SELECT id, username, full_name, role, password_hash, permissions, is_active FROM app_users WHERE username = ?",
             (uname,),
         ).fetchone()
-        if not row or not _verify_password(password, str(row["password_hash"])):
+        if not row or not _verify_password(password or "", str(row["password_hash"])):
             return None
         if int(row["is_active"]) == 0:
             raise ValueError(f"User '{uname}' is deactivated. Contact your Admin.")
+        rl = str(row["role"])
         return {
             "id": int(row["id"]),
             "username": str(row["username"]),
             "full_name": str(row["full_name"]),
-            "role": str(row["role"]),
+            "role": rl,
+            "permissions": parse_permissions_str(str(row["permissions"] or ""), rl),
             "is_active": int(row["is_active"]),
         }
+    finally:
+        conn.close()
+
+
+def update_app_user(
+    username: str,
+    full_name: str,
+    role: str,
+    permissions: list[str] | str | None = None,
+    db_file: Path | None = None,
+) -> bool:
+    """Update an application user's full name, role, and allotted permissions."""
+    uname = (username or "").strip().lower()
+    if not uname:
+        return False
+    rl = (role or "HR").strip()
+    if rl not in ("Admin", "HR", "Viewer"):
+        rl = "HR"
+    perm_s = _serialize_permissions(permissions, rl)
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    conn = get_connection(db_file)
+    try:
+        if rl != "Admin":
+            row = conn.execute(
+                "SELECT role, is_active FROM app_users WHERE username = ?",
+                (uname,),
+            ).fetchone()
+            if row and row[0] == "Admin" and int(row[1]) == 1:
+                other_admins = conn.execute(
+                    "SELECT COUNT(*) FROM app_users WHERE role = 'Admin' AND is_active = 1 AND username <> ?",
+                    (uname,),
+                ).fetchone()[0]
+                if int(other_admins) == 0:
+                    raise ValueError("Cannot demote the last remaining Active Admin account.")
+        cur = conn.execute(
+            "UPDATE app_users SET full_name = ?, role = ?, permissions = ?, updated_at = ? WHERE username = ?",
+            ((full_name or "").strip(), rl, perm_s, now_iso, uname),
+        )
+        conn.commit()
+        return bool(cur.rowcount)
+    finally:
+        conn.close()
+
+
+def delete_app_user(username: str, db_file: Path | None = None) -> bool:
+    """Delete an application user account (prevents deleting the last Active Admin)."""
+    uname = (username or "").strip().lower()
+    if not uname:
+        return False
+    conn = get_connection(db_file)
+    try:
+        row = conn.execute(
+            "SELECT role, is_active FROM app_users WHERE username = ?",
+            (uname,),
+        ).fetchone()
+        if row and row[0] == "Admin" and int(row[1]) == 1:
+            other_admins = conn.execute(
+                "SELECT COUNT(*) FROM app_users WHERE role = 'Admin' AND is_active = 1 AND username <> ?",
+                (uname,),
+            ).fetchone()[0]
+            if int(other_admins) == 0:
+                raise ValueError("Cannot delete the last remaining Active Admin account.")
+        cur = conn.execute("DELETE FROM app_users WHERE username = ?", (uname,))
+        conn.commit()
+        return bool(cur.rowcount)
     finally:
         conn.close()
 

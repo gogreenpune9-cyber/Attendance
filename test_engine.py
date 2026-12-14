@@ -1158,34 +1158,52 @@ class TestCompOffRegister(unittest.TestCase):
             self.assertIn("attendance.db", rest)
             self.assertEqual(len(list_sent_emails(2026, 11, db_file=db_restored)), 1)
 
-            # 4. App user creation, authentication, deactivation & password reset
+            # 4. App user creation, default Test user, edit, permissions, delete & deactivation
             from attendance_db import (
                 authenticate_app_user,
                 create_app_user,
+                delete_app_user,
+                has_admin_user,
                 has_app_users,
                 list_app_users,
                 reset_app_user_password,
                 set_app_user_active,
+                update_app_user,
             )
-            self.assertFalse(has_app_users(db_file=db_tmp))
-            create_app_user("admin1", "Admin One", "Admin", "pass1234", db_file=db_tmp)
-            create_app_user("hr1", "HR User", "HR", "hrpass12", db_file=db_tmp)
+            # Default 'test' user is auto-seeded with no credentials and limited permissions
             self.assertTrue(has_app_users(db_file=db_tmp))
-            self.assertEqual(len(list_app_users(db_file=db_tmp)), 2)
-            self.assertEqual(authenticate_app_user("hr1", "hrpass12", db_file=db_tmp)["role"], "HR")
+            self.assertFalse(has_admin_user(db_file=db_tmp))
+            t_auth = authenticate_app_user("Test", "", db_file=db_tmp)
+            self.assertIsNotNone(t_auth)
+            self.assertEqual(t_auth["permissions"], ["deviations", "comp_off"])
+
+            create_app_user("admin1", "Admin One", "Admin", "pass1234", db_file=db_tmp)
+            create_app_user("hr1", "HR User", "HR", "hrpass12", permissions=["generate", "leave"], db_file=db_tmp)
+            self.assertTrue(has_admin_user(db_file=db_tmp))
+            self.assertEqual(len(list_app_users(db_file=db_tmp)), 3)
+            hr_auth = authenticate_app_user("hr1", "hrpass12", db_file=db_tmp)
+            self.assertEqual(hr_auth["permissions"], ["generate", "leave"])
             self.assertIsNone(authenticate_app_user("hr1", "wrongpw", db_file=db_tmp))
 
-            # Deactivating hr1 blocks sign-in; last active Admin cannot be deactivated
+            # Edit hr1 permissions + full name
+            self.assertTrue(update_app_user("hr1", "HR Updated", "HR", ["generate", "mail", "comp_off"], db_file=db_tmp))
+            self.assertEqual(authenticate_app_user("hr1", "hrpass12", db_file=db_tmp)["permissions"], ["generate", "mail", "comp_off"])
+
+            # Deactivating hr1 blocks sign-in; last active Admin cannot be deactivated or deleted
             self.assertTrue(set_app_user_active("hr1", False, db_file=db_tmp))
             with self.assertRaises(ValueError):
                 authenticate_app_user("hr1", "hrpass12", db_file=db_tmp)
             with self.assertRaises(ValueError):
                 set_app_user_active("admin1", False, db_file=db_tmp)
+            with self.assertRaises(ValueError):
+                delete_app_user("admin1", db_file=db_tmp)
 
-            # Reactivate + reset password
+            # Reactivate + reset password + delete user
             self.assertTrue(set_app_user_active("hr1", True, db_file=db_tmp))
             reset_app_user_password("hr1", "newpass99", db_file=db_tmp)
             self.assertEqual(authenticate_app_user("hr1", "newpass99", db_file=db_tmp)["username"], "hr1")
+            self.assertTrue(delete_app_user("hr1", db_file=db_tmp))
+            self.assertIsNone(authenticate_app_user("hr1", "newpass99", db_file=db_tmp))
 
 
 if __name__ == "__main__":

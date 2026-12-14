@@ -17,16 +17,20 @@ from tkinter import colorchooser, filedialog, font as tkfont, messagebox, scroll
 from version import APP_VERSION
 
 from attendance_db import (
+    ALL_APP_PERMISSIONS,
     add_comp_off,
     add_deviation,
     authenticate_app_user,
     create_app_user,
     db_path,
+    default_permissions_for_role,
+    delete_app_user,
     delete_comp_offs,
     delete_deviations,
     export_db_bundle,
     get_comp_off_summary,
     get_db_dir_setting,
+    has_admin_user,
     has_app_users,
     import_db_bundle,
     is_month_locked,
@@ -38,11 +42,13 @@ from attendance_db import (
     lock_month,
     log_sent_email,
     mark_deviations_complete,
+    parse_permissions_str,
     reset_app_user_password,
     set_app_user_active,
     set_db_dir_setting,
     sync_deviations_from_attendance,
     unlock_month,
+    update_app_user,
     update_deviation_note,
 )
 from attendance_engine import (
@@ -536,9 +542,17 @@ class AttendanceApp(tk.Tk):
         ]
         self._nav_buttons: list[tuple[tk.Button, str, str]] = []
         tab_ids = self.nb.tabs()
+        tab_perm_keys = ["generate", "update", "rules", "leave", "employees", "mail", "deviations", "comp_off"]
 
         def _select_tab(idx: int) -> None:
             if 0 <= idx < len(tab_ids):
+                pk = tab_perm_keys[idx] if idx < len(tab_perm_keys) else ""
+                if pk and not self._has_perm(pk):
+                    messagebox.showwarning(
+                        "Access Restricted",
+                        f"Your account does not have permission to access '{nav_meta[idx][1]}'.",
+                    )
+                    return
                 self.nb.select(tab_ids[idx])
 
         def _refresh_nav(_e=None) -> None:
@@ -553,18 +567,20 @@ class AttendanceApp(tk.Tk):
 
         for idx_t, _tid in enumerate(tab_ids):
             nav_lbl, t_lbl, t_sub = nav_meta[idx_t] if idx_t < len(nav_meta) else (self.nb.tab(_tid, "text"), self.nb.tab(_tid, "text"), "")
+            pk = tab_perm_keys[idx_t] if idx_t < len(tab_perm_keys) else ""
+            allowed = (not pk) or self._has_perm(pk)
             btn = tk.Button(
                 nav_host,
-                text=f"  {nav_lbl}",
+                text=f"  {nav_lbl}" if allowed else f"  {nav_lbl} (Locked)",
                 anchor="w",
                 bd=0,
                 relief="flat",
-                cursor="hand2",
+                cursor="hand2" if allowed else "arrow",
                 font=("Segoe UI", 9, "bold"),
                 padx=10,
                 pady=9,
                 bg=BG_SIDEBAR,
-                fg="#CBD5E1",
+                fg="#CBD5E1" if allowed else "#475569",
                 activebackground=BG_SIDEBAR_HOVER,
                 activeforeground="#FFFFFF",
                 command=lambda i=idx_t: _select_tab(i),
@@ -572,6 +588,9 @@ class AttendanceApp(tk.Tk):
             btn.pack(fill="x", pady=2)
             self._nav_buttons.append((btn, t_lbl, t_sub))
 
+        first_ok = next((i for i, pk in enumerate(tab_perm_keys) if self._has_perm(pk)), 0)
+        if 0 <= first_ok < len(tab_ids):
+            self.nb.select(tab_ids[first_ok])
         self.nb.bind("<<NotebookTabChanged>>", _refresh_nav)
         _refresh_nav()
 
@@ -5644,20 +5663,28 @@ class AttendanceApp(tk.Tk):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _has_perm(self, perm_key: str) -> bool:
+        if not self.current_user:
+            return True
+        if str(self.current_user.get("role", "")) == "Admin":
+            return True
+        perms = self.current_user.get("permissions") or []
+        return perm_key in perms
+
     def _prompt_login_gate(self) -> bool:
         """Show modal login dialog when app_users exist; return True on active login."""
         result = {"ok": False}
         dlg = tk.Toplevel(self)
         dlg.title(f"AttendanceGen v{APP_VERSION} — Sign In")
-        self._setup_modal_dialog(dlg, width=380, height=235)
+        self._setup_modal_dialog(dlg, width=400, height=265)
         frm = ttk.Frame(dlg, style="Card.TFrame", padding=16)
         frm.pack(fill="both", expand=True)
         frm.columnconfigure(1, weight=1)
 
-        u_var = tk.StringVar()
+        u_var = tk.StringVar(value="Test" if not has_admin_user() else "")
         p_var = tk.StringVar()
         ttk.Label(frm, text="Sign in to AttendanceGen", style="Card.TLabel", font=("Segoe UI", 11, "bold")).grid(
-            row=0, column=0, columnspan=2, sticky="w", pady=(0, 10),
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 8),
         )
         ttk.Label(frm, text="Username:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
         u_ent = ttk.Entry(frm, textvariable=u_var)
@@ -5665,8 +5692,11 @@ class AttendanceApp(tk.Tk):
         ttk.Label(frm, text="Password:", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=4)
         p_ent = ttk.Entry(frm, textvariable=p_var, show="*")
         p_ent.grid(row=2, column=1, sticky="ew", padx=(8, 0), pady=4)
+        ttk.Label(
+            frm, text="Default limited user: Test (leave password blank)", style="Muted.TLabel",
+        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(2, 2))
         err_lbl = ttk.Label(frm, text="", style="Muted.TLabel", foreground="#DC2626")
-        err_lbl.grid(row=3, column=0, columnspan=2, sticky="w", pady=(4, 6))
+        err_lbl.grid(row=4, column=0, columnspan=2, sticky="w", pady=(2, 6))
 
         def _try_login(_e=None) -> None:
             try:
@@ -5682,36 +5712,39 @@ class AttendanceApp(tk.Tk):
             dlg.destroy()
 
         btns = ttk.Frame(frm, style="Card.TFrame")
-        btns.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        btns.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(6, 0))
         ttk.Button(btns, text="Exit", style="Secondary.TButton", command=dlg.destroy).pack(side="left")
         ttk.Button(btns, text="Sign In", style="Primary.TButton", command=_try_login).pack(side="right")
+        u_ent.bind("<Return>", _try_login)
         p_ent.bind("<Return>", _try_login)
         u_ent.focus_set()
         self.wait_window(dlg)
         return result["ok"]
 
     def _open_app_users_dialog(self) -> None:
-        if self.current_user and str(self.current_user.get("role", "")) != "Admin":
+        if has_admin_user() and not self._has_perm("manage_users"):
+            uname = self.current_user["username"] if self.current_user else ""
+            urole = self.current_user["role"] if self.current_user else ""
             messagebox.showinfo(
-                "Admin Only",
-                f"Signed in as '{self.current_user['username']}' ({self.current_user['role']}).\n"
-                "Only an Admin user can create or deactivate application users.",
+                "Access Restricted",
+                f"Signed in as '{uname}' ({urole}).\n"
+                "Only an Admin or a user with 'Manage App Users' permission can manage users.",
             )
             return
 
         dlg = tk.Toplevel(self)
-        dlg.title("Application Users — Create & Deactivate")
-        self._setup_modal_dialog(dlg, width=760, height=480)
+        dlg.title("Application Users — Create, Edit, Permissions & Deactivate")
+        self._setup_modal_dialog(dlg, width=840, height=580)
         frm = ttk.Frame(dlg, style="Card.TFrame", padding=14)
         frm.pack(fill="both", expand=True)
 
-        add_f = ttk.LabelFrame(frm, text=" Create New App User ", padding=8)
+        add_f = ttk.LabelFrame(frm, text=" User Details & Access Permissions ", padding=8)
         add_f.pack(fill="x", pady=(0, 8))
         add_f.columnconfigure(1, weight=1)
         add_f.columnconfigure(3, weight=1)
         u_var = tk.StringVar()
         n_var = tk.StringVar()
-        r_var = tk.StringVar(value="Admin" if not has_app_users() else "HR")
+        r_var = tk.StringVar(value="Admin" if not has_admin_user() else "HR")
         pw_var = tk.StringVar()
 
         ttk.Label(add_f, text="Username:", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=3)
@@ -5720,20 +5753,40 @@ class AttendanceApp(tk.Tk):
         ttk.Entry(add_f, textvariable=n_var, width=22).grid(row=0, column=3, sticky="ew", padx=6, pady=3)
 
         ttk.Label(add_f, text="Role:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=3)
-        ttk.Combobox(add_f, textvariable=r_var, values=["Admin", "HR", "Viewer"], state="readonly", width=12).grid(
-            row=1, column=1, sticky="w", padx=6, pady=3,
-        )
-        ttk.Label(add_f, text="Password:", style="Card.TLabel").grid(row=1, column=2, sticky="w", pady=3)
+        role_cb = ttk.Combobox(add_f, textvariable=r_var, values=["Admin", "HR", "Viewer"], state="readonly", width=12)
+        role_cb.grid(row=1, column=1, sticky="w", padx=6, pady=3)
+        ttk.Label(add_f, text="Password (new):", style="Card.TLabel").grid(row=1, column=2, sticky="w", pady=3)
         ttk.Entry(add_f, textvariable=pw_var, show="*", width=22).grid(row=1, column=3, sticky="ew", padx=6, pady=3)
+
+        perm_f = ttk.Frame(add_f, style="Card.TFrame")
+        perm_f.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(6, 2))
+        perm_vars: dict[str, tk.BooleanVar] = {}
+        init_p = set(default_permissions_for_role(r_var.get()))
+        for idx_p, (pk, plbl) in enumerate(ALL_APP_PERMISSIONS):
+            pv = tk.BooleanVar(value=(pk in init_p))
+            perm_vars[pk] = pv
+            ttk.Checkbutton(perm_f, text=plbl, variable=pv, style="Card.TCheckbutton").grid(
+                row=idx_p // 3, column=idx_p % 3, sticky="w", padx=(0, 14), pady=2,
+            )
+
+        def _on_role_change(_e=None) -> None:
+            defs = set(default_permissions_for_role(r_var.get()))
+            for pk, pv in perm_vars.items():
+                pv.set(pk in defs)
+
+        role_cb.bind("<<ComboboxSelected>>", _on_role_change)
 
         tf = ttk.Frame(frm, style="Card.TFrame")
         tf.pack(fill="both", expand=True, pady=4)
         tf.rowconfigure(0, weight=1)
         tf.columnconfigure(0, weight=1)
-        tr = ttk.Treeview(tf, columns=("user", "name", "role", "status", "updated"), show="headings", style="Modern.Treeview", selectmode="browse")
+        tr = ttk.Treeview(
+            tf, columns=("user", "name", "role", "status", "perms", "updated"),
+            show="headings", style="Modern.Treeview", selectmode="browse", height=6,
+        )
         for col, ttl, w in (
-            ("user", "Username", 130), ("name", "Full Name", 180), ("role", "Role", 90),
-            ("status", "Status", 110), ("updated", "Updated", 150),
+            ("user", "Username", 110), ("name", "Full Name", 155), ("role", "Role", 75),
+            ("status", "Status", 95), ("perms", "Allotted Permissions", 240), ("updated", "Updated", 140),
         ):
             tr.heading(col, text=ttl)
             tr.column(col, width=w, minwidth=w, anchor="w", stretch=False)
@@ -5746,6 +5799,9 @@ class AttendanceApp(tk.Tk):
         vsb.grid(row=0, column=1, sticky="ns")
         hsb.grid(row=1, column=0, sticky="ew")
 
+        def _chosen_perms() -> list[str]:
+            return [pk for pk, pv in perm_vars.items() if pv.get()]
+
         def _reload() -> None:
             for i in tr.get_children():
                 tr.delete(i)
@@ -5753,20 +5809,65 @@ class AttendanceApp(tk.Tk):
                 act = int(u["is_active"]) == 1
                 tr.insert(
                     "", "end", iid=str(u["username"]),
-                    values=(u["username"], u["full_name"], u["role"], "Active" if act else "Deactivated", u["updated_at"]),
+                    values=(u["username"], u["full_name"], u["role"], "Active" if act else "Deactivated", u["permissions"], u["updated_at"]),
                     tags=("active_u" if act else "inactive_u",),
                 )
-            self._autofit_tree_columns(tr)
+            self._autofit_tree_columns(tr, max_col_width=360)
+
+        def _on_row_select(_e=None) -> None:
+            sel = tr.selection()
+            if not sel:
+                return
+            vals = tr.item(sel[0], "values")
+            u_var.set(str(vals[0]))
+            n_var.set(str(vals[1]))
+            r_var.set(str(vals[2]))
+            pset = set(parse_permissions_str(str(vals[4]), str(vals[2])))
+            for pk, pv in perm_vars.items():
+                pv.set(pk in pset)
+
+        tr.bind("<<TreeviewSelect>>", _on_row_select)
 
         def _create() -> None:
             try:
-                create_app_user(u_var.get(), n_var.get(), r_var.get(), pw_var.get())
+                create_app_user(u_var.get(), n_var.get(), r_var.get(), pw_var.get(), permissions=_chosen_perms())
                 u_var.set("")
                 n_var.set("")
                 pw_var.set("")
                 _reload()
             except ValueError as exc:
                 messagebox.showwarning("Create User", str(exc), parent=dlg)
+
+        def _edit() -> None:
+            sel = tr.selection()
+            uname = sel[0] if sel else u_var.get().strip().lower()
+            if not uname:
+                messagebox.showwarning("Select User", "Select a user row to edit.", parent=dlg)
+                return
+            try:
+                if not update_app_user(uname, n_var.get(), r_var.get(), permissions=_chosen_perms()):
+                    messagebox.showwarning("Not Found", f"User '{uname}' not found.", parent=dlg)
+                    return
+                _reload()
+                messagebox.showinfo("Updated", f"Updated '{uname}' (re-login to apply permission changes).", parent=dlg)
+            except ValueError as exc:
+                messagebox.showwarning("Edit User", str(exc), parent=dlg)
+
+        def _delete() -> None:
+            sel = tr.selection()
+            if not sel:
+                messagebox.showwarning("Select User", "Select a user row first.", parent=dlg)
+                return
+            uname = sel[0]
+            if not messagebox.askyesno("Confirm Delete", f"Permanently delete user '{uname}'?", parent=dlg):
+                return
+            try:
+                delete_app_user(uname)
+                u_var.set("")
+                n_var.set("")
+                _reload()
+            except ValueError as exc:
+                messagebox.showwarning("Delete Blocked", str(exc), parent=dlg)
 
         def _set_active(flag: bool) -> None:
             sel = tr.selection()
@@ -5806,11 +5907,16 @@ class AttendanceApp(tk.Tk):
 
             ttk.Button(pf, text="Save Password", style="Primary.TButton", command=_save_pw).pack(anchor="e")
 
-        ttk.Button(add_f, text="+ Create User", style="Primary.TButton", command=_create).grid(row=1, column=4, padx=(6, 0), pady=3)
+        act_top = ttk.Frame(add_f, style="Card.TFrame")
+        act_top.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(6, 0))
+        ttk.Button(act_top, text="+ Create User", style="Primary.TButton", command=_create).pack(side="left", padx=(0, 6))
+        ttk.Button(act_top, text="Update Selected", style="Secondary.TButton", command=_edit).pack(side="left")
+
         btns = ttk.Frame(frm, style="Card.TFrame")
         btns.pack(fill="x", pady=(6, 0))
-        ttk.Button(btns, text="Deactivate User", style="Danger.TButton", command=lambda: _set_active(False)).pack(side="left", padx=(0, 6))
-        ttk.Button(btns, text="Activate User", style="Primary.TButton", command=lambda: _set_active(True)).pack(side="left", padx=(0, 6))
+        ttk.Button(btns, text="Deactivate", style="Danger.TButton", command=lambda: _set_active(False)).pack(side="left", padx=(0, 6))
+        ttk.Button(btns, text="Activate", style="Primary.TButton", command=lambda: _set_active(True)).pack(side="left", padx=(0, 6))
+        ttk.Button(btns, text="Delete User", style="Danger.TButton", command=_delete).pack(side="left", padx=(0, 6))
         ttk.Button(btns, text="Reset Password...", style="Secondary.TButton", command=_reset_pw).pack(side="left")
         ttk.Button(btns, text="Close", style="Secondary.TButton", command=dlg.destroy).pack(side="right")
         _reload()
