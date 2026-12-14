@@ -206,9 +206,11 @@ class AttendanceApp(tk.Tk):
         self._kpi_widgets: list[tuple[tk.Frame, tk.Frame, tk.Label, tk.Label]] = []
         self._setup_styles()
         self.current_user: dict[str, object] | None = None
+        self._login_aborted = False
         if has_app_users():
             self.withdraw()
             if not self._prompt_login_gate():
+                self._login_aborted = True
                 self.destroy()
                 return
             self.deiconify()
@@ -5672,11 +5674,21 @@ class AttendanceApp(tk.Tk):
         return perm_key in perms
 
     def _prompt_login_gate(self) -> bool:
-        """Show modal login dialog when app_users exist; return True on active login."""
+        """Show centered Sign In dialog while root is withdrawn; return True on active login."""
         result = {"ok": False}
         dlg = tk.Toplevel(self)
         dlg.title(f"AttendanceGen v{APP_VERSION} — Sign In")
-        self._setup_modal_dialog(dlg, width=400, height=265)
+        dlg.configure(bg=self._cur_theme()["bg_card"])
+        w, h = 420, 270
+        sx = max(0, (dlg.winfo_screenwidth() - w) // 2)
+        sy = max(0, (dlg.winfo_screenheight() - h) // 2)
+        dlg.geometry(f"{w}x{h}+{sx}+{sy}")
+        dlg.resizable(False, False)
+        dlg.protocol("WM_DELETE_WINDOW", dlg.destroy)
+        dlg.deiconify()
+        dlg.lift()
+        dlg.attributes("-topmost", True)
+        dlg.after(150, lambda: dlg.attributes("-topmost", False) if dlg.winfo_exists() else None)
         frm = ttk.Frame(dlg, style="Card.TFrame", padding=16)
         frm.pack(fill="both", expand=True)
         frm.columnconfigure(1, weight=1)
@@ -5924,6 +5936,8 @@ class AttendanceApp(tk.Tk):
 
 def main() -> None:
     app = AttendanceApp()
+    if getattr(app, "_login_aborted", False):
+        return
     app.mainloop()
 
 
