@@ -389,6 +389,7 @@ class AttendanceApp(tk.Tk):
         # Right main area: Top header + KPI Strip + Notebook + Status + Log
         main_area = tk.Frame(shell, bg=th["bg_app"])
         main_area.pack(side="left", fill="both", expand=True)
+        main_area.pack_propagate(False)
         self._themed_shells.append(main_area)
 
         header = tk.Frame(main_area, bg=th["bg_header"])
@@ -1319,23 +1320,14 @@ class AttendanceApp(tk.Tk):
             padding=8,
         )
         emp_box.grid(row=5, column=0, columnspan=3, sticky="nsew", pady=(8, 4))
-        emp_box.rowconfigure(1, weight=1)
+        emp_box.rowconfigure(2, weight=1)
         emp_box.columnconfigure(0, weight=1)
 
         eflt = ttk.Frame(emp_box, style="Card.TFrame")
-        eflt.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        eflt.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4))
         ttk.Label(eflt, text="Search:", style="Card.TLabel").pack(side="left")
-        ttk.Entry(eflt, textvariable=self.upd_search_var, width=20).pack(side="left", padx=6)
+        ttk.Entry(eflt, textvariable=self.upd_search_var, width=22).pack(side="left", padx=6)
         self.upd_search_var.trace_add("write", lambda *_: self._schedule_upd_filter())
-        for flt_lbl, flt_var, flt_vals, w in (
-            ("Comp:", self.upd_comp_flt, ["ALL", "IAM", "KIAM", "IESG"], 6),
-            ("Type:", self.upd_type_flt, ["ALL", "ESSL", "EFSR", "ESSL+EFSR"], 10),
-            ("Scheme:", self.upd_scheme_flt, ["ALL"] + ACTIVE_SCHEMES, 9),
-        ):
-            ttk.Label(eflt, text=flt_lbl, style="Card.TLabel").pack(side="left", padx=(4, 2))
-            cb_u = ttk.Combobox(eflt, textvariable=flt_var, values=flt_vals, state="readonly", width=w)
-            cb_u.pack(side="left", padx=(0, 4))
-            cb_u.bind("<<ComboboxSelected>>", lambda _e: self._filter_upd_employees())
         self.upd_sel_lbl = ttk.Label(eflt, text="Checked: 0 (All)", style="Muted.TLabel")
         self.upd_sel_lbl.pack(side="left", padx=(4, 6))
         ttk.Button(
@@ -1350,6 +1342,18 @@ class AttendanceApp(tk.Tk):
             eflt, text="Select All (Filtered)", style="Secondary.TButton",
             command=lambda: self._toggle_all_upd(True),
         ).pack(side="right", padx=(0, 4))
+
+        eflt2 = ttk.Frame(emp_box, style="Card.TFrame")
+        eflt2.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        for flt_lbl, flt_var, flt_vals, w in (
+            ("Company:", self.upd_comp_flt, ["ALL", "IAM", "KIAM", "IESG"], 6),
+            ("Type:", self.upd_type_flt, ["ALL", "ESSL", "EFSR", "ESSL+EFSR"], 10),
+            ("Scheme:", self.upd_scheme_flt, ["ALL"] + ACTIVE_SCHEMES, 9),
+        ):
+            ttk.Label(eflt2, text=flt_lbl, style="Card.TLabel").pack(side="left", padx=(0, 4))
+            cb_u = ttk.Combobox(eflt2, textvariable=flt_var, values=flt_vals, state="readonly", width=w)
+            cb_u.pack(side="left", padx=(0, 10))
+            cb_u.bind("<<ComboboxSelected>>", lambda _e: self._filter_upd_employees())
 
         self.upd_tree = ttk.Treeview(
             emp_box,
@@ -1373,8 +1377,8 @@ class AttendanceApp(tk.Tk):
         self.upd_tree.tag_configure("even", background="#FFFFFF")
         usb = ttk.Scrollbar(emp_box, orient="vertical", command=self.upd_tree.yview)
         self.upd_tree.configure(yscrollcommand=usb.set)
-        self.upd_tree.grid(row=1, column=0, sticky="nsew")
-        usb.grid(row=1, column=1, sticky="ns")
+        self.upd_tree.grid(row=2, column=0, sticky="nsew")
+        usb.grid(row=2, column=1, sticky="ns")
         self.upd_tree.bind("<Button-1>", self._on_upd_tree_click)
 
         btn_frm = ttk.Frame(card, style="Card.TFrame")
@@ -2705,24 +2709,27 @@ class AttendanceApp(tk.Tk):
         self.mst_scheme_flt = tk.StringVar(value="ALL")
 
         top = ttk.Frame(wrap, style="Card.TFrame")
-        top.pack(fill="x", pady=(0, 8))
+        top.pack(fill="x", pady=(0, 4))
         ttk.Label(top, text="Search:", style="Card.TLabel").pack(side="left")
-        ttk.Entry(top, textvariable=self.mst_search_var, width=20).pack(side="left", padx=6)
+        ttk.Entry(top, textvariable=self.mst_search_var, width=24).pack(side="left", padx=6)
         self.mst_search_var.trace_add("write", lambda *_: self._schedule_mst_filter())
-        for flt_lbl, flt_var, flt_vals, w in (
-            ("Comp:", self.mst_comp_flt, ["ALL", "IAM", "KIAM", "IESG"], 6),
-            ("Type:", self.mst_type_flt, ["ALL", "ESSL", "EFSR", "ESSL+EFSR"], 10),
-            ("Scheme:", self.mst_scheme_flt, ["ALL"] + ACTIVE_SCHEMES, 9),
-        ):
-            ttk.Label(top, text=flt_lbl, style="Card.TLabel").pack(side="left", padx=(4, 2))
-            cb_m = ttk.Combobox(top, textvariable=flt_var, values=flt_vals, state="readonly", width=w)
-            cb_m.pack(side="left", padx=(0, 4))
-            cb_m.bind("<<ComboboxSelected>>", lambda _e: self._refresh_master_tree())
         self.mst_sel_lbl = ttk.Label(top, text="Checked: 0", style="Muted.TLabel")
         self.mst_sel_lbl.pack(side="left", padx=(4, 6))
         ttk.Button(top, text="Clear", style="Secondary.TButton", command=lambda: self._toggle_all_mst(False)).pack(side="left", padx=2)
         ttk.Button(top, text="+ Add New Employee", style="Primary.TButton", command=self._open_add_employee_dialog).pack(side="right")
         ttk.Button(top, text="Edit Selected", style="Secondary.TButton", command=self._open_edit_employee_dialog).pack(side="right", padx=(0, 6))
+
+        flt_row = ttk.Frame(wrap, style="Card.TFrame")
+        flt_row.pack(fill="x", pady=(0, 6))
+        for flt_lbl, flt_var, flt_vals, w in (
+            ("Company:", self.mst_comp_flt, ["ALL", "IAM", "KIAM", "IESG"], 6),
+            ("Type:", self.mst_type_flt, ["ALL", "ESSL", "EFSR", "ESSL+EFSR"], 10),
+            ("Scheme:", self.mst_scheme_flt, ["ALL"] + ACTIVE_SCHEMES, 9),
+        ):
+            ttk.Label(flt_row, text=flt_lbl, style="Card.TLabel").pack(side="left", padx=(0, 4))
+            cb_m = ttk.Combobox(flt_row, textvariable=flt_var, values=flt_vals, state="readonly", width=w)
+            cb_m.pack(side="left", padx=(0, 10))
+            cb_m.bind("<<ComboboxSelected>>", lambda _e: self._refresh_master_tree())
 
         cols = ("sel", "id", "name", "dept", "comp", "type", "region", "scheme", "base_loc", "co_app", "email", "status")
         tree_frm = ttk.Frame(wrap, style="Card.TFrame")
@@ -2731,18 +2738,18 @@ class AttendanceApp(tk.Tk):
             tree_frm, columns=cols, show="headings", selectmode="browse", style="Modern.Treeview",
         )
         for col, title, w, anc, stc in (
-            ("sel", CHECK_OFF, 36, "center", False),
-            ("id", "Emp ID", 70, "w", False),
-            ("name", "Name", 165, "w", True),
-            ("dept", "Department", 110, "w", True),
-            ("comp", "Company", 66, "w", False),
-            ("type", "Type", 80, "center", False),
-            ("region", "Region", 75, "w", False),
-            ("scheme", "Scheme", 75, "center", False),
-            ("base_loc", "Base Location", 100, "w", False),
-            ("co_app", "CO App", 58, "center", False),
-            ("email", "E-mail", 150, "w", True),
-            ("status", "Status", 105, "w", False),
+            ("sel", CHECK_OFF, 34, "center", False),
+            ("id", "Emp ID", 62, "w", False),
+            ("name", "Name", 145, "w", True),
+            ("dept", "Department", 95, "w", True),
+            ("comp", "Company", 60, "w", False),
+            ("type", "Type", 75, "center", False),
+            ("region", "Region", 65, "w", False),
+            ("scheme", "Scheme", 70, "center", False),
+            ("base_loc", "Base Location", 90, "w", False),
+            ("co_app", "CO App", 55, "center", False),
+            ("email", "E-mail", 130, "w", True),
+            ("status", "Status", 90, "w", False),
         ):
             self.mst_tree.heading(col, text=title)
             self.mst_tree.column(col, width=w, anchor=anc, stretch=stc)
