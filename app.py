@@ -556,12 +556,21 @@ class AttendanceApp(tk.Tk):
                 if not is_left_id(nid, self.policy) and nid not in self.policy.exclude_ids
                 and (rec[4] or "").strip().upper() in ("EFSR", "ESSL+EFSR")
             )
-            dev_cnt = len(list_deviations(completion_status="Pending"))
-            co_rows = list_comp_offs(status_filter="Active")
-            co_qty = sum(float(r["available_qty"]) for r in co_rows)
             self._kpi_vars["active"].set(str(active_cnt))
             self._kpi_vars["efsr"].set(str(efsr_cnt))
+        except Exception:
+            pass
+        try:
+            today = dt_mod.date.today()
+            yr = int(self.dev_yr_var.get().strip()) if hasattr(self, "dev_yr_var") and self.dev_yr_var.get().strip().isdigit() else today.year
+            mo = int(self.dev_mo_var.get().strip()) if hasattr(self, "dev_mo_var") and self.dev_mo_var.get().strip().isdigit() else today.month
+            dev_cnt = len(list_deviations(yr, mo, completion_filter="Pending"))
             self._kpi_vars["devs"].set(str(dev_cnt))
+        except Exception:
+            pass
+        try:
+            co_rows = list_comp_offs(status_filter="Active")
+            co_qty = sum(float(r["available_qty"]) for r in co_rows)
             self._kpi_vars["co"].set(f"{co_qty:g}d")
         except Exception:
             pass
