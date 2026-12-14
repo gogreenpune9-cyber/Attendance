@@ -387,14 +387,13 @@ class AttendanceApp(tk.Tk):
         main_area.pack(side="left", fill="both", expand=True)
         self._themed_shells.append(main_area)
 
-        header = tk.Frame(main_area, bg=th["bg_header"], height=56)
+        header = tk.Frame(main_area, bg=th["bg_header"])
         header.pack(fill="x")
-        header.pack_propagate(False)
         self._themed_headers.append(header)
         self.page_title_var = tk.StringVar(value="Generate Attendance")
         self.page_sub_var = tk.StringVar(value="Create a new monthly attendance register from Form J and/or EFSR")
         hdr_txt = tk.Frame(header, bg=th["bg_header"])
-        hdr_txt.pack(side="left", padx=20, pady=8)
+        hdr_txt.pack(side="left", padx=20, pady=10)
         self._themed_headers.append(hdr_txt)
         l_title = tk.Label(
             hdr_txt, textvariable=self.page_title_var, bg=th["bg_header"], fg=th["text_main"],
