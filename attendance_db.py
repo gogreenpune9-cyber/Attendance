@@ -326,6 +326,20 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_admin_log_dt ON admin_audit_log (logged_at DESC, action)"
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS app_releases (
+            version TEXT PRIMARY KEY,
+            exe_name TEXT NOT NULL,
+            exe_blob BLOB NOT NULL,
+            sha256 TEXT NOT NULL,
+            file_size INTEGER NOT NULL,
+            release_notes TEXT NOT NULL DEFAULT '',
+            published_by TEXT NOT NULL DEFAULT '',
+            published_at TEXT NOT NULL
+        )
+        """
+    )
     conn.commit()
     _INITIALIZED_DBS.add(cache_key)
     return conn
@@ -1702,5 +1716,99 @@ def list_admin_audit_logs(
                 (int(limit),),
             ).fetchall()
         return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def version_tuple(ver_str: str) -> tuple[int, ...]:
+    """Parse '3.1' or 'v3.1.0' into a comparable tuple of ints."""
+    parts = re.findall(r"\d+", str(ver_str or ""))
+    return tuple(int(p) for p in parts) if parts else (0,)
+
+
+def publish_app_release_to_db(
+    version: str,
+    exe_path: Path,
+    release_notes: str = "",
+    published_by: str = "",
+    db_file: Path | None = None,
+) -> dict[str, object]:
+    """Store a built .exe binary inside app_releases in attendance.db for automatic distribution."""
+    ver = str(version or "").strip().lstrip("vV")
+    if not ver or version_tuple(ver) == (0,):
+        raise ValueError("Enter a valid numeric version (e.g. 3.2).")
+    src = Path(exe_path)
+    if not src.exists() or not src.is_file():
+        raise ValueError(f"Executable not found: {exe_path}")
+    blob = src.read_bytes()
+    sha = hashlib.sha256(blob).hexdigest()
+    now_iso = dt_mod.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    pub_by = (published_by or os.environ.get("USERNAME", "Admin")).strip()
+
+    conn = get_connection(db_file)
+    try:
+        conn.execute(
+            """
+            INSERT INTO app_releases (version, exe_name, exe_blob, sha256, file_size, release_notes, published_by, published_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(version) DO UPDATE SET
+                exe_name = excluded.exe_name,
+                exe_blob = excluded.exe_blob,
+                sha256 = excluded.sha256,
+                file_size = excluded.file_size,
+                release_notes = excluded.release_notes,
+                published_by = excluded.published_by,
+                published_at = excluded.published_at
+            """,
+            (ver, src.name, sqlite3.Binary(blob), sha, len(blob), release_notes.strip(), pub_by, now_iso),
+        )
+        conn.commit()
+        return {
+            "version": ver,
+            "exe_name": src.name,
+            "sha256": sha,
+            "file_size": len(blob),
+            "published_at": now_iso,
+        }
+    finally:
+        conn.close()
+
+
+def get_latest_app_release_meta(db_file: Path | None = None) -> dict[str, object] | None:
+    """Return metadata (without BLOB) for the highest version stored in app_releases."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute(
+            "SELECT version, exe_name, sha256, file_size, release_notes, published_by, published_at FROM app_releases"
+        ).fetchall()
+        if not rows:
+            return None
+        best = max((dict(r) for r in rows), key=lambda x: version_tuple(str(x["version"])))
+        return best
+    finally:
+        conn.close()
+
+
+def extract_app_release_exe(version: str, dest_path: Path, db_file: Path | None = None) -> Path:
+    """Extract the .exe binary for `version` from app_releases and verify its SHA-256."""
+    ver = str(version or "").strip().lstrip("vV")
+    conn = get_connection(db_file)
+    try:
+        row = conn.execute(
+            "SELECT exe_blob, sha256 FROM app_releases WHERE version = ?",
+            (ver,),
+        ).fetchone()
+        if not row:
+            raise ValueError(f"Release v{ver} not found in database.")
+        blob = bytes(row[0])
+        expected_sha = str(row[1])
+        actual_sha = hashlib.sha256(blob).hexdigest()
+        if actual_sha != expected_sha:
+            raise ValueError("Database release checksum mismatch (corrupted update).")
+        out_p = Path(dest_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_bytes(blob)
+        return out_p
     finally:
         conn.close()

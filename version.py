@@ -1,3 +1,3 @@
 """Single source of truth for AttendanceGen version."""
 
-APP_VERSION = "3.1"
+APP_VERSION = "3.2"

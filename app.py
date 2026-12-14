@@ -7,6 +7,9 @@ import ctypes
 import datetime as dt_mod
 import json
 import os
+import subprocess
+import sys
+import tempfile
 import threading
 import tkinter as tk
 import urllib.request
@@ -28,8 +31,10 @@ from attendance_db import (
     delete_comp_offs,
     delete_deviations,
     export_db_bundle,
+    extract_app_release_exe,
     get_comp_off_summary,
     get_db_dir_setting,
+    get_latest_app_release_meta,
     has_admin_user,
     has_app_users,
     import_db_bundle,
@@ -45,6 +50,7 @@ from attendance_db import (
     log_sent_email,
     mark_deviations_complete,
     parse_permissions_str,
+    publish_app_release_to_db,
     reset_app_user_password,
     set_app_user_active,
     set_db_dir_setting,
@@ -52,6 +58,7 @@ from attendance_db import (
     unlock_month,
     update_app_user,
     update_deviation_note,
+    version_tuple,
 )
 from attendance_engine import (
     ACTIVE_SCHEMES,
@@ -486,6 +493,12 @@ class AttendanceApp(tk.Tk):
                 style="Secondary.TButton",
                 command=self._open_admin_logs_dialog,
             ).pack(side="right", padx=(0, 4))
+            ttk.Button(
+                header,
+                text="Push Update...",
+                style="Secondary.TButton",
+                command=self._open_push_update_dialog,
+            ).pack(side="right", padx=(0, 4))
 
         b_hdr = tk.Frame(main_area, bg=th["border"], height=1)
         b_hdr.pack(fill="x")
@@ -607,6 +620,7 @@ class AttendanceApp(tk.Tk):
             self.nb.select(tab_ids[first_ok])
         self.nb.bind("<<NotebookTabChanged>>", _refresh_nav)
         _refresh_nav()
+        self.after(1500, lambda: self._check_for_updates(silent_if_latest=True))
 
         # Status + Progress bar + Collapsible Log Toggle
         status_frm = ttk.Frame(main_area)
@@ -5682,9 +5696,129 @@ class AttendanceApp(tk.Tk):
         vsb.grid(row=0, column=1, sticky="ns")
         hsb.grid(row=1, column=0, sticky="ew")
 
-    def _check_for_updates(self) -> None:
+    def _open_push_update_dialog(self) -> None:
+        if self.current_user and str(self.current_user.get("role", "")) != "Admin":
+            messagebox.showinfo("Admin Only", "Only Admin users can push application updates to the database.")
+            return
+
+        dlg = tk.Toplevel(self)
+        dlg.title("Push App Update Through Database")
+        self._setup_modal_dialog(dlg, width=560, height=300)
+        frm = ttk.Frame(dlg, style="Card.TFrame", padding=14)
+        frm.pack(fill="both", expand=True)
+        frm.columnconfigure(1, weight=1)
+
+        cur_exe = Path(sys.executable) if getattr(sys, "frozen", False) else Path("dist") / f"AttendanceGen_{APP_VERSION}.exe"
+        exe_var = tk.StringVar(value=str(cur_exe) if cur_exe.exists() else "")
+        ver_var = tk.StringVar(value=APP_VERSION)
+        notes_var = tk.StringVar()
+
+        ttk.Label(frm, text="Executable (.exe):", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=exe_var).grid(row=0, column=1, sticky="ew", padx=6, pady=4)
+        ttk.Button(
+            frm, text="Browse...", style="Secondary.TButton",
+            command=lambda: exe_var.set(filedialog.askopenfilename(parent=dlg, filetypes=[("Executable", "*.exe")]) or exe_var.get()),
+        ).grid(row=0, column=2, pady=4)
+
+        ttk.Label(frm, text="Version (e.g. 3.2):", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=ver_var, width=14).grid(row=1, column=1, sticky="w", padx=6, pady=4)
+        ttk.Label(frm, text="Release Notes:", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=notes_var).grid(row=2, column=1, columnspan=2, sticky="ew", padx=6, pady=4)
+
+        latest = get_latest_app_release_meta()
+        cur_db_txt = f"Latest in DB: v{latest['version']} ({latest['published_at']})" if latest else "Latest in DB: None yet"
+        ttk.Label(frm, text=cur_db_txt, style="Muted.TLabel").grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 4))
+        ttk.Label(
+            frm,
+            text="All client PCs connected to this shared database will automatically detect and install this update on launch or via 'Check Updates'.",
+            style="Muted.TLabel", wraplength=510,
+        ).grid(row=4, column=0, columnspan=3, sticky="w", pady=(2, 10))
+
+        def _push() -> None:
+            ep = exe_var.get().strip()
+            if not ep or not os.path.exists(ep):
+                messagebox.showwarning("Missing File", "Select a valid .exe file first.", parent=dlg)
+                return
+            try:
+                pub_by = str(self.current_user["username"]) if self.current_user else os.environ.get("USERNAME", "Admin")
+                res = publish_app_release_to_db(ver_var.get(), Path(ep), notes_var.get(), published_by=pub_by)
+                self._audit("PUBLISHED_UPDATE", "App Release", f"v{res['version']}", f"{res['exe_name']} ({res['file_size']} bytes)")
+                messagebox.showinfo(
+                    "Update Pushed to DB",
+                    f"Published v{res['version']} to database!\nSize: {int(res['file_size']):,} bytes\nUsers will now auto-update from DB.",
+                    parent=dlg,
+                )
+                dlg.destroy()
+            except Exception as exc:
+                messagebox.showerror("Push Error", str(exc), parent=dlg)
+
+        btns = ttk.Frame(frm, style="Card.TFrame")
+        btns.grid(row=5, column=0, columnspan=3, sticky="ew")
+        ttk.Button(btns, text="Close", style="Secondary.TButton", command=dlg.destroy).pack(side="left")
+        ttk.Button(btns, text="Push Update to Database", style="Primary.TButton", command=_push).pack(side="right")
+
+    def _apply_db_update(self, meta: dict[str, object]) -> None:
+        nv = str(meta["version"])
+        notes = str(meta.get("release_notes") or "").strip()
+        prompt = (
+            f"A new version v{nv} is available in the database!\n"
+            f"(Current: v{APP_VERSION}  |  Published: {meta.get('published_at', '')})"
+            + (f"\n\nNotes: {notes}" if notes else "")
+            + "\n\nInstall update from database and restart now?"
+        )
+        if not messagebox.askyesno("Update Available", prompt):
+            return
+        try:
+            if getattr(sys, "frozen", False):
+                target_exe = Path(sys.executable)
+                staging = target_exe.with_name(f"{target_exe.stem}_v{nv}.staging.exe")
+                extract_app_release_exe(nv, staging)
+                bat_p = Path(tempfile.gettempdir()) / "agy_self_update.cmd"
+                pid = os.getpid()
+                bat_src = (
+                    "@echo off\r\n"
+                    ":waitloop\r\n"
+                    f"tasklist /FI \"PID eq {pid}\" 2>NUL | find /I \"{pid}\" >NUL\r\n"
+                    "if %errorlevel%==0 (\r\n"
+                    "  timeout /t 1 /nobreak >NUL\r\n"
+                    "  goto waitloop\r\n"
+                    ")\r\n"
+                    f"move /Y \"{staging}\" \"{target_exe}\"\r\n"
+                    f"start \"\" \"{target_exe}\"\r\n"
+                    f"del \"%~f0\"\r\n"
+                )
+                bat_p.write_text(bat_src, encoding="utf-8")
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+                subprocess.Popen(["cmd.exe", "/c", str(bat_p)], creationflags=flags, close_fds=True)
+                self.destroy()
+            else:
+                out_p = filedialog.asksaveasfilename(
+                    title=f"Save v{nv} Executable",
+                    initialfile=str(meta.get("exe_name") or f"AttendanceGen_{nv}.exe"),
+                    defaultextension=".exe",
+                    filetypes=[("Executable", "*.exe")],
+                )
+                if out_p:
+                    extract_app_release_exe(nv, Path(out_p))
+                    messagebox.showinfo("Extracted", f"Saved v{nv} to:\n{out_p}")
+        except Exception as exc:
+            messagebox.showerror("Update Error", str(exc))
+
+    def _check_for_updates(self, silent_if_latest: bool = False) -> None:
         def worker() -> None:
-            # 1. Check Nextcloud / Shared DB parent folder for newer AttendanceGen_*.exe
+            # 1. Check shared attendance.db app_releases first (works even without Nextcloud file copy)
+            try:
+                meta = get_latest_app_release_meta()
+                if meta and version_tuple(str(meta["version"])) > version_tuple(APP_VERSION):
+                    self.after(0, lambda m=meta: self._apply_db_update(m))
+                    return
+            except Exception:
+                pass
+
+            if silent_if_latest:
+                return
+
+            # 2. Check Nextcloud / Shared DB parent folder for newer AttendanceGen_*.exe
             try:
                 db_dir = get_db_dir_setting()
                 found_exes: list[tuple[tuple[int, ...], str, Path]] = []
@@ -5710,7 +5844,7 @@ class AttendanceApp(tk.Tk):
             except Exception:
                 pass
 
-            # 2. Check GitHub tags (works for public repos)
+            # 3. Check GitHub tags (works for public repos)
             try:
                 req = urllib.request.Request(
                     "https://api.github.com/repos/gogreenpune9-cyber/Attendance/tags",
@@ -5726,8 +5860,7 @@ class AttendanceApp(tk.Tk):
                 if "404" in err_s:
                     msg = (
                         f"Current Version: v{APP_VERSION}\n\n"
-                        "You are on the latest local/Nextcloud version.\n"
-                        "(GitHub repository is private, so automatic GitHub API check requires a public repo.)"
+                        "You are on the latest version in the database."
                     )
                 else:
                     msg = f"Current Version: v{APP_VERSION}\nCould not check GitHub ({err_s})."

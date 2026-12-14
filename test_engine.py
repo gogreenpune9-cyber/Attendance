@@ -1228,6 +1228,22 @@ class TestCompOffRegister(unittest.TestCase):
             self.assertGreaterEqual(len(rev["rows"]), 1)
             self.assertTrue(all(r["emp_id"] == "1062" for r in rev["rows"]))
 
+            # 7. Database-backed app update push & SHA-256 verified extract
+            from attendance_db import (
+                extract_app_release_exe,
+                get_latest_app_release_meta,
+                publish_app_release_to_db,
+            )
+            fake_exe = tdir / "AttendanceGen_3.2.exe"
+            fake_exe.write_bytes(b"MZ-FAKE-EXE-PAYLOAD-v3.2")
+            pub = publish_app_release_to_db("3.2", fake_exe, "DB self-update", "admin1", db_file=db_tmp)
+            self.assertEqual(pub["version"], "3.2")
+            meta = get_latest_app_release_meta(db_file=db_tmp)
+            self.assertEqual(meta["version"], "3.2")
+            ext_p = tdir / "extracted.exe"
+            extract_app_release_exe("3.2", ext_p, db_file=db_tmp)
+            self.assertEqual(ext_p.read_bytes(), b"MZ-FAKE-EXE-PAYLOAD-v3.2")
+
 
 if __name__ == "__main__":
     unittest.main()
