@@ -5,9 +5,12 @@ from __future__ import annotations
 import calendar
 import ctypes
 import datetime as dt_mod
+import json
 import os
 import threading
 import tkinter as tk
+import urllib.request
+import webbrowser
 from pathlib import Path
 from tkinter import colorchooser, filedialog, font as tkfont, messagebox, scrolledtext, ttk
 
@@ -16,13 +19,24 @@ from version import APP_VERSION
 from attendance_db import (
     add_comp_off,
     add_deviation,
+    db_path,
     delete_comp_offs,
     delete_deviations,
+    export_db_bundle,
     get_comp_off_summary,
+    get_db_dir_setting,
+    import_db_bundle,
+    is_month_locked,
     list_comp_offs,
     list_deviations,
+    list_locked_months,
+    list_sent_emails,
+    lock_month,
+    log_sent_email,
     mark_deviations_complete,
+    set_db_dir_setting,
     sync_deviations_from_attendance,
+    unlock_month,
     update_deviation_note,
 )
 from attendance_engine import (
@@ -35,7 +49,9 @@ from attendance_engine import (
     download_bulk_employee_template,
     download_bulk_leave_template,
     export_comp_off_report,
+    export_employee_statement,
     export_master_and_left,
+    fetch_efsr_from_portal,
     generate_attendance,
     generate_payroll_summary,
     get_employee_email,
@@ -418,7 +434,13 @@ class AttendanceApp(tk.Tk):
             style="Secondary.TButton",
             command=self._toggle_theme,
         )
-        self.theme_btn.pack(side="right", padx=18)
+        self.theme_btn.pack(side="right", padx=(6, 18))
+        ttk.Button(
+            header,
+            text="Check Updates",
+            style="Secondary.TButton",
+            command=self._check_for_updates,
+        ).pack(side="right", padx=(0, 4))
 
         b_hdr = tk.Frame(main_area, bg=th["border"], height=1)
         b_hdr.pack(fill="x")
@@ -569,10 +591,12 @@ class AttendanceApp(tk.Tk):
         if co_tr is not None:
             if is_dark:
                 co_tr.tag_configure("Active", background="#064E3B", foreground="#A7F3D0")
+                co_tr.tag_configure("ExpiringSoon", background="#78350F", foreground="#FDE68A")
                 co_tr.tag_configure("Used", background="#1E3A8A", foreground="#BFDBFE")
                 co_tr.tag_configure("Expired", background="#7F1D1D", foreground="#FECACA")
             else:
                 co_tr.tag_configure("Active", background="#ECFDF5", foreground="#065F46")
+                co_tr.tag_configure("ExpiringSoon", background="#FEF3C7", foreground="#92400E")
                 co_tr.tag_configure("Used", background="#EFF6FF", foreground="#1E3A8A")
                 co_tr.tag_configure("Expired", background="#FEF2F2", foreground="#991B1B")
 
@@ -1081,9 +1105,13 @@ class AttendanceApp(tk.Tk):
             command=lambda: self._auto_detect_efsr_folder(vars_map=vars_map, on_att=on_attendance_pick),
         ).pack(side="left")
         ttk.Button(
+            top_bar, text="Portal Sync...", style="Secondary.TButton",
+            command=lambda: self._open_efsr_portal_sync_dialog(vars_map=vars_map, on_att=on_attendance_pick),
+        ).pack(side="left", padx=(6, 0))
+        ttk.Button(
             top_bar, text="Clear EFSR", style="Secondary.TButton",
             command=lambda: ([v.set("") for v in vars_map.values()], self._sync_last_session(efsr_map=vars_map)),
-        ).pack(side="left", padx=(8, 0))
+        ).pack(side="left", padx=(6, 0))
 
         status_lbl = ttk.Label(top_bar, text="0/5 EFSR files loaded", style="Muted.TLabel")
         status_lbl.pack(side="left", padx=(14, 0))
@@ -1438,6 +1466,10 @@ class AttendanceApp(tk.Tk):
         ttk.Button(
             btn_frm, text="Payroll Summary (.xlsx)", style="Secondary.TButton",
             command=lambda: self._open_payroll_summary_dialog(self.upd_fin_var),
+        ).pack(side="left", padx=(8, 0))
+        ttk.Button(
+            btn_frm, text="Lock / Unlock Month...", style="Secondary.TButton",
+            command=lambda: self._open_month_lock_dialog(self.upd_mo_var.get(), self.upd_yr_var.get()),
         ).pack(side="left", padx=(8, 0))
 
     def _pick_upd_src(self) -> None:
@@ -1881,6 +1913,18 @@ class AttendanceApp(tk.Tk):
         ph_vsb.grid(row=0, column=1, sticky="ns")
         ph_hsb.grid(row=1, column=0, sticky="ew")
         self.ph_tree.bind("<Button-1>", lambda e: self._on_check_tree_click(e, self.ph_tree))
+
+        # Database & Multi-PC Sync Card
+        db_frm = ttk.LabelFrame(wrap, text="Database & Multi-PC Sync", style="Card.TLabelframe", padding=8)
+        db_frm.pack(fill="x", pady=(10, 0))
+        self.db_path_lbl_var = tk.StringVar(value=f"Active DB: {db_path()}")
+        ttk.Label(db_frm, textvariable=self.db_path_lbl_var, style="Muted.TLabel").pack(anchor="w", pady=(0, 6))
+        db_btns = ttk.Frame(db_frm, style="Card.TFrame")
+        db_btns.pack(fill="x")
+        ttk.Button(db_btns, text="Set Shared DB Folder...", style="Secondary.TButton", command=self._set_shared_db_folder).pack(side="left", padx=(0, 6))
+        ttk.Button(db_btns, text="Use Local DB", style="Secondary.TButton", command=self._reset_local_db_folder).pack(side="left", padx=(0, 6))
+        ttk.Button(db_btns, text="Export DB Backup (.zip)", style="Secondary.TButton", command=self._export_db_zip).pack(side="left", padx=(0, 6))
+        ttk.Button(db_btns, text="Import DB Backup (.zip)", style="Secondary.TButton", command=self._import_db_zip).pack(side="left")
 
         self._refresh_settings_lists()
 
@@ -2848,6 +2892,10 @@ class AttendanceApp(tk.Tk):
         ttk.Button(
             bot_acts, text="Rollback Sheet", style="Secondary.TButton",
             command=lambda: self._rollback_sheet(self.mst_sheet_var, self._refresh_master_tree),
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            bot_acts, text="Employee Statement (.xlsx)", style="Secondary.TButton",
+            command=self._export_selected_emp_statement,
         ).pack(side="left")
 
         cols = ("sel", "id", "name", "dept", "comp", "type", "region", "scheme", "base_loc", "co_app", "email", "status")
@@ -3612,6 +3660,7 @@ class AttendanceApp(tk.Tk):
         ttk.Entry(flt2, textvariable=self.mail_search_var, width=22).pack(side="left", padx=(0, 6))
         self.mail_search_var.trace_add("write", lambda *_: self._schedule_mail_filter())
         ttk.Button(flt2, text="Edit Selected E-mail", style="Secondary.TButton", command=self._edit_mail_recipient_email).pack(side="right")
+        ttk.Button(flt2, text="Sent History...", style="Secondary.TButton", command=self._open_email_history_dialog).pack(side="right", padx=(0, 6))
 
         body_frm = ttk.Frame(wrap, style="Card.TFrame")
         body_frm.pack(side="bottom", fill="x", pady=(6, 0))
@@ -4000,6 +4049,27 @@ class AttendanceApp(tk.Tk):
         if not self._confirm_mail_recipients_dialog(recs, mode, cc_s, subj, body):
             return
 
+        now_dt = dt_mod.date.today()
+        log_yr, log_mo = now_dt.year, now_dt.month
+        try:
+            pm = parse_months_input(self.mail_months_var.get())
+            if pm:
+                log_yr, log_mo = pm[0]
+        except Exception:
+            pass
+        prior_logs = list_sent_emails(year=log_yr, month=log_mo)
+        already_ids = {str(x["emp_id"]) for x in prior_logs if x.get("status") == "Sent"}
+        dups = [f"{r['emp_id']} ({r['name']})" for r in recs if str(r["emp_id"]) in already_ids]
+        if dups:
+            if not messagebox.askyesno(
+                "Duplicate Email Warning",
+                f"The following employee(s) were ALREADY emailed for {log_mo:02d}/{log_yr}:\n\n"
+                + "\n".join(dups[:8])
+                + (f"\n... and {len(dups) - 8} more" if len(dups) > 8 else "")
+                + "\n\nSend anyway?",
+            ):
+                return
+
         self.mail_send_btn.configure(state="disabled")
         self._set_busy(True, f"Sending {len(recs)} email(s)...")
 
@@ -4017,6 +4087,14 @@ class AttendanceApp(tk.Tk):
                     log_cb=self._log,
                 )
                 errs = res["errors"]
+                err_text = "\n".join(errs)
+                wanted_s = ", ".join(c for c, v in self.mail_status_vars.items() if v.get())
+                for r in recs:
+                    st_lbl = "Error" if r["emp_id"] in err_text else "Sent"
+                    try:
+                        log_sent_email(log_yr, log_mo, r["emp_id"], r["name"], r["email"], wanted_s, subj, mode, status=st_lbl)
+                    except Exception:
+                        pass
                 msg = f"Emails sent: {res['sent']}\nErrors: {len(errs)}"
                 if errs:
                     msg += "\n\n" + "\n".join(errs[:6])
@@ -4699,8 +4777,8 @@ class AttendanceApp(tk.Tk):
 
         ttk.Label(flt, text="Status:", style="Card.TLabel").pack(side="left", padx=(6, 3))
         cb_st = ttk.Combobox(
-            flt, textvariable=self.co_status_var, values=["All", "Active", "Used", "Expired"],
-            state="readonly", width=9,
+            flt, textvariable=self.co_status_var, values=["All", "Active", "Expiring <=15d", "Used", "Expired"],
+            state="readonly", width=13,
         )
         cb_st.pack(side="left")
         cb_st.bind("<<ComboboxSelected>>", lambda _e: self._refresh_co_tree())
@@ -4865,6 +4943,7 @@ class AttendanceApp(tk.Tk):
         )
         mst = merged_master(self.policy)
         term = self.co_search_var.get().strip().lower().split()
+        soon_iso = (dt_mod.date.today() + dt_mod.timedelta(days=15)).isoformat()
         sr = 0
         for r in rows:
             rec_m = mst.get(norm_id(r["raw_emp_id"]))
@@ -4875,6 +4954,7 @@ class AttendanceApp(tk.Tk):
             sr += 1
             cid = int(r["id"])
             chk = CHECK_ON if cid in self.co_checked_ids else CHECK_OFF
+            row_tag = "ExpiringSoon" if (r["status"] == "Active" and str(r["expiry_date"]) <= soon_iso) else str(r["status"])
             self.co_tree.insert(
                 "", "end", iid=str(cid),
                 values=(
@@ -4883,7 +4963,7 @@ class AttendanceApp(tk.Tk):
                     r["used_date_a"], r["used_date_b"], f"{r['used_qty']:g}",
                     f"{r['available_qty']:g}", r["status"],
                 ),
-                tags=(str(r["status"]),),
+                tags=(row_tag,),
             )
 
         summary = get_comp_off_summary(company_filter=self.co_comp_var.get(), month=mo, year=yr)
@@ -5274,6 +5354,263 @@ class AttendanceApp(tk.Tk):
             cb.configure(values=filtered if filtered else all_values)
 
         cb.bind("<KeyRelease>", on_key)
+
+    # ------------------------------------------------------------------
+    # v3.0 Features: Shared DB, Portal Sync, Month Lock, Statement, Mail Log, Update Check
+    # ------------------------------------------------------------------
+    def _set_shared_db_folder(self) -> None:
+        folder = filedialog.askdirectory(
+            title="Select Shared Database Folder (Nextcloud / OneDrive / Network)",
+            initialdir=str(get_db_dir_setting()),
+        )
+        if not folder:
+            return
+        new_db = set_db_dir_setting(Path(folder), migrate=True)
+        self.db_path_lbl_var.set(f"Active DB: {new_db}")
+        self._refresh_kpi_cards()
+        self._refresh_co_tree()
+        self._refresh_deviations_tree()
+        messagebox.showinfo("Shared DB Active", f"Database switched to:\n{new_db}")
+
+    def _reset_local_db_folder(self) -> None:
+        new_db = set_db_dir_setting(None, migrate=True)
+        self.db_path_lbl_var.set(f"Active DB: {new_db}")
+        self._refresh_kpi_cards()
+        self._refresh_co_tree()
+        self._refresh_deviations_tree()
+        messagebox.showinfo("Local DB Active", f"Database switched back to local:\n{new_db}")
+
+    def _export_db_zip(self) -> None:
+        out_p = filedialog.asksaveasfilename(
+            title="Export Full DB & Config Backup",
+            initialfile=f"AttendanceGen_Backup_{dt_mod.date.today().isoformat()}.zip",
+            defaultextension=".zip",
+            filetypes=[("ZIP archive", "*.zip")],
+        )
+        if not out_p:
+            return
+        try:
+            export_db_bundle(Path(out_p))
+            messagebox.showinfo("Backup Saved", f"Full DB & config backup saved to:\n{out_p}")
+        except Exception as exc:
+            messagebox.showerror("Backup Error", str(exc))
+
+    def _import_db_zip(self) -> None:
+        in_p = filedialog.askopenfilename(
+            title="Import DB Backup (.zip)",
+            filetypes=[("ZIP archive", "*.zip")],
+        )
+        if not in_p:
+            return
+        if not messagebox.askyesno("Confirm Restore", "Overwrite current database & config from this backup?"):
+            return
+        try:
+            restored = import_db_bundle(Path(in_p))
+            self.policy = load_config()
+            self._refresh_settings_lists()
+            self._refresh_master_tree()
+            self._refresh_co_tree()
+            self._refresh_deviations_tree()
+            self._refresh_kpi_cards()
+            messagebox.showinfo("Restore Complete", f"Restored: {', '.join(restored) or 'Nothing'}")
+        except Exception as exc:
+            messagebox.showerror("Restore Error", str(exc))
+
+    def _open_efsr_portal_sync_dialog(self, vars_map: dict[str, tk.StringVar], on_att=None) -> None:
+        dlg = tk.Toplevel(self)
+        dlg.title("EFSR Portal Sync")
+        self._setup_modal_dialog(dlg, width=540, height=290)
+        frm = ttk.Frame(dlg, style="Card.TFrame", padding=14)
+        frm.pack(fill="both", expand=True)
+        frm.columnconfigure(1, weight=1)
+
+        url_var = tk.StringVar(value="https://efsr.iam-kiam.com")
+        tok_var = tk.StringVar()
+        today = dt_mod.date.today()
+        mo_var = tk.StringVar(value=str(today.month))
+        yr_var = tk.StringVar(value=str(today.year))
+
+        ttk.Label(frm, text="Portal URL:", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=url_var).grid(row=0, column=1, columnspan=2, sticky="ew", padx=6, pady=4)
+        ttk.Label(frm, text="Bearer Token / Cookie:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=tok_var, show="*").grid(row=1, column=1, columnspan=2, sticky="ew", padx=6, pady=4)
+        ttk.Label(frm, text="Month / Year:", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=4)
+        my_f = ttk.Frame(frm, style="Card.TFrame")
+        my_f.grid(row=2, column=1, sticky="w", padx=6, pady=4)
+        ttk.Entry(my_f, textvariable=mo_var, width=5).pack(side="left", padx=(0, 6))
+        ttk.Entry(my_f, textvariable=yr_var, width=7).pack(side="left")
+
+        ttk.Label(
+            frm,
+            text="Tip: You can open the EFSR Portal in your browser, export the 5 reports, or paste your API Bearer/Cookie token to auto-fetch.",
+            style="Muted.TLabel", wraplength=490,
+        ).grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 10))
+
+        btns = ttk.Frame(frm, style="Card.TFrame")
+        btns.grid(row=4, column=0, columnspan=3, sticky="ew")
+        ttk.Button(
+            btns, text="Open Portal in Browser", style="Secondary.TButton",
+            command=lambda: webbrowser.open(f"{url_var.get().strip().rstrip('/')}/attendance?clientId=0"),
+        ).pack(side="left")
+
+        def _do_fetch() -> None:
+            try:
+                mo_i, yr_i = int(mo_var.get().strip()), int(yr_var.get().strip())
+            except ValueError:
+                messagebox.showwarning("Invalid Date", "Enter numeric Month and Year.", parent=dlg)
+                return
+            cache_dir = Path(db_path()).parent / "efsr_cache" / f"{yr_i}-{mo_i:02d}"
+            res = fetch_efsr_from_portal(url_var.get(), tok_var.get(), str(cache_dir), mo_i, yr_i)
+            dl = res["downloaded"]
+            for k, p in dl.items():
+                if k in vars_map:
+                    vars_map[k].set(p)
+            if "attendance" in dl and on_att:
+                on_att(dl["attendance"])
+            self._sync_last_session(efsr_map=vars_map)
+            if dl:
+                messagebox.showinfo("EFSR Sync", f"Downloaded {len(dl)}/5 file(s) to:\n{cache_dir}", parent=dlg)
+                dlg.destroy()
+            else:
+                messagebox.showwarning(
+                    "Portal Sync",
+                    "Could not auto-download Excel files directly:\n\n" + "\n".join(res["errors"][:5])
+                    + "\n\nUse 'Open Portal in Browser' and then 'Auto-Detect from Folder...'.",
+                    parent=dlg,
+                )
+
+        ttk.Button(btns, text="Fetch Reports", style="Primary.TButton", command=_do_fetch).pack(side="right")
+
+    def _open_month_lock_dialog(self, def_mo: str = "", def_yr: str = "") -> None:
+        dlg = tk.Toplevel(self)
+        dlg.title("Month Payroll Lock")
+        self._setup_modal_dialog(dlg, width=520, height=340)
+        frm = ttk.Frame(dlg, style="Card.TFrame", padding=14)
+        frm.pack(fill="both", expand=True)
+
+        top = ttk.Frame(frm, style="Card.TFrame")
+        top.pack(fill="x", pady=(0, 8))
+        today = dt_mod.date.today()
+        mo_v = tk.StringVar(value=def_mo.strip() or str(today.month))
+        yr_v = tk.StringVar(value=def_yr.strip() or str(today.year))
+        note_v = tk.StringVar()
+        ttk.Label(top, text="Month:", style="Card.TLabel").pack(side="left")
+        ttk.Entry(top, textvariable=mo_v, width=4).pack(side="left", padx=4)
+        ttk.Label(top, text="Year:", style="Card.TLabel").pack(side="left")
+        ttk.Entry(top, textvariable=yr_v, width=6).pack(side="left", padx=4)
+        ttk.Label(top, text="Note:", style="Card.TLabel").pack(side="left", padx=(6, 4))
+        ttk.Entry(top, textvariable=note_v, width=18).pack(side="left", fill="x", expand=True)
+
+        tr = ttk.Treeview(frm, columns=("ym", "by", "at", "note"), show="headings", style="Modern.Treeview", height=7)
+        for col, ttl, w in (("ym", "Month", 80), ("by", "Locked By", 100), ("at", "Locked At", 145), ("note", "Note", 150)):
+            tr.heading(col, text=ttl)
+            tr.column(col, width=w, minwidth=w, anchor="w", stretch=False)
+        tr.pack(fill="both", expand=True, pady=6)
+
+        def _reload() -> None:
+            for i in tr.get_children():
+                tr.delete(i)
+            for r in list_locked_months():
+                tr.insert("", "end", values=(f"{int(r['month']):02d}/{int(r['year'])}", r["locked_by"], r["locked_at"], r["note"]))
+
+        def _lock() -> None:
+            try:
+                lock_month(int(yr_v.get()), int(mo_v.get()), note=note_v.get())
+                _reload()
+            except ValueError:
+                messagebox.showwarning("Invalid", "Enter valid Month & Year.", parent=dlg)
+
+        def _unlock() -> None:
+            try:
+                unlock_month(int(yr_v.get()), int(mo_v.get()))
+                _reload()
+            except ValueError:
+                messagebox.showwarning("Invalid", "Enter valid Month & Year.", parent=dlg)
+
+        btns = ttk.Frame(frm, style="Card.TFrame")
+        btns.pack(fill="x")
+        ttk.Button(btns, text="Lock Month", style="Danger.TButton", command=_lock).pack(side="left", padx=(0, 6))
+        ttk.Button(btns, text="Unlock Month", style="Primary.TButton", command=_unlock).pack(side="left")
+        ttk.Button(btns, text="Close", style="Secondary.TButton", command=dlg.destroy).pack(side="right")
+        _reload()
+
+    def _export_selected_emp_statement(self) -> None:
+        sel = self.mst_tree.selection()
+        if not sel:
+            messagebox.showwarning("No Selection", "Select an employee row in the table first.")
+            return
+        vals = self.mst_tree.item(sel[0], "values")
+        eid = str(vals[1]).strip()
+        fin = self.mst_sheet_var.get().strip() or self.upd_fin_var.get().strip()
+        if not fin or not os.path.exists(fin):
+            fin = filedialog.askopenfilename(
+                title="Select Finalised Attendance Register (.xlsx/.xlsm)",
+                filetypes=[("Excel files", "*.xlsx *.xlsm")],
+            )
+        if not fin:
+            return
+        out_p = filedialog.asksaveasfilename(
+            title="Save Employee Statement",
+            initialdir=str(Path(fin).parent),
+            initialfile=f"Statement_{eid}_{Path(fin).stem}.xlsx",
+            defaultextension=".xlsx",
+            filetypes=[("Excel Workbook", "*.xlsx")],
+        )
+        if not out_p:
+            return
+        try:
+            saved = export_employee_statement(fin, eid, out_p, policy=self.policy)
+            messagebox.showinfo("Statement Exported", f"Saved Employee Statement to:\n{saved}")
+        except Exception as exc:
+            messagebox.showerror("Export Error", str(exc))
+
+    def _open_email_history_dialog(self) -> None:
+        dlg = tk.Toplevel(self)
+        dlg.title("Sent Email Audit Log")
+        self._setup_modal_dialog(dlg, width=820, height=400)
+        frm = ttk.Frame(dlg, style="Card.TFrame", padding=12)
+        frm.pack(fill="both", expand=True)
+        frm.rowconfigure(0, weight=1)
+        frm.columnconfigure(0, weight=1)
+        cols = ("ym", "id", "name", "email", "statuses", "mode", "status", "at")
+        tr = ttk.Treeview(frm, columns=cols, show="headings", style="Modern.Treeview")
+        for col, ttl, w in (
+            ("ym", "Month", 70), ("id", "Emp ID", 70), ("name", "Name", 145), ("email", "E-mail", 175),
+            ("statuses", "Statuses", 90), ("mode", "Via", 65), ("status", "Result", 65), ("at", "Sent At", 140),
+        ):
+            tr.heading(col, text=ttl)
+            tr.column(col, width=w, minwidth=w, anchor="w", stretch=False)
+        for r in list_sent_emails()[:300]:
+            tr.insert("", "end", values=(
+                f"{int(r['month']):02d}/{int(r['year'])}", r["emp_id"], r["emp_name"],
+                r["email"], r["statuses"], r["send_mode"], r["status"], r["sent_at"],
+            ))
+        self._autofit_tree_columns(tr)
+        vsb = ttk.Scrollbar(frm, orient="vertical", command=tr.yview)
+        hsb = ttk.Scrollbar(frm, orient="horizontal", command=tr.xview)
+        tr.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        tr.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        hsb.grid(row=1, column=0, sticky="ew")
+
+    def _check_for_updates(self) -> None:
+        def worker() -> None:
+            try:
+                req = urllib.request.Request(
+                    "https://api.github.com/repos/gogreenpune9-cyber/Attendance/tags",
+                    headers={"User-Agent": f"AttendanceGen/{APP_VERSION}"},
+                )
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    tags = json.loads(resp.read().decode("utf-8"))
+                latest = str(tags[0]["name"]) if tags else f"v{APP_VERSION}"
+                msg = f"Current Version: v{APP_VERSION}\nLatest GitHub Tag: {latest}"
+                self.after(0, lambda: messagebox.showinfo("Update Check", msg))
+            except Exception as exc:
+                self.after(0, lambda m=str(exc): messagebox.showinfo(
+                    "Update Check", f"Current Version: v{APP_VERSION}\nCould not reach GitHub ({m})."
+                ))
+
+        threading.Thread(target=worker, daemon=True).start()
 
 
 def main() -> None:

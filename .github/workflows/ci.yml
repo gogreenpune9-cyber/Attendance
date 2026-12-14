@@ -1,0 +1,24 @@
+name: AttendanceGen CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Compile check
+        run: python -m py_compile app.py attendance_engine.py attendance_db.py efsr_engine.py config_store.py version.py
+      - name: Run unit tests
+        run: python -m unittest test_engine.py -v

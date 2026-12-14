@@ -1,0 +1,19 @@
+# AttendanceGen v3.0 — Release Notes
+
+## Version 3.0 (Current)
+- **Shared Multi-PC Database & Hot Backup (`.zip`)**:
+  - Default shared DB path configured to `C:\Users\SmartiAM\Nextcloud\HRD (2)\DB\attendance.db` when available (with automatic local DB migration), plus **Set Shared DB Folder...**, **Use Local DB**, **Export DB Backup (.zip)**, and **Import DB Backup (.zip)** in **3. Rules & Lists**.
+- **Month Payroll Lock**:
+  - Lock or unlock `(month, year)` from **2. Update Finalised** (`Lock / Unlock Month...`) to prevent accidental overwrites, leave overrides, or Comp-OFF mutations after payroll sign-off.
+- **Direct EFSR Portal Sync**:
+  - Added **Portal Sync...** in the EFSR Reports section (Tabs 1 & 2) to open `efsr.iam-kiam.com` or fetch Excel exports directly using a Bearer token / session cookie.
+- **Comp-OFF 15-Day Expiry Alerts**:
+  - Added `Expiring <=15d` filter and amber row highlighting in **8. Comp-OFF Register** plus `expiring_soon` tracking in `get_comp_off_summary`.
+- **Sent Email Audit Log & Duplicate Warning**:
+  - Logs every sent HR notification in SQLite (`email_log`), warns before re-emailing an employee in the same month, and provides a **Sent History...** viewer in **6. Send Mail**.
+- **Auto-Close Matching Deviations**:
+  - Automatically marks matching `Pending` deviations as `Complete` when resolved via Comp-OFF utilisation or Leave/WFH override.
+- **Employee Attendance & Comp-OFF Statement Export**:
+  - Export a clean 1-page Excel Attendance & Comp-OFF Statement for any selected employee from **5. Employees & LEFT**.
+- **GitHub Actions CI & In-App Update Check**:
+  - Added `.github/workflows/ci.yml` to compile-check and run `test_engine.py` on every push/PR, plus a **Check Updates** button in the top header.

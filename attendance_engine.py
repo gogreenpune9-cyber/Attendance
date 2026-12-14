@@ -11,6 +11,8 @@ import shutil
 import smtplib
 import ssl
 import tempfile
+import urllib.error
+import urllib.request
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Callable
@@ -24,8 +26,10 @@ from openpyxl.worksheet.datavalidation import DataValidation
 
 from attendance_db import (
     add_comp_off,
+    auto_close_matching_deviations,
     consume_comp_off_row,
     get_comp_off_summary,
+    is_month_locked,
     list_available_months,
     list_comp_offs,
     load_master_extra_from_db,
@@ -39,6 +43,7 @@ from attendance_db import (
 from config_store import PolicyConfig
 from efsr_engine import EFSRDataset, evaluate_efsr_day, load_efsr_dataset, time_str_to_mins
 from master_data import LEFT_DATA, MASTER_DATA
+from version import APP_VERSION
 
 FULL_DAY = 510
 EG_MIN = 360
@@ -1218,6 +1223,7 @@ def generate_attendance(
             log(f"Opening Form J: {form_j_path}")
             wb_src, tmp_dir = _open_workbook_with_xls_support(form_j_path, data_only=True)
             mo, yr, day_col, max_day, parsed_sheets = _iter_form_j_sheets(wb_src, log_cb=log)
+            _assert_month_unlocked(yr, mo)
             days_in_mo = calendar.monthrange(yr, mo)[1]
             log(
                 f"Parsed Form J for {dt_mod.date(yr, mo, 1).strftime('%B %Y')} "
@@ -1267,6 +1273,7 @@ def generate_attendance(
             if efsr_ds is None or not efsr_ds.year or not efsr_ds.month:
                 raise ValueError("Could not determine month/year from EFSR files.")
             yr, mo = efsr_ds.year, efsr_ds.month
+            _assert_month_unlocked(yr, mo)
             days_in_mo = calendar.monthrange(yr, mo)[1]
             max_day = days_in_mo
             day_col = {d: d for d in range(1, max_day + 1)}
@@ -1495,6 +1502,7 @@ def update_finalised_attendance(
             days_in_mo = calendar.monthrange(yr, mo)[1]
             max_day = days_in_mo
 
+        _assert_month_unlocked(yr, mo)
         eff_hi = min(hi, max_day, days_in_mo)
         if till_current_date:
             ref_dt = as_of_date or dt_mod.date.today()
@@ -2143,6 +2151,7 @@ def apply_leave_or_override(
         mo, yr = month, year
     else:
         mo, yr = _sheet_month_year(default_ws)
+    _assert_month_unlocked(yr, mo)
     days_in_mo = calendar.monthrange(yr, mo)[1]
     days = parse_date_list(day_list_str, days_in_mo)
     ph_set = set(policy.public_holidays)
@@ -2177,6 +2186,20 @@ def apply_leave_or_override(
         import_register_to_db(sheet_path)
     except Exception as exc:
         log(f"Warning: DB sync skipped ({exc})")
+    if status in ("P", "L", "WFH", "CO", "COHD", "WO", "PH"):
+        closed_dates = [dt_mod.date(yr, mo, d).isoformat() for d in days]
+        for item in emp_rows:
+            if isinstance(item, tuple):
+                sh_n, r_n = item
+                ws_n, _ = sheet_map.get(sh_n, (default_ws, default_col_sum))
+            else:
+                ws_n, r_n = default_ws, int(item)
+            eid_n = norm_id(_cell_text(ws_n, r_n, 2).strip())
+            if eid_n:
+                try:
+                    auto_close_matching_deviations(eid_n, closed_dates, f"Resolved via {status}")
+                except Exception:
+                    pass
     log(f"Updated {updated_cells} cell(s) across {len(emp_rows)} employee(s) -> {status}.")
     return {
         "updated_cells": updated_cells,
@@ -3728,6 +3751,7 @@ def auto_utilise_comp_offs(
 
     for ws, _, col_sum in sheets:
         mo, yr = _sheet_month_year(ws)
+        _assert_month_unlocked(yr, mo, db_file=db_file)
         days_in_mo = calendar.monthrange(yr, mo)[1]
         fdc = _first_day_col(ws)
         d_lo = max(1, int(day_from))
@@ -3812,6 +3836,12 @@ def auto_utilise_comp_offs(
                 cells_updated += 1
                 qty_consumed = round(qty_consumed + total_taken, 2)
                 emp_touched = True
+                try:
+                    auto_close_matching_deviations(
+                        nid, [att_date], f"Resolved via {new_st} ({total_taken:g}d)", db_file=db_file,
+                    )
+                except Exception:
+                    pass
 
             if emp_touched:
                 employees_updated += 1
@@ -4162,3 +4192,213 @@ def generate_payroll_summary(register_path: str, out_path: str | None = None) ->
         "rows": emp_rows,
         "out_path": out_path or "",
     }
+
+
+def _assert_month_unlocked(year: int, month: int, db_file: Path | None = None) -> None:
+    """Raise ValueError if (year, month) is locked for payroll."""
+    try:
+        lk = is_month_locked(year, month, db_file=db_file)
+    except Exception:
+        if db_file is not None:
+            raise
+        return
+    if lk:
+        raise ValueError(
+            f"Month {month:02d}/{year} is LOCKED for payroll (by {lk.get('locked_by', 'HR')} at {lk.get('locked_at', '')}). "
+            "Unlock it first if you need to make changes."
+        )
+
+
+def export_employee_statement(
+    register_path: str,
+    emp_id_or_name: str,
+    out_path: str,
+    policy: PolicyConfig | None = None,
+    db_file: Path | None = None,
+) -> Path:
+    """Export a clean 1-page Excel Attendance & Comp-OFF Statement for one employee."""
+    p = Path(register_path)
+    if not p.exists():
+        raise ValueError("Finalised register file not found.")
+    q = (emp_id_or_name or "").strip().lower()
+    qn = norm_id(q)
+    wb = openpyxl.load_workbook(register_path, data_only=True)
+    sheets = _iter_attendance_sheets(wb)
+    if not sheets:
+        sheets = [_get_attendance_sheet(wb)]
+
+    found = None
+    for ws, fdc, col_sum in sheets:
+        mo, yr = _sheet_month_year(ws)
+        days_in_mo = calendar.monthrange(yr, mo)[1]
+        for r in range(4, ws.max_row + 1):
+            eid = _cell_text(ws, r, 2).strip()
+            nm = _cell_text(ws, r, 4).strip() or _cell_text(ws, r, 5).strip()
+            if not eid and not nm:
+                continue
+            if (qn and norm_id(eid) == qn) or (q and q in nm.lower()):
+                found = (ws, r, fdc, col_sum, mo, yr, days_in_mo, eid, nm)
+                break
+        if found:
+            break
+    if not found:
+        raise ValueError(f"Employee '{emp_id_or_name}' not found in {p.name}.")
+
+    ws, r, fdc, col_sum, mo, yr, days_in_mo, eid, nm = found
+    dept = _cell_text(ws, r, 3).strip()
+    comp = _cell_text(ws, r, 6).strip()
+    typ = _cell_text(ws, r, 7).strip()
+    scheme = _cell_text(ws, r, 8).strip()
+
+    out_wb = openpyxl.Workbook()
+    sws = out_wb.active
+    sws.title = "Employee_Statement"
+    hdr_fill = PatternFill("solid", fgColor="1E293B")
+    hdr_font = Font(bold=True, color="FFFFFF", size=11)
+    sec_fill = PatternFill("solid", fgColor="E2E8F0")
+    bold_f = Font(bold=True, size=10)
+    thin = Side(style="thin", color="CBD5E1")
+    bdr = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    sws.merge_cells("A1:D1")
+    sws["A1"] = f"Attendance & Comp-OFF Statement — {dt_mod.date(yr, mo, 1).strftime('%B %Y')}"
+    sws["A1"].fill = hdr_fill
+    sws["A1"].font = hdr_font
+    sws["A1"].alignment = Alignment(horizontal="center", vertical="center")
+    sws.row_dimensions[1].height = 26
+
+    info_rows = [
+        ("Employee ID", eid, "Name", nm),
+        ("Department", dept, "Company", comp),
+        ("Type", typ, "Scheme", scheme or "-"),
+    ]
+    for idx_i, (k1, v1, k2, v2) in enumerate(info_rows, start=2):
+        sws.cell(row=idx_i, column=1, value=k1).font = bold_f
+        sws.cell(row=idx_i, column=2, value=v1)
+        sws.cell(row=idx_i, column=3, value=k2).font = bold_f
+        sws.cell(row=idx_i, column=4, value=v2)
+        for c_i in range(1, 5):
+            sws.cell(row=idx_i, column=c_i).border = bdr
+
+    row_ptr = 6
+    for ci, ttl in enumerate(["Date", "Day", "Status", "Comment / Remarks"], start=1):
+        c = sws.cell(row=row_ptr, column=ci, value=ttl)
+        c.fill = sec_fill
+        c.font = bold_f
+        c.border = bdr
+    row_ptr += 1
+
+    counts: dict[str, int] = {}
+    for d in range(1, days_in_mo + 1):
+        c_idx = fdc + d - 1
+        if c_idx >= col_sum:
+            break
+        cel = ws.cell(row=r, column=c_idx)
+        st = _cell_text(ws, r, c_idx).strip().upper()
+        cmt = cel.comment.text.strip() if cel.comment and cel.comment.text else ""
+        if st:
+            counts[st] = counts.get(st, 0) + 1
+        dt_obj = dt_mod.date(yr, mo, d)
+        vals = [dt_obj.isoformat(), dt_obj.strftime("%a"), st or "-", cmt]
+        for ci, val in enumerate(vals, start=1):
+            c = sws.cell(row=row_ptr, column=ci, value=val)
+            c.border = bdr
+            if ci in (1, 2, 3):
+                c.alignment = Alignment(horizontal="center")
+        row_ptr += 1
+
+    row_ptr += 1
+    sws.cell(row=row_ptr, column=1, value="Monthly Summary").font = bold_f
+    row_ptr += 1
+    summary_text = ", ".join(f"{k}: {v}" for k, v in sorted(counts.items()))
+    sws.cell(row=row_ptr, column=1, value="Status Counts").font = bold_f
+    sws.merge_cells(start_row=row_ptr, start_column=2, end_row=row_ptr, end_column=4)
+    sws.cell(row=row_ptr, column=2, value=summary_text or "-")
+    row_ptr += 2
+
+    nid = norm_id(eid)
+    co_rows = list_comp_offs(status_filter="All", emp_id=nid, db_file=db_file)
+    sws.cell(row=row_ptr, column=1, value="Comp-OFF Register (DB)").font = bold_f
+    row_ptr += 1
+    for ci, ttl in enumerate(["Earn Date", "Expiry Date", "Earned / Used / Avail", "Status"], start=1):
+        c = sws.cell(row=row_ptr, column=ci, value=ttl)
+        c.fill = sec_fill
+        c.font = bold_f
+        c.border = bdr
+    row_ptr += 1
+    for g in co_rows:
+        vals = [
+            g["earn_date"],
+            g["expiry_date"],
+            f"{float(g['earn_qty']):g} / {float(g['used_qty']):g} / {float(g['available_qty']):g}",
+            g["status"],
+        ]
+        for ci, val in enumerate(vals, start=1):
+            c = sws.cell(row=row_ptr, column=ci, value=val)
+            c.border = bdr
+            c.alignment = Alignment(horizontal="center")
+        row_ptr += 1
+
+    for ci, w in enumerate([16, 14, 24, 52], start=1):
+        sws.column_dimensions[get_column_letter(ci)].width = w
+    out_p = Path(out_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    out_wb.save(out_p)
+    return out_p
+
+
+def fetch_efsr_from_portal(
+    base_url: str,
+    auth_token: str,
+    dest_dir: str,
+    month: int,
+    year: int,
+    client_id: int = 0,
+) -> dict[str, object]:
+    """Attempt to download EFSR Excel exports from the EFSR portal into dest_dir."""
+    base = (base_url or "https://efsr.iam-kiam.com").strip().rstrip("/")
+    tok = (auth_token or "").strip()
+    out_dir = Path(dest_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    headers = {"User-Agent": f"AttendanceGen/{APP_VERSION}"}
+    if tok:
+        if "=" in tok and not tok.lower().startswith("bearer "):
+            headers["Cookie"] = tok
+        else:
+            headers["Authorization"] = tok if tok.lower().startswith("bearer ") else f"Bearer {tok}"
+
+    endpoints = {
+        "attendance": f"{base}/api/attendance/export?clientId={client_id}&month={month}&year={year}",
+        "checkin": f"{base}/api/checkin-checkout/export?clientId={client_id}&month={month}&year={year}",
+        "tasks": f"{base}/api/tasks-worked/export?clientId={client_id}&month={month}&year={year}",
+        "leave": f"{base}/api/leave-approval/export?clientId={client_id}&month={month}&year={year}",
+        "distance": f"{base}/api/distance-travelled/export?clientId={client_id}&month={month}&year={year}",
+    }
+    filenames = {
+        "attendance": f"Attendance Report-{dt_mod.date(year, month, 1).strftime('%b %Y')}.xlsx",
+        "checkin": "User-wise Check-in Check-out Transactions.xlsx",
+        "tasks": "User-wise Tasks Worked on.xlsx",
+        "leave": "HR - Leave Approval.xlsx",
+        "distance": "HR - Distance Travelled by Employees.xlsx",
+    }
+    downloaded: dict[str, str] = {}
+    errors: list[str] = []
+    for key, url in endpoints.items():
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = resp.read()
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if data[:2] == b"PK" or "spreadsheet" in ctype or "excel" in ctype or "octet-stream" in ctype:
+                    fp = out_dir / filenames[key]
+                    fp.write_bytes(data)
+                    downloaded[key] = str(fp)
+                else:
+                    errors.append(f"{key}: Portal returned non-Excel response ({ctype or 'html/json'}).")
+        except urllib.error.HTTPError as exc:
+            errors.append(f"{key}: HTTP {exc.code}")
+        except Exception as exc:
+            errors.append(f"{key}: {exc}")
+
+    return {"downloaded": downloaded, "errors": errors, "dest_dir": str(out_dir)}

@@ -1104,6 +1104,60 @@ class TestCompOffRegister(unittest.TestCase):
             self.assertEqual(wb_after.active.cell(row=r_1062, column=11).value, "A")
             wb_after.close()
 
+            # 3. v3.0 features: Month Lock, DB zip backup/restore, Email log, Auto-close deviations, Expiry alert, Statement
+            from attendance_db import (
+                add_deviation,
+                auto_close_matching_deviations,
+                export_db_bundle,
+                get_comp_off_summary,
+                import_db_bundle,
+                is_month_locked,
+                list_deviations,
+                list_sent_emails,
+                lock_month,
+                log_sent_email,
+                unlock_month,
+            )
+            from attendance_engine import export_employee_statement
+
+            lock_month(2026, 11, locked_by="Tester", note="Payroll closed", db_file=db_tmp)
+            self.assertIsNotNone(is_month_locked(2026, 11, db_file=db_tmp))
+            with self.assertRaises(ValueError):
+                auto_utilise_comp_offs(str(out_p), self.policy, day_from=2, day_to=2, db_file=db_tmp)
+            self.assertTrue(unlock_month(2026, 11, db_file=db_tmp))
+            self.assertIsNone(is_month_locked(2026, 11, db_file=db_tmp))
+
+            add_deviation(
+                emp_id="1062", raw_emp_id="1062", emp_name="Akash Mohan Kumbhar", dept="",
+                year=2026, month=11, att_date="2026-11-02", status="A",
+                note="Absent", company="IAM", db_file=db_tmp,
+            )
+            closed = auto_close_matching_deviations("1062", ["2026-11-02"], "Resolved via CO", db_file=db_tmp)
+            self.assertEqual(closed, 1)
+            self.assertEqual(list_deviations(2026, 11, db_file=db_tmp)[0]["completion_status"], "Complete")
+
+            log_sent_email(2026, 11, "1062", "Akash Mohan Kumbhar", "a@b.com", "A", "Alert", "smtp", db_file=db_tmp)
+            self.assertEqual(len(list_sent_emails(2026, 11, db_file=db_tmp)), 1)
+
+            # Expiring <=15d check (earn 2026-11-01 -> exp 2027-01-30; ref 2027-01-20 is within 10d)
+            exp_soon = list_comp_offs(status_filter="Expiring <=15d", ref_date="2027-01-20", db_file=db_tmp)
+            self.assertEqual(len(exp_soon), 1)
+            summ_soon = get_comp_off_summary(ref_date="2027-01-20", db_file=db_tmp)
+            self.assertEqual(summ_soon[0]["expiring_soon"], 1.0)
+
+            stmt_p = tdir / "Statement_1062.xlsx"
+            export_employee_statement(str(out_p), "1062", str(stmt_p), policy=self.policy, db_file=db_tmp)
+            self.assertTrue(stmt_p.exists())
+
+            zip_p = tdir / "db_backup.zip"
+            cfg_tmp = tdir / "cfg.json"
+            export_db_bundle(zip_p, config_file=cfg_tmp, db_file=db_tmp)
+            self.assertTrue(zip_p.exists())
+            db_restored = tdir / "restored.db"
+            rest = import_db_bundle(zip_p, config_file=cfg_tmp, db_file=db_restored)
+            self.assertIn("attendance.db", rest)
+            self.assertEqual(len(list_sent_emails(2026, 11, db_file=db_restored)), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

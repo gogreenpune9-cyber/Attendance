@@ -3,29 +3,84 @@
 from __future__ import annotations
 
 import datetime as dt_mod
+import json
 import os
 import re
 import shutil
 import sqlite3
 import sys
 import threading
+import zipfile
 from pathlib import Path
 
 from version import APP_VERSION
 
 _DB_INIT_LOCK = threading.Lock()
 _INITIALIZED_DBS: set[str] = set()
+DEFAULT_SHARED_DB_DIR = Path(r"C:\Users\SmartiAM\Nextcloud\HRD (2)\DB")
+
+
+def _local_app_dir() -> Path:
+    appdata = os.environ.get("APPDATA") or str(Path.home())
+    return Path(appdata) / "AttenGen"
+
+
+def _db_pointer_file() -> Path:
+    return _local_app_dir() / "db_location.json"
+
+
+def get_db_dir_setting() -> Path:
+    """Return the active DB directory: db_location.json override, Nextcloud shared DB dir if present, else local."""
+    ptr = _db_pointer_file()
+    if ptr.exists():
+        try:
+            data = json.loads(ptr.read_text(encoding="utf-8"))
+            mode = str(data.get("mode", "")).strip().lower()
+            custom_dir = str(data.get("db_dir", "")).strip()
+            if mode == "local":
+                return _local_app_dir()
+            if custom_dir:
+                return Path(custom_dir)
+        except Exception:
+            pass
+    if DEFAULT_SHARED_DB_DIR.parent.exists():
+        return DEFAULT_SHARED_DB_DIR
+    return _local_app_dir()
+
+
+def set_db_dir_setting(new_dir: Path | None, migrate: bool = True) -> Path:
+    """Persist a custom shared DB directory (or None to reset to local %APPDATA%\\AttenGen)."""
+    old_db = db_path()
+    ptr = _db_pointer_file()
+    ptr.parent.mkdir(parents=True, exist_ok=True)
+    if new_dir is None:
+        ptr.write_text(json.dumps({"mode": "local", "db_dir": ""}, indent=2), encoding="utf-8")
+        target_dir = _local_app_dir()
+    else:
+        target_dir = Path(new_dir)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        ptr.write_text(json.dumps({"mode": "custom", "db_dir": str(target_dir)}, indent=2), encoding="utf-8")
+    new_db = target_dir / "attendance.db"
+    if migrate and old_db.exists() and old_db != new_db and not new_db.exists():
+        src_conn = sqlite3.connect(str(old_db), timeout=15.0)
+        dst_conn = sqlite3.connect(str(new_db), timeout=15.0)
+        try:
+            src_conn.backup(dst_conn)
+        finally:
+            dst_conn.close()
+            src_conn.close()
+    _INITIALIZED_DBS.clear()
+    return new_db
 
 
 def db_path() -> Path:
-    """Return the SQLite database path under %APPDATA%\\AttenGen\\attendance.db."""
-    appdata = os.environ.get("APPDATA") or str(Path.home())
-    return Path(appdata) / "AttenGen" / "attendance.db"
+    """Return the active SQLite attendance.db path."""
+    return get_db_dir_setting() / "attendance.db"
 
 
 def _legacy_db_candidates() -> list[Path]:
     """Return possible legacy local attendance.db paths."""
-    cands: list[Path] = []
+    cands: list[Path] = [_local_app_dir() / "attendance.db"]
     local_app = os.environ.get("LOCALAPPDATA")
     if local_app:
         cands.append(Path(local_app) / "AttenGen" / "attendance.db")
@@ -186,6 +241,38 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
     )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_co_emp_status ON comp_off_register (emp_id, status, expiry_date)"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS locked_months (
+            year INTEGER NOT NULL,
+            month INTEGER NOT NULL,
+            locked_by TEXT NOT NULL DEFAULT '',
+            locked_at TEXT NOT NULL,
+            note TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (year, month)
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS email_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            year INTEGER NOT NULL,
+            month INTEGER NOT NULL,
+            emp_id TEXT NOT NULL,
+            emp_name TEXT NOT NULL DEFAULT '',
+            email TEXT NOT NULL DEFAULT '',
+            statuses TEXT NOT NULL DEFAULT '',
+            subject TEXT NOT NULL DEFAULT '',
+            send_mode TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'Sent',
+            sent_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_email_ym ON email_log (year, month, emp_id)"
     )
     conn.commit()
     _INITIALIZED_DBS.add(cache_key)
@@ -815,6 +902,11 @@ def list_comp_offs(
         if sf in ("Active", "Used", "Expired"):
             clauses.append("status = ?")
             params.append(sf)
+        elif sf.startswith("Expiring"):
+            ref_d = dt_mod.date.fromisoformat((ref_date or dt_mod.date.today().isoformat())[:10])
+            soon_iso = (ref_d + dt_mod.timedelta(days=15)).isoformat()
+            clauses.append("status = 'Active' AND expiry_date <= ?")
+            params.append(soon_iso)
         cf = (company_filter or "ALL").strip().upper()
         if cf and cf != "ALL":
             clauses.append("UPPER(company) = ?")
@@ -946,11 +1038,13 @@ def get_comp_off_summary(
     ref_date: str | None = None,
     db_file: Path | None = None,
 ) -> list[dict[str, object]]:
-    """Return per-employee Comp-OFF totals: Total Allocated, Consumed, Pending (Active), Expired."""
+    """Return per-employee Comp-OFF totals: Total Allocated, Consumed, Pending (Active), Expired, Expiring Soon."""
     rows = list_comp_offs(
         status_filter="All", company_filter=company_filter, emp_id=emp_id,
         month=month, year=year, ref_date=ref_date, db_file=db_file,
     )
+    ref_d = dt_mod.date.fromisoformat((ref_date or dt_mod.date.today().isoformat())[:10])
+    soon_iso = (ref_d + dt_mod.timedelta(days=15)).isoformat()
     by_emp: dict[str, dict[str, object]] = {}
     for r in rows:
         eid = str(r["emp_id"])
@@ -965,15 +1059,240 @@ def get_comp_off_summary(
                 "consumed": 0.0,
                 "pending": 0.0,
                 "expired": 0.0,
+                "expiring_soon": 0.0,
             },
         )
         entry["total_allocated"] = round(float(entry["total_allocated"]) + float(r["earn_qty"]), 2)
         entry["consumed"] = round(float(entry["consumed"]) + float(r["used_qty"]), 2)
         if r["status"] == "Active":
             entry["pending"] = round(float(entry["pending"]) + float(r["available_qty"]), 2)
+            if str(r["expiry_date"]) <= soon_iso:
+                entry["expiring_soon"] = round(float(entry["expiring_soon"]) + float(r["available_qty"]), 2)
         elif r["status"] == "Expired":
             entry["expired"] = round(float(entry["expired"]) + float(r["available_qty"]), 2)
     return sorted(
         by_emp.values(),
         key=lambda x: (str(x["company"]).upper(), str(x["emp_name"]).upper(), str(x["emp_id"])),
     )
+
+
+def export_db_bundle(dest_zip: Path, config_file: Path | None = None, db_file: Path | None = None) -> Path:
+    """Create a hot-backup .zip containing attendance.db and optional config.json."""
+    src_db = db_file or db_path()
+    dest = Path(dest_zip)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_db = dest.with_suffix(".tmp.db")
+    if tmp_db.exists():
+        tmp_db.unlink()
+    conn = get_connection(src_db)
+    dst_conn = sqlite3.connect(str(tmp_db), timeout=15.0)
+    try:
+        conn.backup(dst_conn)
+    finally:
+        dst_conn.close()
+        conn.close()
+    try:
+        with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.write(tmp_db, arcname="attendance.db")
+            cfg = config_file or (_local_app_dir() / "config.json")
+            if cfg.exists():
+                zf.write(cfg, arcname="config.json")
+    finally:
+        if tmp_db.exists():
+            tmp_db.unlink()
+    return dest
+
+
+def import_db_bundle(src_zip: Path, config_file: Path | None = None, db_file: Path | None = None) -> list[str]:
+    """Restore attendance.db (and optional config.json) from a backup .zip."""
+    src = Path(src_zip)
+    target_db = db_file or db_path()
+    target_db.parent.mkdir(parents=True, exist_ok=True)
+    restored: list[str] = []
+    with zipfile.ZipFile(src, "r") as zf:
+        names = set(zf.namelist())
+        if "attendance.db" in names:
+            tmp_db = target_db.with_suffix(".import.db")
+            with zf.open("attendance.db") as fin, open(tmp_db, "wb") as fout:
+                shutil.copyfileobj(fin, fout)
+            src_conn = sqlite3.connect(str(tmp_db), timeout=15.0)
+            dst_conn = sqlite3.connect(str(target_db), timeout=15.0)
+            try:
+                src_conn.backup(dst_conn)
+            finally:
+                dst_conn.close()
+                src_conn.close()
+            if tmp_db.exists():
+                tmp_db.unlink()
+            _INITIALIZED_DBS.clear()
+            restored.append("attendance.db")
+        if "config.json" in names:
+            cfg = config_file or (_local_app_dir() / "config.json")
+            cfg.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open("config.json") as fin, open(cfg, "wb") as fout:
+                shutil.copyfileobj(fin, fout)
+            restored.append("config.json")
+    return restored
+
+
+def is_month_locked(year: int, month: int, db_file: Path | None = None) -> dict[str, object] | None:
+    """Return lock metadata dict if (year, month) is locked for payroll, else None."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute(
+            "SELECT year, month, locked_by, locked_at, note FROM locked_months WHERE year = ? AND month = ?",
+            (int(year), int(month)),
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def lock_month(
+    year: int, month: int, locked_by: str = "", note: str = "", db_file: Path | None = None
+) -> None:
+    """Lock (year, month) to prevent accidental attendance/CO overwrites."""
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    conn = get_connection(db_file)
+    try:
+        conn.execute(
+            """
+            INSERT INTO locked_months (year, month, locked_by, locked_at, note)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(year, month) DO UPDATE SET
+                locked_by = excluded.locked_by,
+                locked_at = excluded.locked_at,
+                note = excluded.note
+            """,
+            (int(year), int(month), locked_by.strip() or os.environ.get("USERNAME", "HR"), now_iso, note.strip()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def unlock_month(year: int, month: int, db_file: Path | None = None) -> bool:
+    """Unlock (year, month) and return True if a lock existed."""
+    conn = get_connection(db_file)
+    try:
+        cur = conn.execute(
+            "DELETE FROM locked_months WHERE year = ? AND month = ?",
+            (int(year), int(month)),
+        )
+        conn.commit()
+        return bool(cur.rowcount)
+    finally:
+        conn.close()
+
+
+def list_locked_months(db_file: Path | None = None) -> list[dict[str, object]]:
+    """Return all locked months newest-first."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute(
+            "SELECT year, month, locked_by, locked_at, note FROM locked_months ORDER BY year DESC, month DESC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def log_sent_email(
+    year: int,
+    month: int,
+    emp_id: str,
+    emp_name: str,
+    email: str,
+    statuses: str,
+    subject: str,
+    send_mode: str,
+    status: str = "Sent",
+    db_file: Path | None = None,
+) -> int:
+    """Record a sent HR notification email in email_log."""
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    conn = get_connection(db_file)
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO email_log (year, month, emp_id, emp_name, email, statuses, subject, send_mode, status, sent_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (int(year), int(month), str(emp_id).strip(), emp_name.strip(), email.strip(),
+             statuses.strip(), subject.strip(), send_mode.strip(), status.strip(), now_iso),
+        )
+        conn.commit()
+        return int(cur.lastrowid or 0)
+    finally:
+        conn.close()
+
+
+def list_sent_emails(
+    year: int | None = None,
+    month: int | None = None,
+    db_file: Path | None = None,
+) -> list[dict[str, object]]:
+    """List sent email audit log entries, optionally filtered by year/month."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        clauses: list[str] = []
+        params: list[object] = []
+        if year is not None:
+            clauses.append("year = ?")
+            params.append(int(year))
+        if month is not None:
+            clauses.append("month = ?")
+            params.append(int(month))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = conn.execute(
+            f"SELECT * FROM email_log {where} ORDER BY id DESC",
+            params,
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def auto_close_matching_deviations(
+    emp_id: str,
+    att_dates: list[str],
+    resolution_note: str = "",
+    db_file: Path | None = None,
+) -> int:
+    """Mark Pending deviations for (emp_id, att_date) as Complete when resolved via CO/Leave."""
+    eid = str(emp_id or "").strip()
+    clean_dates = sorted({str(d).strip()[:10] for d in att_dates if str(d).strip()})
+    if not eid or not clean_dates:
+        return 0
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    placeholders = ", ".join(["?"] * len(clean_dates))
+    conn = get_connection(db_file)
+    try:
+        if resolution_note.strip():
+            cur = conn.execute(
+                f"""
+                UPDATE deviations
+                   SET completion_status = 'Complete',
+                       completed_at = ?,
+                       note = CASE WHEN TRIM(note) = '' THEN ? ELSE note || ' | ' || ? END
+                 WHERE emp_id = ? AND att_date IN ({placeholders}) AND completion_status = 'Pending'
+                """,
+                [now_iso, resolution_note.strip(), resolution_note.strip(), eid, *clean_dates],
+            )
+        else:
+            cur = conn.execute(
+                f"""
+                UPDATE deviations
+                   SET completion_status = 'Complete',
+                       completed_at = ?
+                 WHERE emp_id = ? AND att_date IN ({placeholders}) AND completion_status = 'Pending'
+                """,
+                [now_iso, eid, *clean_dates],
+            )
+        conn.commit()
+        return int(cur.rowcount or 0)
+    finally:
+        conn.close()
