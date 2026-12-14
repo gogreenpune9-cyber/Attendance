@@ -286,24 +286,40 @@ class AttendanceApp(tk.Tk):
         self._build_deviations_tab()
         self._build_comp_off_tab()
 
-        # Status + Progress bar
+        # Status + Progress bar + Collapsible Log Toggle
         status_frm = ttk.Frame(self)
-        status_frm.pack(fill="x", padx=14, pady=(0, 4))
+        status_frm.pack(fill="x", padx=14, pady=(0, 6))
         self.status_var = tk.StringVar(value="Ready")
         ttk.Label(status_frm, textvariable=self.status_var, foreground=TEXT_MUTED).pack(side="left")
+        self.log_visible = False
+        self.log_toggle_btn = ttk.Button(
+            status_frm, text="Show Log", style="Secondary.TButton", command=self._toggle_log_panel,
+        )
+        self.log_toggle_btn.pack(side="right", padx=(8, 0))
         self.progress = ttk.Progressbar(status_frm, style="Modern.Horizontal.TProgressbar", mode="indeterminate", length=200)
         self.progress.pack(side="right")
 
-        # Activity Log
-        log_frame = ttk.LabelFrame(self, text="Activity Log", style="Card.TLabelframe")
-        log_frame.pack(fill="both", expand=False, padx=14, pady=(0, 12))
+        # Activity Log (collapsed by default for more workspace; auto-shows on errors)
+        self.log_frame = ttk.LabelFrame(self, text="Activity Log", style="Card.TLabelframe")
         self.log_box = scrolledtext.ScrolledText(
-            log_frame, height=6, state="disabled", font=("Consolas", 9),
+            self.log_frame, height=6, state="disabled", font=("Consolas", 9),
             bg="#F8FAFF", fg=TEXT_MAIN, relief="flat", borderwidth=0,
         )
         self.log_box.pack(fill="both", expand=True, padx=8, pady=6)
         self._syncing_session = False
         self._restore_last_session()
+
+    def _toggle_log_panel(self, force: bool | None = None) -> None:
+        show = (not self.log_visible) if force is None else bool(force)
+        if show == self.log_visible:
+            return
+        self.log_visible = show
+        if show:
+            self.log_frame.pack(fill="both", expand=False, padx=14, pady=(0, 10))
+            self.log_toggle_btn.configure(text="Hide Log")
+        else:
+            self.log_frame.pack_forget()
+            self.log_toggle_btn.configure(text="Show Log")
 
     def _sync_last_session(
         self,
@@ -450,7 +466,30 @@ class AttendanceApp(tk.Tk):
             self.log_box.insert("end", msg + "\n")
             self.log_box.see("end")
             self.log_box.configure(state="disabled")
+            if msg.startswith("ERROR:") and not self.log_visible:
+                self._toggle_log_panel(force=True)
         self.after(0, _append)
+
+    def _make_scrollable_card(self, tab: ttk.Frame, padding: int = 16) -> ttk.Frame:
+        """Create a vertically scrollable card frame that stretches to the tab width."""
+        canvas = tk.Canvas(tab, bg=BG_CARD, highlightthickness=0, borderwidth=0)
+        vsb = ttk.Scrollbar(tab, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=vsb.set)
+        vsb.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+
+        card = ttk.Frame(canvas, style="Card.TFrame", padding=padding)
+        win_id = canvas.create_window((0, 0), window=card, anchor="nw")
+
+        def _on_card_cfg(_e=None) -> None:
+            canvas.configure(scrollregion=canvas.bbox("all"))
+
+        def _on_canvas_cfg(event) -> None:
+            canvas.itemconfigure(win_id, width=event.width)
+
+        card.bind("<Configure>", _on_card_cfg)
+        canvas.bind("<Configure>", _on_canvas_cfg)
+        return card
 
     def _open_path(self, path: str, folder_only: bool = False) -> None:
         p = Path(path)
@@ -487,8 +526,7 @@ class AttendanceApp(tk.Tk):
             "distance": tk.StringVar(),
         }
 
-        card = ttk.Frame(tab, style="Card.TFrame", padding=16)
-        card.pack(fill="both", expand=True)
+        card = self._make_scrollable_card(tab, padding=16)
         card.columnconfigure(1, weight=1)
 
         ttk.Label(
@@ -546,10 +584,26 @@ class AttendanceApp(tk.Tk):
         row: int,
         on_attendance_pick=None,
     ) -> ttk.LabelFrame:
-        efsr_box = ttk.LabelFrame(parent, text=" EFSR Reports (Optional - for EFSR & ESSL+EFSR employees) ", padding=10)
+        efsr_box = ttk.LabelFrame(parent, text=" EFSR Reports (Optional — for EFSR & ESSL+EFSR employees) ", padding=10)
         efsr_box.grid(row=row, column=0, columnspan=3, sticky="ew", pady=(10, 4))
-        efsr_box.columnconfigure(1, weight=1)
+        efsr_box.columnconfigure(0, weight=1)
 
+        top_bar = ttk.Frame(efsr_box, style="Card.TFrame")
+        top_bar.grid(row=0, column=0, sticky="ew")
+        ttk.Button(
+            top_bar, text="Auto-Detect from Folder...", style="Secondary.TButton",
+            command=lambda: self._auto_detect_efsr_folder(vars_map=vars_map, on_att=on_attendance_pick),
+        ).pack(side="left")
+        ttk.Button(
+            top_bar, text="Clear EFSR", style="Secondary.TButton",
+            command=lambda: ([v.set("") for v in vars_map.values()], self._sync_last_session(efsr_map=vars_map)),
+        ).pack(side="left", padx=(8, 0))
+
+        status_lbl = ttk.Label(top_bar, text="0/5 EFSR files loaded", style="Muted.TLabel")
+        status_lbl.pack(side="left", padx=(14, 0))
+
+        files_frm = ttk.Frame(efsr_box, style="Card.TFrame")
+        files_frm.columnconfigure(1, weight=1)
         efsr_labels = [
             ("attendance", "Attendance Report:"),
             ("checkin", "Check-in / Check-out:"),
@@ -558,23 +612,38 @@ class AttendanceApp(tk.Tk):
             ("distance", "Distance Travelled:"),
         ]
         for idx_r, (ekey, elbl) in enumerate(efsr_labels):
-            ttk.Label(efsr_box, text=elbl, style="Card.TLabel").grid(row=idx_r, column=0, sticky="w", pady=3)
-            ttk.Entry(efsr_box, textvariable=vars_map[ekey]).grid(row=idx_r, column=1, sticky="ew", padx=8)
+            ttk.Label(files_frm, text=elbl, style="Card.TLabel").grid(row=idx_r, column=0, sticky="w", pady=3)
+            ttk.Entry(files_frm, textvariable=vars_map[ekey]).grid(row=idx_r, column=1, sticky="ew", padx=8)
             ttk.Button(
-                efsr_box, text="Browse...", style="Secondary.TButton",
+                files_frm, text="Browse...", style="Secondary.TButton",
                 command=lambda k=ekey, l=elbl: self._pick_efsr_file(k, l, vars_map=vars_map, on_att=on_attendance_pick),
             ).grid(row=idx_r, column=2, pady=2)
 
-        efsr_btn_row = ttk.Frame(efsr_box, style="Card.TFrame")
-        efsr_btn_row.grid(row=len(efsr_labels), column=0, columnspan=3, sticky="w", pady=(6, 0))
-        ttk.Button(
-            efsr_btn_row, text="Auto-Detect from Folder...", style="Secondary.TButton",
-            command=lambda: self._auto_detect_efsr_folder(vars_map=vars_map, on_att=on_attendance_pick),
-        ).pack(side="left")
-        ttk.Button(
-            efsr_btn_row, text="Clear EFSR", style="Secondary.TButton",
-            command=lambda: [v.set("") for v in vars_map.values()],
-        ).pack(side="left", padx=(8, 0))
+        expanded = {"val": False}
+        toggle_btn = ttk.Button(top_bar, text="Show Files", style="Secondary.TButton")
+        toggle_btn.pack(side="right")
+
+        def _toggle_files() -> None:
+            expanded["val"] = not expanded["val"]
+            if expanded["val"]:
+                files_frm.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+                toggle_btn.configure(text="Hide Files")
+            else:
+                files_frm.grid_forget()
+                toggle_btn.configure(text="Show Files")
+
+        toggle_btn.configure(command=_toggle_files)
+
+        def _update_count(*_args) -> None:
+            cnt = sum(1 for v in vars_map.values() if v.get().strip())
+            status_lbl.configure(
+                text=f"{cnt}/5 EFSR files loaded" if cnt else "0/5 EFSR files loaded",
+                foreground="#059669" if cnt else TEXT_MUTED,
+            )
+
+        for v in vars_map.values():
+            v.trace_add("write", _update_count)
+        _update_count()
         return efsr_box
 
     def _pick_efsr_file(
@@ -742,8 +811,7 @@ class AttendanceApp(tk.Tk):
             "distance": tk.StringVar(),
         }
 
-        card = ttk.Frame(tab, style="Card.TFrame", padding=16)
-        card.pack(fill="both", expand=True)
+        card = self._make_scrollable_card(tab, padding=16)
         card.columnconfigure(1, weight=1)
         card.rowconfigure(5, weight=1)
 
@@ -2175,12 +2243,16 @@ class AttendanceApp(tk.Tk):
         self.mst_tree.tag_configure("even", background="#FFFFFF")
         self.mst_tree.tag_configure("left_row", foreground="#B91C1C")
 
+        tree_frm.rowconfigure(0, weight=1)
+        tree_frm.columnconfigure(0, weight=1)
         sb = ttk.Scrollbar(tree_frm, orient="vertical", command=self.mst_tree.yview)
-        self.mst_tree.configure(yscrollcommand=sb.set)
-        self.mst_tree.pack(side="left", fill="both", expand=True)
+        sb_x = ttk.Scrollbar(tree_frm, orient="horizontal", command=self.mst_tree.xview)
+        self.mst_tree.configure(yscrollcommand=sb.set, xscrollcommand=sb_x.set)
+        self.mst_tree.grid(row=0, column=0, sticky="nsew")
         self.mst_tree.bind("<Button-1>", self._on_mst_tree_click)
         self.mst_tree.bind("<Double-1>", lambda _e: self._open_edit_employee_dialog())
-        sb.pack(side="right", fill="y")
+        sb.grid(row=0, column=1, sticky="ns")
+        sb_x.grid(row=1, column=0, sticky="ew")
 
         bot = ttk.Frame(wrap, style="Card.TFrame")
         bot.pack(fill="x", pady=(8, 0))
@@ -4031,10 +4103,14 @@ class AttendanceApp(tk.Tk):
             self.co_dash_tree.column(col, width=w, anchor=anc, stretch=(col == "name"))
         self.co_dash_tree.tag_configure("odd", background="#F8FAFC")
         self.co_dash_tree.tag_configure("even", background="#FFFFFF")
+        dash_tab.rowconfigure(0, weight=1)
+        dash_tab.columnconfigure(0, weight=1)
         dsb = ttk.Scrollbar(dash_tab, orient="vertical", command=self.co_dash_tree.yview)
-        self.co_dash_tree.configure(yscrollcommand=dsb.set)
-        self.co_dash_tree.pack(side="left", fill="both", expand=True)
-        dsb.pack(side="right", fill="y")
+        dsb_x = ttk.Scrollbar(dash_tab, orient="horizontal", command=self.co_dash_tree.xview)
+        self.co_dash_tree.configure(yscrollcommand=dsb.set, xscrollcommand=dsb_x.set)
+        self.co_dash_tree.grid(row=0, column=0, sticky="nsew")
+        dsb.grid(row=0, column=1, sticky="ns")
+        dsb_x.grid(row=1, column=0, sticky="ew")
 
         # Sub-tab 2: Individual Grant Register (with Checkboxes for single/multiple delete)
         reg_tab = ttk.Frame(co_nb, style="Card.TFrame")
@@ -4064,11 +4140,15 @@ class AttendanceApp(tk.Tk):
         self.co_tree.tag_configure("Used", background="#EFF6FF", foreground="#1E3A8A")
         self.co_tree.tag_configure("Expired", background="#FEF2F2", foreground="#991B1B")
 
+        reg_tab.rowconfigure(0, weight=1)
+        reg_tab.columnconfigure(0, weight=1)
         sb = ttk.Scrollbar(reg_tab, orient="vertical", command=self.co_tree.yview)
-        self.co_tree.configure(yscrollcommand=sb.set)
-        self.co_tree.pack(side="left", fill="both", expand=True)
+        sb_x = ttk.Scrollbar(reg_tab, orient="horizontal", command=self.co_tree.xview)
+        self.co_tree.configure(yscrollcommand=sb.set, xscrollcommand=sb_x.set)
+        self.co_tree.grid(row=0, column=0, sticky="nsew")
         self.co_tree.bind("<Button-1>", self._on_co_tree_click)
-        sb.pack(side="right", fill="y")
+        sb.grid(row=0, column=1, sticky="ns")
+        sb_x.grid(row=1, column=0, sticky="ew")
 
         # Action Bar: Target Finalised Attendance + Auto-Utilise + Import/Download
         act = ttk.LabelFrame(wrap, text=" Target: Finalised Attendance & Reports ", padding=8)
