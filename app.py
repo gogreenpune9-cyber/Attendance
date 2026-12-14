@@ -472,12 +472,13 @@ class AttendanceApp(tk.Tk):
             style="Secondary.TButton",
             command=self._check_for_updates,
         ).pack(side="right", padx=(0, 4))
-        ttk.Button(
-            header,
-            text="App Users...",
-            style="Secondary.TButton",
-            command=self._open_app_users_dialog,
-        ).pack(side="right", padx=(0, 4))
+        if not self.current_user or not has_admin_user() or str(self.current_user.get("role", "")) == "Admin":
+            ttk.Button(
+                header,
+                text="App Users...",
+                style="Secondary.TButton",
+                command=self._open_app_users_dialog,
+            ).pack(side="right", padx=(0, 4))
         if not self.current_user or str(self.current_user.get("role", "")) == "Admin":
             ttk.Button(
                 header,
@@ -5803,13 +5804,13 @@ class AttendanceApp(tk.Tk):
         return result["ok"]
 
     def _open_app_users_dialog(self) -> None:
-        if has_admin_user() and not self._has_perm("manage_users"):
+        if has_admin_user() and (not self.current_user or str(self.current_user.get("role", "")) != "Admin"):
             uname = self.current_user["username"] if self.current_user else ""
             urole = self.current_user["role"] if self.current_user else ""
             messagebox.showinfo(
-                "Access Restricted",
+                "Admin Only",
                 f"Signed in as '{uname}' ({urole}).\n"
-                "Only an Admin or a user with 'Manage App Users' permission can manage users.",
+                "Only an Admin user can access Application Users.",
             )
             return
 
