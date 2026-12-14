@@ -20,5 +20,8 @@
 - **Application Users, Login Gate & Allotted Permissions (`App Users...`)**:
   - Enforced **Sign In** dialog on `.exe` launch with a pre-seeded default **`Test`** user (no password required, limited access to **7. Deviations** & **8. Comp-OFF Register**).
   - Added `app_users` table with salted PBKDF2-HMAC-SHA256 passwords, **Admin / HR / Viewer** roles, 9-permission checkbox allotment (`1. Generate` through `8. Comp-OFF Register` + `Manage App Users`), **Create User**, **Update Selected** (Edit), **Deactivate / Activate User**, **Delete User**, **Reset Password...**, and last-Admin lockout protection.
+- **Admin-Only Audit Logs & Excel Export (`Admin Logs...`)**:
+  - Added `admin_audit_log` SQLite table recording **CREATED / UPDATED / DELETED / ACTIVATED / DEACTIVATED / PASSWORD_RESET / LOCKED / UNLOCKED** events with exact `Date & Time`, `Admin User`, `Role`, `Record Type`, `Target Record`, and `Change Details`.
+  - Accessible only to `Admin` users via **Admin Logs...** in the top header, with Action filtering and **Download Excel (.xlsx)** export (`Admin_Audit_Log`).
 - **UI Layout, Auto-Fit Tables & Scrollbars**:
   - Added `_autofit_tree_columns` (auto-sizing headers & content without cropping), horizontal + vertical scrollbars on all main & dialog tables, wrapped wide toolbars across all 8 tabs, and pinned bottom action bars for both attached and maximized window sizes.

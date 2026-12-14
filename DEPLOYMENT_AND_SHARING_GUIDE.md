@@ -20,7 +20,7 @@ It bundles Python 3.12, Tkinter, `openpyxl`, `sqlite3`, and `pywin32`, so **the 
 | Built-in `MASTER_DATA` & `LEFT_DATA` | Bundled inside `AttendanceGen_3.0.exe` (`master_data.py`) | **Yes** |
 | App Logic (Form J, EFSR, Sandwich, Comp-OFF, Auth) | Bundled inside `AttendanceGen_3.0.exe` | **Yes** |
 | Custom / Edited Employees (`Region`, `Base Location`, `CO Applicable`), Rules, Public Holidays, Emails, Mail Settings | `%APPDATA%\AttenGen\config.json` | **No (Local PC)** |
-| Comp-OFF Register, Attendance History, Deviations, Locked Months, Email Log, App Users, Synced Master Table | `%USERPROFILE%\Nextcloud\HRD (2)\DB\attendance.db` (if writable) or `%APPDATA%\AttenGen\attendance.db` | **No (Shared/Local DB)** |
+| Comp-OFF Register, Attendance History, Deviations, Locked Months, Email Log, App Users, Admin Audit Log, Synced Master Table | `%USERPROFILE%\Nextcloud\HRD (2)\DB\attendance.db` (if writable) or `%APPDATA%\AttenGen\attendance.db` | **No (Shared/Local DB)** |
 
 ---
 
@@ -33,6 +33,7 @@ It bundles Python 3.12, Tkinter, `openpyxl`, `sqlite3`, and `pywin32`, so **the 
 4. On the **Sign In** screen:
    - Use **`Test`** with a **blank password** for default limited access (**7. Deviations** & **8. Comp-OFF Register**), or sign in with an Admin/HR account.
    - Click **App Users...** in the top header to create an **Admin** account, allot per-tab permissions, edit/delete users, or deactivate/reactivate accounts.
+   - Admin users also see **Admin Logs...** in the top header to review and **Download Excel (.xlsx)** audit logs of all created/updated/deleted records with timestamps.
 5. If the PC has Nextcloud synced at `%USERPROFILE%\Nextcloud\HRD (2)\DB`, it connects automatically; otherwise use **3. Rules & Lists** $\rightarrow$ **Set Shared DB Folder...** or **Import DB Backup (.zip)**.
 
 ### Option B: Transferring Data via `.zip` Backup (Recommended in v3.0)
