@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import datetime as dt_mod
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import sys
@@ -278,6 +281,20 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
     )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_email_ym ON email_log (year, month, emp_id)"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS app_users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL UNIQUE,
+            full_name TEXT NOT NULL DEFAULT '',
+            role TEXT NOT NULL DEFAULT 'HR',
+            password_hash TEXT NOT NULL,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
     )
     conn.commit()
     _INITIALIZED_DBS.add(cache_key)
@@ -1299,5 +1316,168 @@ def auto_close_matching_deviations(
             )
         conn.commit()
         return int(cur.rowcount or 0)
+    finally:
+        conn.close()
+
+
+def _hash_password(password: str, salt: str | None = None) -> str:
+    """Return 'salt$pbkdf2_sha256_hex' for an app user password."""
+    s = salt or secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), s.encode("utf-8"), 100_000).hex()
+    return f"{s}${dk}"
+
+
+def _verify_password(password: str, stored_hash: str) -> bool:
+    """Verify a plaintext password against a stored salted PBKDF2 hash."""
+    if "$" not in (stored_hash or ""):
+        return False
+    salt, expected = stored_hash.split("$", 1)
+    cand = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 100_000).hex()
+    return hmac.compare_digest(cand, expected)
+
+
+def has_app_users(db_file: Path | None = None) -> bool:
+    """Return True if at least one user account exists in app_users."""
+    conn = get_connection(db_file)
+    try:
+        row = conn.execute("SELECT 1 FROM app_users LIMIT 1").fetchone()
+        return row is not None
+    finally:
+        conn.close()
+
+
+def create_app_user(
+    username: str,
+    full_name: str,
+    role: str,
+    password: str,
+    is_active: bool = True,
+    db_file: Path | None = None,
+) -> int:
+    """Create a new application user account (Admin, HR, or Viewer)."""
+    uname = (username or "").strip().lower()
+    if not uname or len(uname) < 2:
+        raise ValueError("Username must be at least 2 characters.")
+    if not (password or "") or len(password) < 4:
+        raise ValueError("Password must be at least 4 characters.")
+    rl = (role or "HR").strip()
+    if rl not in ("Admin", "HR", "Viewer"):
+        rl = "HR"
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    pw_h = _hash_password(password)
+    conn = get_connection(db_file)
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO app_users (username, full_name, role, password_hash, is_active, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (uname, (full_name or "").strip(), rl, pw_h, 1 if is_active else 0, now_iso, now_iso),
+        )
+        conn.commit()
+        return int(cur.lastrowid or 0)
+    except sqlite3.IntegrityError as exc:
+        raise ValueError(f"Username '{uname}' already exists.") from exc
+    finally:
+        conn.close()
+
+
+def list_app_users(db_file: Path | None = None) -> list[dict[str, object]]:
+    """Return all application user accounts (without password hashes)."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute(
+            "SELECT id, username, full_name, role, is_active, created_at, updated_at FROM app_users ORDER BY username"
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def authenticate_app_user(
+    username: str,
+    password: str,
+    db_file: Path | None = None,
+) -> dict[str, object] | None:
+    """Authenticate username/password; raises ValueError if account is deactivated, returns None if invalid."""
+    uname = (username or "").strip().lower()
+    if not uname or not (password or ""):
+        return None
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute(
+            "SELECT id, username, full_name, role, password_hash, is_active FROM app_users WHERE username = ?",
+            (uname,),
+        ).fetchone()
+        if not row or not _verify_password(password, str(row["password_hash"])):
+            return None
+        if int(row["is_active"]) == 0:
+            raise ValueError(f"User '{uname}' is deactivated. Contact your Admin.")
+        return {
+            "id": int(row["id"]),
+            "username": str(row["username"]),
+            "full_name": str(row["full_name"]),
+            "role": str(row["role"]),
+            "is_active": int(row["is_active"]),
+        }
+    finally:
+        conn.close()
+
+
+def set_app_user_active(
+    username: str,
+    is_active: bool,
+    db_file: Path | None = None,
+) -> bool:
+    """Activate or deactivate an application user account (prevents deactivating the last active Admin)."""
+    uname = (username or "").strip().lower()
+    if not uname:
+        return False
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    conn = get_connection(db_file)
+    try:
+        if not is_active:
+            row = conn.execute(
+                "SELECT role, is_active FROM app_users WHERE username = ?",
+                (uname,),
+            ).fetchone()
+            if row and row[0] == "Admin" and int(row[1]) == 1:
+                other_admins = conn.execute(
+                    "SELECT COUNT(*) FROM app_users WHERE role = 'Admin' AND is_active = 1 AND username <> ?",
+                    (uname,),
+                ).fetchone()[0]
+                if int(other_admins) == 0:
+                    raise ValueError("Cannot deactivate the last remaining Active Admin account.")
+        cur = conn.execute(
+            "UPDATE app_users SET is_active = ?, updated_at = ? WHERE username = ?",
+            (1 if is_active else 0, now_iso, uname),
+        )
+        conn.commit()
+        return bool(cur.rowcount)
+    finally:
+        conn.close()
+
+
+def reset_app_user_password(
+    username: str,
+    new_password: str,
+    db_file: Path | None = None,
+) -> bool:
+    """Reset an application user's password."""
+    uname = (username or "").strip().lower()
+    if not (new_password or "") or len(new_password) < 4:
+        raise ValueError("New password must be at least 4 characters.")
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    pw_h = _hash_password(new_password)
+    conn = get_connection(db_file)
+    try:
+        cur = conn.execute(
+            "UPDATE app_users SET password_hash = ?, updated_at = ? WHERE username = ?",
+            (pw_h, now_iso, uname),
+        )
+        conn.commit()
+        return bool(cur.rowcount)
     finally:
         conn.close()

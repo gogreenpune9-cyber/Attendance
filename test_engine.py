@@ -1158,6 +1158,35 @@ class TestCompOffRegister(unittest.TestCase):
             self.assertIn("attendance.db", rest)
             self.assertEqual(len(list_sent_emails(2026, 11, db_file=db_restored)), 1)
 
+            # 4. App user creation, authentication, deactivation & password reset
+            from attendance_db import (
+                authenticate_app_user,
+                create_app_user,
+                has_app_users,
+                list_app_users,
+                reset_app_user_password,
+                set_app_user_active,
+            )
+            self.assertFalse(has_app_users(db_file=db_tmp))
+            create_app_user("admin1", "Admin One", "Admin", "pass1234", db_file=db_tmp)
+            create_app_user("hr1", "HR User", "HR", "hrpass12", db_file=db_tmp)
+            self.assertTrue(has_app_users(db_file=db_tmp))
+            self.assertEqual(len(list_app_users(db_file=db_tmp)), 2)
+            self.assertEqual(authenticate_app_user("hr1", "hrpass12", db_file=db_tmp)["role"], "HR")
+            self.assertIsNone(authenticate_app_user("hr1", "wrongpw", db_file=db_tmp))
+
+            # Deactivating hr1 blocks sign-in; last active Admin cannot be deactivated
+            self.assertTrue(set_app_user_active("hr1", False, db_file=db_tmp))
+            with self.assertRaises(ValueError):
+                authenticate_app_user("hr1", "hrpass12", db_file=db_tmp)
+            with self.assertRaises(ValueError):
+                set_app_user_active("admin1", False, db_file=db_tmp)
+
+            # Reactivate + reset password
+            self.assertTrue(set_app_user_active("hr1", True, db_file=db_tmp))
+            reset_app_user_password("hr1", "newpass99", db_file=db_tmp)
+            self.assertEqual(authenticate_app_user("hr1", "newpass99", db_file=db_tmp)["username"], "hr1")
+
 
 if __name__ == "__main__":
     unittest.main()

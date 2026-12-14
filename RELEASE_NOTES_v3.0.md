@@ -17,3 +17,5 @@
   - Export a clean 1-page Excel Attendance & Comp-OFF Statement for any selected employee from **5. Employees & LEFT**.
 - **GitHub Actions CI & In-App Update Check**:
   - Added `.github/workflows/ci.yml` to compile-check and run `test_engine.py` on every push/PR, plus a **Check Updates** button in the top header.
+- **Application User Creation & Deactivation (`App Users...`)**:
+  - Added `app_users` table with salted PBKDF2-HMAC-SHA256 passwords, **Admin / HR / Viewer** roles, login gate (once at least 1 user exists), **Create User**, **Deactivate / Activate User**, **Reset Password**, and last-Admin lockout protection.

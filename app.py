@@ -19,14 +19,18 @@ from version import APP_VERSION
 from attendance_db import (
     add_comp_off,
     add_deviation,
+    authenticate_app_user,
+    create_app_user,
     db_path,
     delete_comp_offs,
     delete_deviations,
     export_db_bundle,
     get_comp_off_summary,
     get_db_dir_setting,
+    has_app_users,
     import_db_bundle,
     is_month_locked,
+    list_app_users,
     list_comp_offs,
     list_deviations,
     list_locked_months,
@@ -34,6 +38,8 @@ from attendance_db import (
     lock_month,
     log_sent_email,
     mark_deviations_complete,
+    reset_app_user_password,
+    set_app_user_active,
     set_db_dir_setting,
     sync_deviations_from_attendance,
     unlock_month,
@@ -193,6 +199,13 @@ class AttendanceApp(tk.Tk):
         self._themed_hdr_labels: list[tuple[tk.Label, str]] = []
         self._kpi_widgets: list[tuple[tk.Frame, tk.Frame, tk.Label, tk.Label]] = []
         self._setup_styles()
+        self.current_user: dict[str, object] | None = None
+        if has_app_users():
+            self.withdraw()
+            if not self._prompt_login_gate():
+                self.destroy()
+                return
+            self.deiconify()
         self._build_ui()
 
     def _cur_theme(self) -> dict[str, str]:
@@ -401,6 +414,12 @@ class AttendanceApp(tk.Tk):
             font=("Segoe UI", 9, "bold"), anchor="w",
         )
         self.stats_lbl.pack(fill="x", pady=(2, 0))
+        if self.current_user:
+            tk.Label(
+                sb_foot,
+                text=f"User: {self.current_user['username']} ({self.current_user['role']})",
+                bg="#1E293B", fg="#93C5FD", font=("Segoe UI", 8, "bold"), anchor="w",
+            ).pack(fill="x", pady=(4, 0))
 
         # Right main area: Top header + KPI Strip + Notebook + Status + Log
         main_area = tk.Frame(shell, bg=th["bg_app"])
@@ -440,6 +459,12 @@ class AttendanceApp(tk.Tk):
             text="Check Updates",
             style="Secondary.TButton",
             command=self._check_for_updates,
+        ).pack(side="right", padx=(0, 4))
+        ttk.Button(
+            header,
+            text="App Users...",
+            style="Secondary.TButton",
+            command=self._open_app_users_dialog,
         ).pack(side="right", padx=(0, 4))
 
         b_hdr = tk.Frame(main_area, bg=th["border"], height=1)
@@ -5611,6 +5636,177 @@ class AttendanceApp(tk.Tk):
                 ))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _prompt_login_gate(self) -> bool:
+        """Show modal login dialog when app_users exist; return True on active login."""
+        result = {"ok": False}
+        dlg = tk.Toplevel(self)
+        dlg.title(f"AttendanceGen v{APP_VERSION} — Sign In")
+        self._setup_modal_dialog(dlg, width=380, height=235)
+        frm = ttk.Frame(dlg, style="Card.TFrame", padding=16)
+        frm.pack(fill="both", expand=True)
+        frm.columnconfigure(1, weight=1)
+
+        u_var = tk.StringVar()
+        p_var = tk.StringVar()
+        ttk.Label(frm, text="Sign in to AttendanceGen", style="Card.TLabel", font=("Segoe UI", 11, "bold")).grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 10),
+        )
+        ttk.Label(frm, text="Username:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
+        u_ent = ttk.Entry(frm, textvariable=u_var)
+        u_ent.grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=4)
+        ttk.Label(frm, text="Password:", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=4)
+        p_ent = ttk.Entry(frm, textvariable=p_var, show="*")
+        p_ent.grid(row=2, column=1, sticky="ew", padx=(8, 0), pady=4)
+        err_lbl = ttk.Label(frm, text="", style="Muted.TLabel", foreground="#DC2626")
+        err_lbl.grid(row=3, column=0, columnspan=2, sticky="w", pady=(4, 6))
+
+        def _try_login(_e=None) -> None:
+            try:
+                user = authenticate_app_user(u_var.get(), p_var.get())
+            except ValueError as exc:
+                err_lbl.configure(text=str(exc))
+                return
+            if not user:
+                err_lbl.configure(text="Invalid username or password.")
+                return
+            self.current_user = user
+            result["ok"] = True
+            dlg.destroy()
+
+        btns = ttk.Frame(frm, style="Card.TFrame")
+        btns.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        ttk.Button(btns, text="Exit", style="Secondary.TButton", command=dlg.destroy).pack(side="left")
+        ttk.Button(btns, text="Sign In", style="Primary.TButton", command=_try_login).pack(side="right")
+        p_ent.bind("<Return>", _try_login)
+        u_ent.focus_set()
+        self.wait_window(dlg)
+        return result["ok"]
+
+    def _open_app_users_dialog(self) -> None:
+        if self.current_user and str(self.current_user.get("role", "")) != "Admin":
+            messagebox.showinfo(
+                "Admin Only",
+                f"Signed in as '{self.current_user['username']}' ({self.current_user['role']}).\n"
+                "Only an Admin user can create or deactivate application users.",
+            )
+            return
+
+        dlg = tk.Toplevel(self)
+        dlg.title("Application Users — Create & Deactivate")
+        self._setup_modal_dialog(dlg, width=760, height=480)
+        frm = ttk.Frame(dlg, style="Card.TFrame", padding=14)
+        frm.pack(fill="both", expand=True)
+
+        add_f = ttk.LabelFrame(frm, text=" Create New App User ", padding=8)
+        add_f.pack(fill="x", pady=(0, 8))
+        add_f.columnconfigure(1, weight=1)
+        add_f.columnconfigure(3, weight=1)
+        u_var = tk.StringVar()
+        n_var = tk.StringVar()
+        r_var = tk.StringVar(value="Admin" if not has_app_users() else "HR")
+        pw_var = tk.StringVar()
+
+        ttk.Label(add_f, text="Username:", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=3)
+        ttk.Entry(add_f, textvariable=u_var, width=16).grid(row=0, column=1, sticky="ew", padx=6, pady=3)
+        ttk.Label(add_f, text="Full Name:", style="Card.TLabel").grid(row=0, column=2, sticky="w", pady=3)
+        ttk.Entry(add_f, textvariable=n_var, width=22).grid(row=0, column=3, sticky="ew", padx=6, pady=3)
+
+        ttk.Label(add_f, text="Role:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=3)
+        ttk.Combobox(add_f, textvariable=r_var, values=["Admin", "HR", "Viewer"], state="readonly", width=12).grid(
+            row=1, column=1, sticky="w", padx=6, pady=3,
+        )
+        ttk.Label(add_f, text="Password:", style="Card.TLabel").grid(row=1, column=2, sticky="w", pady=3)
+        ttk.Entry(add_f, textvariable=pw_var, show="*", width=22).grid(row=1, column=3, sticky="ew", padx=6, pady=3)
+
+        tf = ttk.Frame(frm, style="Card.TFrame")
+        tf.pack(fill="both", expand=True, pady=4)
+        tf.rowconfigure(0, weight=1)
+        tf.columnconfigure(0, weight=1)
+        tr = ttk.Treeview(tf, columns=("user", "name", "role", "status", "updated"), show="headings", style="Modern.Treeview", selectmode="browse")
+        for col, ttl, w in (
+            ("user", "Username", 130), ("name", "Full Name", 180), ("role", "Role", 90),
+            ("status", "Status", 110), ("updated", "Updated", 150),
+        ):
+            tr.heading(col, text=ttl)
+            tr.column(col, width=w, minwidth=w, anchor="w", stretch=False)
+        tr.tag_configure("active_u", background="#ECFDF5", foreground="#065F46")
+        tr.tag_configure("inactive_u", background="#FEF2F2", foreground="#991B1B")
+        vsb = ttk.Scrollbar(tf, orient="vertical", command=tr.yview)
+        hsb = ttk.Scrollbar(tf, orient="horizontal", command=tr.xview)
+        tr.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        tr.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        hsb.grid(row=1, column=0, sticky="ew")
+
+        def _reload() -> None:
+            for i in tr.get_children():
+                tr.delete(i)
+            for u in list_app_users():
+                act = int(u["is_active"]) == 1
+                tr.insert(
+                    "", "end", iid=str(u["username"]),
+                    values=(u["username"], u["full_name"], u["role"], "Active" if act else "Deactivated", u["updated_at"]),
+                    tags=("active_u" if act else "inactive_u",),
+                )
+            self._autofit_tree_columns(tr)
+
+        def _create() -> None:
+            try:
+                create_app_user(u_var.get(), n_var.get(), r_var.get(), pw_var.get())
+                u_var.set("")
+                n_var.set("")
+                pw_var.set("")
+                _reload()
+            except ValueError as exc:
+                messagebox.showwarning("Create User", str(exc), parent=dlg)
+
+        def _set_active(flag: bool) -> None:
+            sel = tr.selection()
+            if not sel:
+                messagebox.showwarning("Select User", "Select a user row first.", parent=dlg)
+                return
+            uname = sel[0]
+            try:
+                set_app_user_active(uname, flag)
+                _reload()
+            except ValueError as exc:
+                messagebox.showwarning("Action Blocked", str(exc), parent=dlg)
+
+        def _reset_pw() -> None:
+            sel = tr.selection()
+            if not sel:
+                messagebox.showwarning("Select User", "Select a user row first.", parent=dlg)
+                return
+            uname = sel[0]
+            pw_dlg = tk.Toplevel(dlg)
+            pw_dlg.title(f"Reset Password — {uname}")
+            self._setup_modal_dialog(pw_dlg, width=320, height=140)
+            pf = ttk.Frame(pw_dlg, style="Card.TFrame", padding=12)
+            pf.pack(fill="both", expand=True)
+            npw = tk.StringVar()
+            ttk.Label(pf, text="New Password (min 4 chars):", style="Card.TLabel").pack(anchor="w")
+            ttk.Entry(pf, textvariable=npw, show="*").pack(fill="x", pady=6)
+
+            def _save_pw() -> None:
+                try:
+                    reset_app_user_password(uname, npw.get())
+                    pw_dlg.destroy()
+                    _reload()
+                    messagebox.showinfo("Password Updated", f"Password reset for '{uname}'.", parent=dlg)
+                except ValueError as exc:
+                    messagebox.showwarning("Invalid Password", str(exc), parent=pw_dlg)
+
+            ttk.Button(pf, text="Save Password", style="Primary.TButton", command=_save_pw).pack(anchor="e")
+
+        ttk.Button(add_f, text="+ Create User", style="Primary.TButton", command=_create).grid(row=1, column=4, padx=(6, 0), pady=3)
+        btns = ttk.Frame(frm, style="Card.TFrame")
+        btns.pack(fill="x", pady=(6, 0))
+        ttk.Button(btns, text="Deactivate User", style="Danger.TButton", command=lambda: _set_active(False)).pack(side="left", padx=(0, 6))
+        ttk.Button(btns, text="Activate User", style="Primary.TButton", command=lambda: _set_active(True)).pack(side="left", padx=(0, 6))
+        ttk.Button(btns, text="Reset Password...", style="Secondary.TButton", command=_reset_pw).pack(side="left")
+        ttk.Button(btns, text="Close", style="Secondary.TButton", command=dlg.destroy).pack(side="right")
+        _reload()
 
 
 def main() -> None:
