@@ -309,6 +309,23 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
             """,
             (now_u, now_u),
         )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS admin_audit_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            logged_at TEXT NOT NULL,
+            actor_username TEXT NOT NULL DEFAULT '',
+            actor_role TEXT NOT NULL DEFAULT '',
+            action TEXT NOT NULL,
+            entity_type TEXT NOT NULL,
+            target_record TEXT NOT NULL DEFAULT '',
+            details TEXT NOT NULL DEFAULT ''
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_admin_log_dt ON admin_audit_log (logged_at DESC, action)"
+    )
     conn.commit()
     _INITIALIZED_DBS.add(cache_key)
     return conn
@@ -1625,5 +1642,65 @@ def reset_app_user_password(
         )
         conn.commit()
         return bool(cur.rowcount)
+    finally:
+        conn.close()
+
+
+def log_admin_action(
+    actor_username: str,
+    actor_role: str,
+    action: str,
+    entity_type: str,
+    target_record: str = "",
+    details: str = "",
+    db_file: Path | None = None,
+) -> int:
+    """Record an administrative create/update/delete/status change with timestamp."""
+    now_iso = dt_mod.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_connection(db_file)
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO admin_audit_log (
+                logged_at, actor_username, actor_role, action, entity_type, target_record, details
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                now_iso,
+                (actor_username or os.environ.get("USERNAME", "Admin")).strip(),
+                (actor_role or "Admin").strip(),
+                (action or "UPDATED").strip().upper(),
+                (entity_type or "").strip(),
+                (target_record or "").strip(),
+                (details or "").strip(),
+            ),
+        )
+        conn.commit()
+        return int(cur.lastrowid or 0)
+    finally:
+        conn.close()
+
+
+def list_admin_audit_logs(
+    action_filter: str = "ALL",
+    limit: int = 1000,
+    db_file: Path | None = None,
+) -> list[dict[str, object]]:
+    """Return admin audit log entries newest-first, optionally filtered by action."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        af = (action_filter or "ALL").strip().upper()
+        if af != "ALL":
+            rows = conn.execute(
+                "SELECT * FROM admin_audit_log WHERE action = ? ORDER BY id DESC LIMIT ?",
+                (af, int(limit)),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM admin_audit_log ORDER BY id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        return [dict(r) for r in rows]
     finally:
         conn.close()

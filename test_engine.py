@@ -1205,6 +1205,23 @@ class TestCompOffRegister(unittest.TestCase):
             self.assertTrue(delete_app_user("hr1", db_file=db_tmp))
             self.assertIsNone(authenticate_app_user("hr1", "newpass99", db_file=db_tmp))
 
+            # 5. Admin audit logs & Excel export
+            from attendance_db import list_admin_audit_logs, log_admin_action
+            from attendance_engine import export_admin_audit_logs_excel
+
+            log_admin_action("admin1", "Admin", "CREATED", "App User", "hr1", "Created HR user", db_file=db_tmp)
+            log_admin_action("admin1", "Admin", "DELETED", "App User", "hr1", "Deleted HR user", db_file=db_tmp)
+            all_logs = list_admin_audit_logs(db_file=db_tmp)
+            self.assertEqual(len(all_logs), 2)
+            del_logs = list_admin_audit_logs(action_filter="DELETED", db_file=db_tmp)
+            self.assertEqual(len(del_logs), 1)
+            log_xl = tdir / "Admin_Audit_Log.xlsx"
+            export_admin_audit_logs_excel(str(log_xl), db_file=db_tmp)
+            self.assertTrue(log_xl.exists())
+            wb_log = openpyxl.load_workbook(log_xl, data_only=True)
+            self.assertEqual(wb_log.active.max_row, 3)
+            wb_log.close()
+
 
 if __name__ == "__main__":
     unittest.main()

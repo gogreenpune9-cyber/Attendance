@@ -34,12 +34,14 @@ from attendance_db import (
     has_app_users,
     import_db_bundle,
     is_month_locked,
+    list_admin_audit_logs,
     list_app_users,
     list_comp_offs,
     list_deviations,
     list_locked_months,
     list_sent_emails,
     lock_month,
+    log_admin_action,
     log_sent_email,
     mark_deviations_complete,
     parse_permissions_str,
@@ -60,6 +62,7 @@ from attendance_engine import (
     auto_utilise_comp_offs,
     download_bulk_employee_template,
     download_bulk_leave_template,
+    export_admin_audit_logs_excel,
     export_comp_off_report,
     export_employee_statement,
     export_master_and_left,
@@ -474,6 +477,13 @@ class AttendanceApp(tk.Tk):
             style="Secondary.TButton",
             command=self._open_app_users_dialog,
         ).pack(side="right", padx=(0, 4))
+        if not self.current_user or str(self.current_user.get("role", "")) == "Admin":
+            ttk.Button(
+                header,
+                text="Admin Logs...",
+                style="Secondary.TButton",
+                command=self._open_admin_logs_dialog,
+            ).pack(side="right", padx=(0, 4))
 
         b_hdr = tk.Frame(main_area, bg=th["border"], height=1)
         b_hdr.pack(fill="x")
@@ -2516,6 +2526,7 @@ class AttendanceApp(tk.Tk):
         self.policy.half_day_mins = hd
         self.policy.wo_ph_full_day_mins = woph
         save_config(self.policy)
+        self._audit("UPDATED", "Policy Rules", "Global Policy", f"IN={hm(a)}, Cut-off={hm(b)}, Grace={g}, FD={hm(fd)}")
         self._log(f"Saved policy: IN={hm(a)}, Cut-off={hm(b)}, Grace={g}, FD={hm(fd)}, EG<{hm(eg)}, HD<{hm(hd)}")
         messagebox.showinfo("Saved", "Late-mark & working-hour rules saved.")
 
@@ -3512,6 +3523,7 @@ class AttendanceApp(tk.Tk):
         try:
             res = mark_employees_left(items, self.policy, sheet_path=sheet, log_cb=self._log)
             save_config(self.policy)
+            self._audit("UPDATED", "Employee LEFT", f"{len(items)} emp(s)", ", ".join(f"{e[0]}" for e in items[:10]))
             self.mst_checked_ids.clear()
             self._refresh_master_tree()
             self.stats_lbl.configure(text=self._stats_text())
@@ -5568,14 +5580,18 @@ class AttendanceApp(tk.Tk):
 
         def _lock() -> None:
             try:
-                lock_month(int(yr_v.get()), int(mo_v.get()), note=note_v.get())
+                yr_i, mo_i = int(yr_v.get()), int(mo_v.get())
+                lock_month(yr_i, mo_i, note=note_v.get())
+                self._audit("LOCKED", "Month Lock", f"{mo_i:02d}/{yr_i}", note_v.get())
                 _reload()
             except ValueError:
                 messagebox.showwarning("Invalid", "Enter valid Month & Year.", parent=dlg)
 
         def _unlock() -> None:
             try:
-                unlock_month(int(yr_v.get()), int(mo_v.get()))
+                yr_i, mo_i = int(yr_v.get()), int(mo_v.get())
+                if unlock_month(yr_i, mo_i):
+                    self._audit("UNLOCKED", "Month Lock", f"{mo_i:02d}/{yr_i}", "")
                 _reload()
             except ValueError:
                 messagebox.showwarning("Invalid", "Enter valid Month & Year.", parent=dlg)
@@ -5842,7 +5858,11 @@ class AttendanceApp(tk.Tk):
 
         def _create() -> None:
             try:
-                create_app_user(u_var.get(), n_var.get(), r_var.get(), pw_var.get(), permissions=_chosen_perms())
+                uname_c = u_var.get().strip().lower()
+                role_c = r_var.get()
+                perms_c = _chosen_perms()
+                create_app_user(uname_c, n_var.get(), role_c, pw_var.get(), permissions=perms_c)
+                self._audit("CREATED", "App User", uname_c, f"Role={role_c}; Perms={','.join(perms_c)}")
                 u_var.set("")
                 n_var.set("")
                 pw_var.set("")
@@ -5857,9 +5877,11 @@ class AttendanceApp(tk.Tk):
                 messagebox.showwarning("Select User", "Select a user row to edit.", parent=dlg)
                 return
             try:
-                if not update_app_user(uname, n_var.get(), r_var.get(), permissions=_chosen_perms()):
+                perms_e = _chosen_perms()
+                if not update_app_user(uname, n_var.get(), r_var.get(), permissions=perms_e):
                     messagebox.showwarning("Not Found", f"User '{uname}' not found.", parent=dlg)
                     return
+                self._audit("UPDATED", "App User", uname, f"Name={n_var.get().strip()}; Role={r_var.get()}; Perms={','.join(perms_e)}")
                 _reload()
                 messagebox.showinfo("Updated", f"Updated '{uname}' (re-login to apply permission changes).", parent=dlg)
             except ValueError as exc:
@@ -5875,6 +5897,7 @@ class AttendanceApp(tk.Tk):
                 return
             try:
                 delete_app_user(uname)
+                self._audit("DELETED", "App User", uname, "Permanently deleted")
                 u_var.set("")
                 n_var.set("")
                 _reload()
@@ -5889,6 +5912,7 @@ class AttendanceApp(tk.Tk):
             uname = sel[0]
             try:
                 set_app_user_active(uname, flag)
+                self._audit("ACTIVATED" if flag else "DEACTIVATED", "App User", uname, f"Active={flag}")
                 _reload()
             except ValueError as exc:
                 messagebox.showwarning("Action Blocked", str(exc), parent=dlg)
@@ -5911,6 +5935,7 @@ class AttendanceApp(tk.Tk):
             def _save_pw() -> None:
                 try:
                     reset_app_user_password(uname, npw.get())
+                    self._audit("PASSWORD_RESET", "App User", uname, "Password changed")
                     pw_dlg.destroy()
                     _reload()
                     messagebox.showinfo("Password Updated", f"Password reset for '{uname}'.", parent=dlg)
@@ -5931,6 +5956,88 @@ class AttendanceApp(tk.Tk):
         ttk.Button(btns, text="Delete User", style="Danger.TButton", command=_delete).pack(side="left", padx=(0, 6))
         ttk.Button(btns, text="Reset Password...", style="Secondary.TButton", command=_reset_pw).pack(side="left")
         ttk.Button(btns, text="Close", style="Secondary.TButton", command=dlg.destroy).pack(side="right")
+        _reload()
+
+    def _audit(self, action: str, entity_type: str, target_record: str = "", details: str = "") -> None:
+        try:
+            uname = str(self.current_user["username"]) if self.current_user else os.environ.get("USERNAME", "Admin")
+            urole = str(self.current_user["role"]) if self.current_user else "Admin"
+            log_admin_action(uname, urole, action, entity_type, target_record, details)
+        except Exception:
+            pass
+
+    def _open_admin_logs_dialog(self) -> None:
+        if self.current_user and str(self.current_user.get("role", "")) != "Admin":
+            messagebox.showinfo("Admin Only", "Only Admin users can view and export Admin Audit Logs.")
+            return
+
+        dlg = tk.Toplevel(self)
+        dlg.title("Admin Audit Logs (Created / Updated / Deleted)")
+        self._setup_modal_dialog(dlg, width=920, height=500)
+        frm = ttk.Frame(dlg, style="Card.TFrame", padding=12)
+        frm.pack(fill="both", expand=True)
+
+        top = ttk.Frame(frm, style="Card.TFrame")
+        top.pack(fill="x", pady=(0, 8))
+        flt_var = tk.StringVar(value="ALL")
+        ttk.Label(top, text="Action Filter:", style="Card.TLabel").pack(side="left", padx=(0, 6))
+        cb = ttk.Combobox(
+            top, textvariable=flt_var,
+            values=["ALL", "CREATED", "UPDATED", "DELETED", "DEACTIVATED", "ACTIVATED", "PASSWORD_RESET", "LOCKED", "UNLOCKED"],
+            state="readonly", width=16,
+        )
+        cb.pack(side="left")
+
+        tf = ttk.Frame(frm, style="Card.TFrame")
+        tf.pack(fill="both", expand=True, pady=4)
+        tf.rowconfigure(0, weight=1)
+        tf.columnconfigure(0, weight=1)
+        cols = ("dt", "user", "role", "action", "entity", "target", "details")
+        tr = ttk.Treeview(tf, columns=cols, show="headings", style="Modern.Treeview", selectmode="browse")
+        for col, ttl, w in (
+            ("dt", "Date & Time", 145), ("user", "Admin User", 110), ("role", "Role", 75),
+            ("action", "Action", 115), ("entity", "Record Type", 110), ("target", "Target Record", 150),
+            ("details", "Change Details", 260),
+        ):
+            tr.heading(col, text=ttl)
+            tr.column(col, width=w, minwidth=w, anchor="w", stretch=False)
+        vsb = ttk.Scrollbar(tf, orient="vertical", command=tr.yview)
+        hsb = ttk.Scrollbar(tf, orient="horizontal", command=tr.xview)
+        tr.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        tr.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        hsb.grid(row=1, column=0, sticky="ew")
+
+        def _reload(_e=None) -> None:
+            for i in tr.get_children():
+                tr.delete(i)
+            for r in list_admin_audit_logs(action_filter=flt_var.get(), limit=1000):
+                tr.insert(
+                    "", "end",
+                    values=(r["logged_at"], r["actor_username"], r["actor_role"], r["action"], r["entity_type"], r["target_record"], r["details"]),
+                )
+            self._autofit_tree_columns(tr, max_col_width=420)
+
+        cb.bind("<<ComboboxSelected>>", _reload)
+
+        def _export_xl() -> None:
+            out_p = filedialog.asksaveasfilename(
+                parent=dlg,
+                title="Download Admin Audit Logs (.xlsx)",
+                initialfile=f"Admin_Audit_Log_{dt_mod.date.today().isoformat()}.xlsx",
+                defaultextension=".xlsx",
+                filetypes=[("Excel Workbook", "*.xlsx")],
+            )
+            if not out_p:
+                return
+            try:
+                saved = export_admin_audit_logs_excel(out_p, action_filter=flt_var.get())
+                messagebox.showinfo("Exported", f"Saved Admin Audit Logs to:\n{saved}", parent=dlg)
+            except Exception as exc:
+                messagebox.showerror("Export Error", str(exc), parent=dlg)
+
+        ttk.Button(top, text="Refresh", style="Secondary.TButton", command=_reload).pack(side="left", padx=(8, 0))
+        ttk.Button(top, text="Download Excel (.xlsx)", style="Primary.TButton", command=_export_xl).pack(side="right")
         _reload()
 
 

@@ -30,6 +30,7 @@ from attendance_db import (
     consume_comp_off_row,
     get_comp_off_summary,
     is_month_locked,
+    list_admin_audit_logs,
     list_available_months,
     list_comp_offs,
     load_master_extra_from_db,
@@ -4402,3 +4403,62 @@ def fetch_efsr_from_portal(
             errors.append(f"{key}: {exc}")
 
     return {"downloaded": downloaded, "errors": errors, "dest_dir": str(out_dir)}
+
+
+def export_admin_audit_logs_excel(
+    out_path: str,
+    action_filter: str = "ALL",
+    limit: int = 5000,
+    db_file: Path | None = None,
+) -> Path:
+    """Export Admin Audit Logs (date/time, user, action, record type, target, details) to .xlsx."""
+    rows = list_admin_audit_logs(action_filter=action_filter, limit=limit, db_file=db_file)
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Admin_Audit_Log"
+
+    hdr_fill = PatternFill("solid", fgColor="1E293B")
+    hdr_font = Font(bold=True, color="FFFFFF", size=10)
+    alt_fill = PatternFill("solid", fgColor="F8FAFC")
+    thin = Side(style="thin", color="CBD5E1")
+    bdr = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    headers = ["Log ID", "Date & Time", "Admin User", "Role", "Action", "Record Type", "Target Record", "Change Details"]
+    ws.append(headers)
+    for ci in range(1, len(headers) + 1):
+        c = ws.cell(row=1, column=ci)
+        c.fill = hdr_fill
+        c.font = hdr_font
+        c.alignment = Alignment(horizontal="center" if ci in (1, 2, 4, 5) else "left", vertical="center")
+        c.border = bdr
+    ws.row_dimensions[1].height = 24
+
+    for idx_r, r in enumerate(rows, start=2):
+        vals = [
+            int(r["id"]),
+            str(r["logged_at"]),
+            str(r["actor_username"]),
+            str(r["actor_role"]),
+            str(r["action"]),
+            str(r["entity_type"]),
+            str(r["target_record"]),
+            str(r["details"]),
+        ]
+        ws.append(vals)
+        for ci in range(1, len(headers) + 1):
+            c = ws.cell(row=idx_r, column=ci)
+            c.border = bdr
+            if idx_r % 2 == 1:
+                c.fill = alt_fill
+            if ci in (1, 2, 4, 5):
+                c.alignment = Alignment(horizontal="center")
+
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = f"A1:H{max(1, ws.max_row)}"
+    for ci, w in enumerate([10, 20, 16, 12, 16, 18, 26, 54], start=1):
+        ws.column_dimensions[get_column_letter(ci)].width = w
+
+    out_p = Path(out_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(out_p)
+    return out_p
