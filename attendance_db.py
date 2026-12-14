@@ -30,10 +30,10 @@ def _db_pointer_file() -> Path:
 
 
 def get_db_dir_setting() -> Path:
-    """Return the active DB directory: db_location.json override, Nextcloud shared DB dir if present, else local."""
+    """Return the active DB directory: db_location.json override, current user's Nextcloud DB if accessible, else local."""
     ptr = _db_pointer_file()
-    if ptr.exists():
-        try:
+    try:
+        if ptr.exists():
             data = json.loads(ptr.read_text(encoding="utf-8"))
             mode = str(data.get("mode", "")).strip().lower()
             custom_dir = str(data.get("db_dir", "")).strip()
@@ -41,10 +41,15 @@ def get_db_dir_setting() -> Path:
                 return _local_app_dir()
             if custom_dir:
                 return Path(custom_dir)
-        except Exception:
-            pass
-    if DEFAULT_SHARED_DB_DIR.parent.exists():
-        return DEFAULT_SHARED_DB_DIR
+    except Exception:
+        pass
+    candidates = [Path.home() / "Nextcloud" / "HRD (2)" / "DB", DEFAULT_SHARED_DB_DIR]
+    for cand in candidates:
+        try:
+            if cand.parent.exists() and os.access(cand if cand.exists() else cand.parent, os.W_OK):
+                return cand
+        except OSError:
+            continue
     return _local_app_dir()
 
 
