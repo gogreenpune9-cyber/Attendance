@@ -1222,6 +1222,12 @@ class TestCompOffRegister(unittest.TestCase):
             self.assertEqual(wb_log.active.max_row, 3)
             wb_log.close()
 
+            # 6. Review records reader for in-app review/edit window
+            from attendance_engine import read_register_records_for_review
+            rev = read_register_records_for_review(str(out_p), day_from=1, day_to=3, target_emp_ids=["1062"])
+            self.assertGreaterEqual(len(rev["rows"]), 1)
+            self.assertTrue(all(r["emp_id"] == "1062" for r in rev["rows"]))
+
 
 if __name__ == "__main__":
     unittest.main()

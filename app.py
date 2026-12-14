@@ -88,6 +88,7 @@ from attendance_engine import (
     process_bulk_employee_file,
     process_bulk_leave_file,
     query_db_for_emails,
+    read_register_records_for_review,
     restore_master_extra_from_db,
     rollback_finalised_backup,
     run_preflight_check,
@@ -1137,6 +1138,10 @@ class AttendanceApp(tk.Tk):
             btn_frm, text="Payroll Summary (.xlsx)", style="Secondary.TButton",
             command=lambda: self._open_payroll_summary_dialog(self.gen_out_var),
         ).pack(side="left", padx=(8, 0))
+        ttk.Button(
+            btn_frm, text="Review Records...", style="Secondary.TButton",
+            command=lambda: self._open_review_records_dialog(self.gen_out_var.get().strip(), title_prefix="Generated Records"),
+        ).pack(side="left", padx=(8, 0))
 
     def _on_gen_att_pick(self, path: str) -> None:
         if not self.gen_out_var.get() and path:
@@ -1352,7 +1357,8 @@ class AttendanceApp(tk.Tk):
                 self.after(0, lambda: self.open_file_btn.configure(state="normal"))
                 self.after(0, lambda: self.open_dir_btn.configure(state="normal"))
                 self.after(0, lambda: self._sync_last_session(form_j=src, finalised=str(res["out_path"]), efsr_map=self.efsr_vars))
-                self.after(0, lambda: messagebox.showinfo("Success", msg))
+                out_saved = str(res["out_path"])
+                self.after(0, lambda m=msg, p=out_saved: (messagebox.showinfo("Success", m), self._open_review_records_dialog(p, title_prefix="Generated Records")))
             except Exception as exc:
                 self._log(f"ERROR: {exc}")
                 err_msg = self._friendly_error(exc)
@@ -1526,6 +1532,16 @@ class AttendanceApp(tk.Tk):
         ttk.Button(
             btn_frm, text="Lock / Unlock Month...", style="Secondary.TButton",
             command=lambda: self._open_month_lock_dialog(self.upd_mo_var.get(), self.upd_yr_var.get()),
+        ).pack(side="left", padx=(8, 0))
+        ttk.Button(
+            btn_frm, text="Review Records...", style="Secondary.TButton",
+            command=lambda: self._open_review_records_dialog(
+                self.upd_fin_var.get().strip(),
+                day_from=int(self.upd_lo_var.get() or 1),
+                day_to=int(self.upd_hi_var.get() or 31),
+                target_emp_ids=sorted(self.upd_checked_ids) if self.upd_checked_ids else None,
+                title_prefix="Updated Records",
+            ),
         ).pack(side="left", padx=(8, 0))
 
     def _pick_upd_src(self) -> None:
@@ -1708,7 +1724,10 @@ class AttendanceApp(tk.Tk):
                     form_j=src, finalised=fin, efsr_map=self.upd_efsr_vars,
                     month=str(mo), year=str(yr),
                 ))
-                self.after(0, lambda: messagebox.showinfo("Update Complete", msg))
+                self.after(0, lambda m=msg, p=fin, d1=lo, d2=hi, tids=target_ids: (
+                    messagebox.showinfo("Update Complete", m),
+                    self._open_review_records_dialog(p, day_from=d1, day_to=d2, target_emp_ids=tids, title_prefix="Updated Records"),
+                ))
             except Exception as exc:
                 self._log(f"ERROR: {exc}")
                 err_msg = self._friendly_error(exc)
@@ -6039,6 +6058,148 @@ class AttendanceApp(tk.Tk):
         ttk.Button(top, text="Refresh", style="Secondary.TButton", command=_reload).pack(side="left", padx=(8, 0))
         ttk.Button(top, text="Download Excel (.xlsx)", style="Primary.TButton", command=_export_xl).pack(side="right")
         _reload()
+
+    def _open_review_records_dialog(
+        self,
+        register_path: str,
+        day_from: int = 1,
+        day_to: int = 31,
+        target_emp_ids: list[str] | set[str] | None = None,
+        title_prefix: str = "Generated / Updated Records",
+    ) -> None:
+        if not register_path or not os.path.exists(register_path):
+            messagebox.showwarning("Missing File", "Select or generate a valid Excel register file first.")
+            return
+        try:
+            data = read_register_records_for_review(
+                register_path, day_from=day_from, day_to=day_to, target_emp_ids=target_emp_ids,
+            )
+        except Exception as exc:
+            messagebox.showerror("Review Error", self._friendly_error(exc))
+            return
+
+        dlg = tk.Toplevel(self)
+        dlg.title(f"{title_prefix} — {Path(register_path).name}")
+        self._setup_modal_dialog(dlg, width=960, height=580)
+        frm = ttk.Frame(dlg, style="Card.TFrame", padding=12)
+        frm.pack(fill="both", expand=True)
+
+        top = ttk.Frame(frm, style="Card.TFrame")
+        top.pack(fill="x", pady=(0, 6))
+        sh_var = tk.StringVar(value="ALL")
+        st_var = tk.StringVar(value="ALL")
+        q_var = tk.StringVar()
+        ttk.Label(top, text="Sheet:", style="Card.TLabel").pack(side="left")
+        sh_cb = ttk.Combobox(top, textvariable=sh_var, values=["ALL", *data["sheets"]], state="readonly", width=11)
+        sh_cb.pack(side="left", padx=(4, 8))
+        ttk.Label(top, text="Status:", style="Card.TLabel").pack(side="left")
+        st_cb = ttk.Combobox(top, textvariable=st_var, values=["ALL", *ALL_STATUS_CODES], state="readonly", width=8)
+        st_cb.pack(side="left", padx=(4, 8))
+        ttk.Label(top, text="Search:", style="Card.TLabel").pack(side="left")
+        ttk.Entry(top, textvariable=q_var, width=22).pack(side="left", padx=(4, 8))
+        cnt_lbl = ttk.Label(top, text="", style="Muted.TLabel")
+        cnt_lbl.pack(side="left")
+        ttk.Button(top, text="Open Excel", style="Secondary.TButton", command=lambda: self._open_path(register_path)).pack(side="right")
+
+        tf = ttk.Frame(frm, style="Card.TFrame")
+        tf.pack(fill="both", expand=True, pady=4)
+        tf.rowconfigure(0, weight=1)
+        tf.columnconfigure(0, weight=1)
+        cols = ("sheet", "id", "name", "comp", "date", "status", "comment")
+        tr = ttk.Treeview(tf, columns=cols, show="headings", style="Modern.Treeview", selectmode="extended")
+        for col, ttl, w in (
+            ("sheet", "Sheet", 80), ("id", "Emp ID", 75), ("name", "Name", 170),
+            ("comp", "Company", 75), ("date", "Date", 95), ("status", "Status", 75), ("comment", "Comment", 320),
+        ):
+            tr.heading(col, text=ttl)
+            tr.column(col, width=w, minwidth=w, anchor="w", stretch=False)
+        vsb = ttk.Scrollbar(tf, orient="vertical", command=tr.yview)
+        hsb = ttk.Scrollbar(tf, orient="horizontal", command=tr.xview)
+        tr.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        tr.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        hsb.grid(row=1, column=0, sticky="ew")
+
+        rec_map: dict[str, dict[str, object]] = {}
+
+        def _populate(_e=None) -> None:
+            for i in tr.get_children():
+                tr.delete(i)
+            rec_map.clear()
+            sh_f = sh_var.get()
+            st_f = st_var.get()
+            terms = q_var.get().strip().lower().split()
+            shown = 0
+            for idx_r, r in enumerate(data["rows"]):
+                if sh_f != "ALL" and r["sheet"] != sh_f:
+                    continue
+                if st_f != "ALL" and r["status"] != st_f:
+                    continue
+                hay = f"{r['emp_id']} {r['name']} {r['company']} {r['date']} {r['status']} {r['comment']}".lower()
+                if terms and not all(t in hay for t in terms):
+                    continue
+                iid = str(idx_r)
+                rec_map[iid] = r
+                tr.insert("", "end", iid=iid, values=(r["sheet"], r["emp_id"], r["name"], r["company"], r["date"], r["status"], r["comment"]))
+                shown += 1
+            cnt_lbl.configure(text=f"Showing {shown} record(s)")
+            self._autofit_tree_columns(tr, max_col_width=400)
+
+        sh_cb.bind("<<ComboboxSelected>>", _populate)
+        st_cb.bind("<<ComboboxSelected>>", _populate)
+        q_var.trace_add("write", lambda *_: _populate())
+
+        edit_f = ttk.LabelFrame(frm, text=" Change Selected Record(s) Status ", padding=8)
+        edit_f.pack(fill="x", pady=(6, 0))
+        new_st_var = tk.StringVar(value="P")
+        new_cmt_var = tk.StringVar()
+        ttk.Label(edit_f, text="New Status:", style="Card.TLabel").pack(side="left")
+        ttk.Combobox(edit_f, textvariable=new_st_var, values=ALL_STATUS_CODES, state="readonly", width=10).pack(side="left", padx=(6, 12))
+        ttk.Label(edit_f, text="Comment:", style="Card.TLabel").pack(side="left")
+        ttk.Entry(edit_f, textvariable=new_cmt_var, width=42).pack(side="left", fill="x", expand=True, padx=(6, 10))
+
+        def _on_sel(_e=None) -> None:
+            sel = tr.selection()
+            if len(sel) == 1 and sel[0] in rec_map:
+                r = rec_map[sel[0]]
+                new_st_var.set(str(r["status"]))
+                new_cmt_var.set(str(r["comment"]))
+
+        tr.bind("<<TreeviewSelect>>", _on_sel)
+
+        def _apply_change() -> None:
+            nonlocal data
+            sel = tr.selection()
+            if not sel:
+                messagebox.showwarning("No Selection", "Select one or more rows in the table to change status.", parent=dlg)
+                return
+            new_st = new_st_var.get().strip().upper()
+            cmt = new_cmt_var.get().strip()
+            grouped: dict[tuple[int, int, int], list[tuple[str, int]]] = {}
+            summary_items: list[str] = []
+            for iid in sel:
+                r = rec_map.get(iid)
+                if not r:
+                    continue
+                grouped.setdefault((int(r["month"]), int(r["year"]), int(r["day"])), []).append((str(r["sheet"]), int(r["row"])))
+                summary_items.append(f"{r['emp_id']} {r['date']}: {r['status']}->{new_st}")
+            try:
+                for (mo_g, yr_g, d_g), emp_items in grouped.items():
+                    apply_leave_or_override(
+                        register_path, emp_items, new_st, str(d_g), cmt, self.policy,
+                        log_cb=self._log, month=mo_g, year=yr_g,
+                    )
+                self._audit("UPDATED", "Attendance Record", Path(register_path).name, "; ".join(summary_items[:12]))
+                data = read_register_records_for_review(
+                    register_path, day_from=day_from, day_to=day_to, target_emp_ids=target_emp_ids,
+                )
+                _populate()
+                messagebox.showinfo("Updated", f"Updated {len(sel)} record(s) to '{new_st}'.", parent=dlg)
+            except Exception as exc:
+                messagebox.showerror("Update Error", self._friendly_error(exc), parent=dlg)
+
+        ttk.Button(edit_f, text="Apply Status Change", style="Primary.TButton", command=_apply_change).pack(side="right")
+        _populate()
 
 
 def main() -> None:

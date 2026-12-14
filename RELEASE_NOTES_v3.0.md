@@ -23,5 +23,7 @@
 - **Admin-Only Audit Logs & Excel Export (`Admin Logs...`)**:
   - Added `admin_audit_log` SQLite table recording **CREATED / UPDATED / DELETED / ACTIVATED / DEACTIVATED / PASSWORD_RESET / LOCKED / UNLOCKED** events with exact `Date & Time`, `Admin User`, `Role`, `Record Type`, `Target Record`, and `Change Details`.
   - Accessible only to `Admin` users via **Admin Logs...** in the top header, with Action filtering and **Download Excel (.xlsx)** export (`Admin_Audit_Log`).
+- **In-App Review & Edit Records Window (`Review Records...`)**:
+  - Automatically opens after **1. Generate** or **2. Update Finalised** (and via **Review Records...** button) to inspect generated/updated records by Sheet, Status, and Search, and change selected record(s) status & comments directly (updating Excel, Sandwich Policy, `Changes_Log`, `attendance.db`, and `admin_audit_log`).
 - **UI Layout, Auto-Fit Tables & Scrollbars**:
   - Added `_autofit_tree_columns` (auto-sizing headers & content without cropping), horizontal + vertical scrollbars on all main & dialog tables, wrapped wide toolbars across all 8 tabs, and pinned bottom action bars for both attached and maximized window sizes.

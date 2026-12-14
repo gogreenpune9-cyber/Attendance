@@ -4462,3 +4462,62 @@ def export_admin_audit_logs_excel(
     out_p.parent.mkdir(parents=True, exist_ok=True)
     wb.save(out_p)
     return out_p
+
+
+def read_register_records_for_review(
+    register_path: str,
+    day_from: int = 1,
+    day_to: int = 31,
+    target_emp_ids: set[str] | list[str] | None = None,
+) -> dict[str, object]:
+    """Read daily attendance records from a generated/updated register for in-app review & editing."""
+    p = Path(register_path)
+    if not p.exists():
+        raise ValueError(f"Register file not found: {register_path}")
+    wb = openpyxl.load_workbook(register_path, data_only=True)
+    sheets = _iter_attendance_sheets(wb)
+    if not sheets:
+        sheets = [_get_attendance_sheet(wb)]
+    target_set = {norm_id(str(x)) for x in target_emp_ids if str(x).strip()} if target_emp_ids else None
+
+    rows: list[dict[str, object]] = []
+    sheet_names: list[str] = []
+    mo_out, yr_out = 0, 0
+    for ws, fdc, col_sum in sheets:
+        mo, yr = _sheet_month_year(ws)
+        if not mo_out:
+            mo_out, yr_out = mo, yr
+        sheet_names.append(ws.title)
+        days_in_mo = calendar.monthrange(yr, mo)[1]
+        d_lo = max(1, int(day_from))
+        d_hi = min(days_in_mo, int(day_to), max(1, col_sum - fdc))
+        for r in range(6, ws.max_row + 1):
+            eid = _cell_text(ws, r, 2).strip()
+            nm = _cell_text(ws, r, 4).strip() or _cell_text(ws, r, 5).strip()
+            if not eid and not nm:
+                continue
+            if target_set is not None and norm_id(eid) not in target_set:
+                continue
+            comp = _cell_text(ws, r, 6).strip() or ws.title
+            for d in range(d_lo, d_hi + 1):
+                c_idx = fdc + d - 1
+                cel = ws.cell(row=r, column=c_idx)
+                st = _cell_text(ws, r, c_idx).strip().upper()
+                if not st:
+                    continue
+                cmt = cel.comment.text.strip() if cel.comment and cel.comment.text else ""
+                rows.append({
+                    "sheet": ws.title,
+                    "row": r,
+                    "emp_id": eid,
+                    "name": nm,
+                    "company": comp,
+                    "year": yr,
+                    "month": mo,
+                    "day": d,
+                    "date": dt_mod.date(yr, mo, d).isoformat(),
+                    "status": st,
+                    "comment": cmt,
+                })
+    wb.close()
+    return {"month": mo_out, "year": yr_out, "sheets": sheet_names, "rows": rows}
