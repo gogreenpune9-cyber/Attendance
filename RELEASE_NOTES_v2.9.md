@@ -31,7 +31,8 @@ AttendanceGen is a standalone Windows desktop application (`AttendanceGen_2.9.ex
   - **Master `Type` Mismatch Sync**: Automatically detects `Type` mismatches between the finalised Excel sheet and Database Master (`merged_master`), updates the sheet's `Type` cell, logs `Type mismatch corrected: <Old> -> <New>` to `Change Log`, and automatically re-evaluates non-leave cells (`A`, `P`, `LM`, `EG`, `HD`, etc.) while protecting manual overrides (`L`, `WFH`, `CO`, `LWP`, `L_NA`, `LR`).
   - **`Overwrite existing cells`** checkbox (unchecked by default) to force re-evaluation of existing cells in the selected date range when needed.
   - **Record-Wise `Change Log` Audit**: Every cell updated by **Update Finalised** (`Form J`, `EFSR`, `Master Sync`), **Comp-OFF** adjustments (`CO`/`COHD`), **Leave / Override**, **Bulk Leave**, and **Sandwich Policy** is logged record-wise in the **`Change Log`** worksheet (`Date / Time`, `User`, `Action`, `Emp ID`, `Name`, `Details` with `<Date>: <Old> -> <New>`).
-- **GUI Layout & Responsiveness Polish** ([app.py](file:///c:/Users/SmartiAM/Attendance/app.py)):
+- **Modern Sidebar Dashboard UI** ([app.py](file:///c:/Users/SmartiAM/Attendance/app.py)):
+  - Redesigned into a modern **Slate + Indigo** dashboard with a **dark left navigation sidebar** (`#0F172A`, active `#4F46E5` pill), minimalist top section header, and database stats card in the sidebar footer.
   - Collapsible **Activity Log** (`Show Log` / `Hide Log` toggle in the status bar; collapsed by default and auto-opens on errors).
   - Compact collapsible **EFSR Reports** panel (`0/5 EFSR files loaded` live badge + `Show Files` / `Hide Files` toggle).
   - Vertically scrollable containers (`_make_scrollable_card`) on **1. Generate** and **2. Update Finalised**, plus horizontal scrollbars on wide tables (**Tab 5**, **Tab 8**).
