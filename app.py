@@ -5683,6 +5683,33 @@ class AttendanceApp(tk.Tk):
 
     def _check_for_updates(self) -> None:
         def worker() -> None:
+            # 1. Check Nextcloud / Shared DB parent folder for newer AttendanceGen_*.exe
+            try:
+                db_dir = get_db_dir_setting()
+                found_exes: list[tuple[tuple[int, ...], str, Path]] = []
+                for folder in (db_dir, db_dir.parent):
+                    if folder.exists():
+                        for fp in folder.glob("AttendanceGen_*.exe"):
+                            ver_s = fp.stem.replace("AttendanceGen_", "").strip().lstrip("v")
+                            try:
+                                vtup = tuple(int(x) for x in ver_s.split("."))
+                                found_exes.append((vtup, ver_s, fp))
+                            except ValueError:
+                                pass
+                cur_tup = tuple(int(x) for x in APP_VERSION.split("."))
+                newer = [x for x in found_exes if x[0] > cur_tup]
+                if newer:
+                    newer.sort(reverse=True)
+                    _, nv, npath = newer[0]
+                    self.after(0, lambda: (
+                        messagebox.showinfo("Update Available", f"Current Version: v{APP_VERSION}\nNewer version v{nv} found in shared folder:\n{npath}"),
+                        self._open_path(str(npath), folder_only=True),
+                    ))
+                    return
+            except Exception:
+                pass
+
+            # 2. Check GitHub tags (works for public repos)
             try:
                 req = urllib.request.Request(
                     "https://api.github.com/repos/gogreenpune9-cyber/Attendance/tags",
@@ -5694,9 +5721,16 @@ class AttendanceApp(tk.Tk):
                 msg = f"Current Version: v{APP_VERSION}\nLatest GitHub Tag: {latest}"
                 self.after(0, lambda: messagebox.showinfo("Update Check", msg))
             except Exception as exc:
-                self.after(0, lambda m=str(exc): messagebox.showinfo(
-                    "Update Check", f"Current Version: v{APP_VERSION}\nCould not reach GitHub ({m})."
-                ))
+                err_s = str(exc)
+                if "404" in err_s:
+                    msg = (
+                        f"Current Version: v{APP_VERSION}\n\n"
+                        "You are on the latest local/Nextcloud version.\n"
+                        "(GitHub repository is private, so automatic GitHub API check requires a public repo.)"
+                    )
+                else:
+                    msg = f"Current Version: v{APP_VERSION}\nCould not check GitHub ({err_s})."
+                self.after(0, lambda m=msg: messagebox.showinfo("Update Check", m))
 
         threading.Thread(target=worker, daemon=True).start()
 
