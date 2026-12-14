@@ -1642,8 +1642,7 @@ class AttendanceApp(tk.Tk):
         tab = ttk.Frame(self.nb, style="Card.TFrame")
         self.nb.add(tab, text="3. Rules & Lists")
 
-        wrap = ttk.Frame(tab, style="Card.TFrame", padding=14)
-        wrap.pack(fill="both", expand=True)
+        wrap = self._make_scrollable_card(tab, padding=14)
 
         pol_frm = ttk.LabelFrame(wrap, text="Late-Mark & Working Hours Policy", style="Card.TLabelframe")
         pol_frm.pack(fill="x", pady=(0, 10))
@@ -1690,7 +1689,7 @@ class AttendanceApp(tk.Tk):
         dep_frm.grid(row=0, column=0, sticky="nsew", padx=(0, 6), pady=(0, 6))
         dep_top = ttk.Frame(dep_frm, style="Card.TFrame")
         dep_top.pack(fill="x", padx=8, pady=(6, 4))
-        dep_top.columnconfigure(3, weight=1)
+        dep_top.columnconfigure(5, weight=1)
         self.dep_scope_var = tk.StringVar(value="Department")
         self.dep_name_var = tk.StringVar()
         self.dep_in_var = tk.StringVar(value="10:00")
@@ -1732,7 +1731,7 @@ class AttendanceApp(tk.Tk):
         ttk.Label(dep_top, text="Sat WO:", style="Card.TLabel").grid(row=2, column=4, sticky="w", pady=(3, 0))
         ttk.Combobox(
             dep_top, textvariable=self.dep_sat_var,
-            values=["Default (2nd Sat)", "Every Sat", "No Sat"], state="readonly", width=14,
+            values=["Default (2nd Sat)", "Every Sat", "No Sat"], state="readonly", width=12,
         ).grid(row=2, column=5, sticky="w", padx=4, pady=(3, 0))
 
         dep_btns = ttk.Frame(dep_frm, style="Card.TFrame")
@@ -1740,14 +1739,23 @@ class AttendanceApp(tk.Tk):
         ttk.Button(dep_btns, text="Save / Update Rule", style="Secondary.TButton", command=self._save_dept_rule).pack(side="left", padx=(0, 4))
         ttk.Button(dep_btns, text="Delete Checked", style="Danger.TButton", command=self._remove_dept_rule).pack(side="left")
 
+        dep_tf = ttk.Frame(dep_frm, style="Card.TFrame")
+        dep_tf.pack(fill="both", expand=True, padx=8, pady=(0, 6))
+        dep_tf.rowconfigure(0, weight=1)
+        dep_tf.columnconfigure(0, weight=1)
         self.dep_tree = ttk.Treeview(
-            dep_frm, columns=("sel", "rule"), show="headings", height=4, style="Modern.Treeview", selectmode="browse",
+            dep_tf, columns=("sel", "rule"), show="headings", height=5, style="Modern.Treeview", selectmode="browse",
         )
         self.dep_tree.heading("sel", text=CHECK_OFF)
         self.dep_tree.heading("rule", text="Department / Type Rule")
-        self.dep_tree.column("sel", width=36, anchor="center", stretch=False)
-        self.dep_tree.column("rule", width=260, anchor="w")
-        self.dep_tree.pack(fill="both", expand=True, padx=8, pady=(0, 6))
+        self.dep_tree.column("sel", width=36, minwidth=36, anchor="center", stretch=False)
+        self.dep_tree.column("rule", width=260, minwidth=180, anchor="w", stretch=False)
+        dep_vsb = ttk.Scrollbar(dep_tf, orient="vertical", command=self.dep_tree.yview)
+        dep_hsb = ttk.Scrollbar(dep_tf, orient="horizontal", command=self.dep_tree.xview)
+        self.dep_tree.configure(yscrollcommand=dep_vsb.set, xscrollcommand=dep_hsb.set)
+        self.dep_tree.grid(row=0, column=0, sticky="nsew")
+        dep_vsb.grid(row=0, column=1, sticky="ns")
+        dep_hsb.grid(row=1, column=0, sticky="ew")
         self.dep_tree.bind("<Button-1>", lambda e: self._on_check_tree_click(e, self.dep_tree, self._on_dept_rule_select))
 
         # Row 0, Col 1: Employee Time Rules card
@@ -1755,7 +1763,7 @@ class AttendanceApp(tk.Tk):
         emp_frm.grid(row=0, column=1, sticky="nsew", padx=(6, 0), pady=(0, 6))
         emp_top = ttk.Frame(emp_frm, style="Card.TFrame")
         emp_top.pack(fill="x", padx=8, pady=(6, 4))
-        emp_top.columnconfigure(1, weight=1)
+        emp_top.columnconfigure(5, weight=1)
         self.emp_rule_id_var = tk.StringVar()
         self.emp_rule_in_var = tk.StringVar(value="10:00")
         self.emp_rule_cut_var = tk.StringVar(value="10:15")
@@ -1797,14 +1805,23 @@ class AttendanceApp(tk.Tk):
         ttk.Button(emp_btns, text="Save / Update Rule", style="Secondary.TButton", command=self._save_emp_rule).pack(side="left", padx=(0, 4))
         ttk.Button(emp_btns, text="Delete Checked", style="Danger.TButton", command=self._remove_emp_rule).pack(side="left")
 
+        emp_tf = ttk.Frame(emp_frm, style="Card.TFrame")
+        emp_tf.pack(fill="both", expand=True, padx=8, pady=(0, 6))
+        emp_tf.rowconfigure(0, weight=1)
+        emp_tf.columnconfigure(0, weight=1)
         self.emp_rule_tree = ttk.Treeview(
-            emp_frm, columns=("sel", "rule"), show="headings", height=4, style="Modern.Treeview", selectmode="browse",
+            emp_tf, columns=("sel", "rule"), show="headings", height=5, style="Modern.Treeview", selectmode="browse",
         )
         self.emp_rule_tree.heading("sel", text=CHECK_OFF)
         self.emp_rule_tree.heading("rule", text="Employee Rule")
-        self.emp_rule_tree.column("sel", width=36, anchor="center", stretch=False)
-        self.emp_rule_tree.column("rule", width=260, anchor="w")
-        self.emp_rule_tree.pack(fill="both", expand=True, padx=8, pady=(0, 6))
+        self.emp_rule_tree.column("sel", width=36, minwidth=36, anchor="center", stretch=False)
+        self.emp_rule_tree.column("rule", width=260, minwidth=180, anchor="w", stretch=False)
+        emp_vsb = ttk.Scrollbar(emp_tf, orient="vertical", command=self.emp_rule_tree.yview)
+        emp_hsb = ttk.Scrollbar(emp_tf, orient="horizontal", command=self.emp_rule_tree.xview)
+        self.emp_rule_tree.configure(yscrollcommand=emp_vsb.set, xscrollcommand=emp_hsb.set)
+        self.emp_rule_tree.grid(row=0, column=0, sticky="nsew")
+        emp_vsb.grid(row=0, column=1, sticky="ns")
+        emp_hsb.grid(row=1, column=0, sticky="ew")
         self.emp_rule_tree.bind("<Button-1>", lambda e: self._on_check_tree_click(e, self.emp_rule_tree, self._on_emp_rule_select))
 
         # Row 1, Col 0: Exclusions card
@@ -1813,18 +1830,27 @@ class AttendanceApp(tk.Tk):
         ex_top = ttk.Frame(ex_frm, style="Card.TFrame")
         ex_top.pack(fill="x", padx=8, pady=6)
         self.ex_add_var = tk.StringVar()
-        ttk.Entry(ex_top, textvariable=self.ex_add_var).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        ttk.Entry(ex_top, textvariable=self.ex_add_var, width=12).pack(side="left", fill="x", expand=True, padx=(0, 6))
         ttk.Button(ex_top, text="+ Add", style="Secondary.TButton", command=self._add_exclusion).pack(side="left", padx=(0, 4))
         ttk.Button(ex_top, text="Remove Checked", style="Secondary.TButton", command=self._remove_exclusion).pack(side="left")
 
+        ex_tf = ttk.Frame(ex_frm, style="Card.TFrame")
+        ex_tf.pack(fill="both", expand=True, padx=8, pady=(0, 6))
+        ex_tf.rowconfigure(0, weight=1)
+        ex_tf.columnconfigure(0, weight=1)
         self.ex_tree = ttk.Treeview(
-            ex_frm, columns=("sel", "val"), show="headings", height=4, style="Modern.Treeview", selectmode="browse",
+            ex_tf, columns=("sel", "val"), show="headings", height=5, style="Modern.Treeview", selectmode="browse",
         )
         self.ex_tree.heading("sel", text=CHECK_OFF)
         self.ex_tree.heading("val", text="Employee ID")
-        self.ex_tree.column("sel", width=36, anchor="center", stretch=False)
-        self.ex_tree.column("val", width=220, anchor="w")
-        self.ex_tree.pack(fill="both", expand=True, padx=8, pady=(0, 6))
+        self.ex_tree.column("sel", width=36, minwidth=36, anchor="center", stretch=False)
+        self.ex_tree.column("val", width=220, minwidth=150, anchor="w", stretch=False)
+        ex_vsb = ttk.Scrollbar(ex_tf, orient="vertical", command=self.ex_tree.yview)
+        ex_hsb = ttk.Scrollbar(ex_tf, orient="horizontal", command=self.ex_tree.xview)
+        self.ex_tree.configure(yscrollcommand=ex_vsb.set, xscrollcommand=ex_hsb.set)
+        self.ex_tree.grid(row=0, column=0, sticky="nsew")
+        ex_vsb.grid(row=0, column=1, sticky="ns")
+        ex_hsb.grid(row=1, column=0, sticky="ew")
         self.ex_tree.bind("<Button-1>", lambda e: self._on_check_tree_click(e, self.ex_tree))
 
         # Row 1, Col 1: Holidays card
@@ -1833,18 +1859,27 @@ class AttendanceApp(tk.Tk):
         ph_top = ttk.Frame(ph_frm, style="Card.TFrame")
         ph_top.pack(fill="x", padx=8, pady=6)
         self.ph_add_var = tk.StringVar()
-        ttk.Entry(ph_top, textvariable=self.ph_add_var).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        ttk.Entry(ph_top, textvariable=self.ph_add_var, width=12).pack(side="left", fill="x", expand=True, padx=(0, 6))
         ttk.Button(ph_top, text="+ Add", style="Secondary.TButton", command=self._add_holiday).pack(side="left", padx=(0, 4))
         ttk.Button(ph_top, text="Remove Checked", style="Secondary.TButton", command=self._remove_holiday).pack(side="left")
 
+        ph_tf = ttk.Frame(ph_frm, style="Card.TFrame")
+        ph_tf.pack(fill="both", expand=True, padx=8, pady=(0, 6))
+        ph_tf.rowconfigure(0, weight=1)
+        ph_tf.columnconfigure(0, weight=1)
         self.ph_tree = ttk.Treeview(
-            ph_frm, columns=("sel", "val"), show="headings", height=4, style="Modern.Treeview", selectmode="browse",
+            ph_tf, columns=("sel", "val"), show="headings", height=5, style="Modern.Treeview", selectmode="browse",
         )
         self.ph_tree.heading("sel", text=CHECK_OFF)
         self.ph_tree.heading("val", text="Holiday Date")
-        self.ph_tree.column("sel", width=36, anchor="center", stretch=False)
-        self.ph_tree.column("val", width=220, anchor="w")
-        self.ph_tree.pack(fill="both", expand=True, padx=8, pady=(0, 6))
+        self.ph_tree.column("sel", width=36, minwidth=36, anchor="center", stretch=False)
+        self.ph_tree.column("val", width=220, minwidth=150, anchor="w", stretch=False)
+        ph_vsb = ttk.Scrollbar(ph_tf, orient="vertical", command=self.ph_tree.yview)
+        ph_hsb = ttk.Scrollbar(ph_tf, orient="horizontal", command=self.ph_tree.xview)
+        self.ph_tree.configure(yscrollcommand=ph_vsb.set, xscrollcommand=ph_hsb.set)
+        self.ph_tree.grid(row=0, column=0, sticky="nsew")
+        ph_vsb.grid(row=0, column=1, sticky="ns")
+        ph_hsb.grid(row=1, column=0, sticky="ew")
         self.ph_tree.bind("<Button-1>", lambda e: self._on_check_tree_click(e, self.ph_tree))
 
         self._refresh_settings_lists()
@@ -2020,6 +2055,9 @@ class AttendanceApp(tk.Tk):
 
         for ph in sorted(self.policy.public_holidays):
             self.ph_tree.insert("", "end", values=(CHECK_OFF, ph))
+
+        for t in (self.dep_tree, self.emp_rule_tree, self.ex_tree, self.ph_tree):
+            self._autofit_tree_columns(t, max_col_width=520)
 
     def _on_emp_rule_select(self, iid: str) -> None:
         vals = self.emp_rule_tree.item(iid, "values")
@@ -2398,8 +2436,7 @@ class AttendanceApp(tk.Tk):
         tab = ttk.Frame(self.nb, style="Card.TFrame")
         self.nb.add(tab, text="4. Leave / WFH")
 
-        wrap = ttk.Frame(tab, style="Card.TFrame", padding=14)
-        wrap.pack(fill="both", expand=True)
+        wrap = self._make_scrollable_card(tab, padding=14)
 
         today = dt_mod.date.today()
         self.lv_file_var = tk.StringVar()
@@ -2754,8 +2791,7 @@ class AttendanceApp(tk.Tk):
         tab = ttk.Frame(self.nb, style="Card.TFrame")
         self.nb.add(tab, text="5. Employees & LEFT")
 
-        wrap = ttk.Frame(tab, style="Card.TFrame", padding=14)
-        wrap.pack(fill="both", expand=True)
+        wrap = self._make_scrollable_card(tab, padding=14)
 
         self.mst_search_var = tk.StringVar()
         self.mst_sheet_var = tk.StringVar()
@@ -3503,8 +3539,7 @@ class AttendanceApp(tk.Tk):
         tab = ttk.Frame(self.nb, style="Card.TFrame")
         self.nb.add(tab, text="6. Send Mail")
 
-        wrap = ttk.Frame(tab, style="Card.TFrame", padding=14)
-        wrap.pack(fill="both", expand=True)
+        wrap = self._make_scrollable_card(tab, padding=14)
 
         self.mail_sheet_var = tk.StringVar()
         self.mail_day_from_var = tk.StringVar(value="1")
@@ -4089,8 +4124,7 @@ class AttendanceApp(tk.Tk):
         tab = ttk.Frame(self.nb, style="Card.TFrame")
         self.nb.add(tab, text="7. Deviations")
 
-        wrap = ttk.Frame(tab, style="Card.TFrame", padding=14)
-        wrap.pack(fill="both", expand=True)
+        wrap = self._make_scrollable_card(tab, padding=14)
 
         avail = list_available_months()
         if avail:
