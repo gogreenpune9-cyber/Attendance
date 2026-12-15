@@ -5882,7 +5882,7 @@ class AttendanceApp(tk.Tk):
         dlg = tk.Toplevel(self)
         dlg.title(f"AttendanceGen v{APP_VERSION} — Sign In")
         dlg.configure(bg=self._cur_theme()["bg_card"])
-        w, h = 420, 270
+        w, h = 480, 315
         sx = max(0, (dlg.winfo_screenwidth() - w) // 2)
         sy = max(0, (dlg.winfo_screenheight() - h) // 2)
         dlg.geometry(f"{w}x{h}+{sx}+{sy}")
@@ -5898,6 +5898,7 @@ class AttendanceApp(tk.Tk):
 
         u_var = tk.StringVar(value="Test" if not has_admin_user() else "")
         p_var = tk.StringVar()
+        db_lbl_var = tk.StringVar(value=f"DB: {db_path()}")
         ttk.Label(frm, text="Sign in to AttendanceGen", style="Card.TLabel", font=("Segoe UI", 11, "bold")).grid(
             row=0, column=0, columnspan=2, sticky="w", pady=(0, 8),
         )
@@ -5910,8 +5911,28 @@ class AttendanceApp(tk.Tk):
         ttk.Label(
             frm, text="Default limited user: Test (leave password blank)", style="Muted.TLabel",
         ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(2, 2))
+        ttk.Label(
+            frm, textvariable=db_lbl_var, style="Muted.TLabel", wraplength=440,
+        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(2, 2))
         err_lbl = ttk.Label(frm, text="", style="Muted.TLabel", foreground="#DC2626")
-        err_lbl.grid(row=4, column=0, columnspan=2, sticky="w", pady=(2, 6))
+        err_lbl.grid(row=5, column=0, columnspan=2, sticky="w", pady=(2, 6))
+
+        def _pick_db_folder() -> None:
+            folder = filedialog.askdirectory(
+                parent=dlg,
+                title="Select Shared Database Folder (containing attendance.db)",
+                initialdir=str(get_db_dir_setting()),
+            )
+            if not folder:
+                return
+            try:
+                new_db = set_db_dir_setting(Path(folder), migrate=True)
+                db_lbl_var.set(f"DB: {new_db}")
+                err_lbl.configure(text="")
+                if not u_var.get().strip() or u_var.get().strip().lower() == "test":
+                    u_var.set("Test" if not has_admin_user() else "")
+            except Exception as exc:
+                err_lbl.configure(text=f"DB error: {exc}")
 
         def _try_login(_e=None) -> None:
             try:
@@ -5927,8 +5948,9 @@ class AttendanceApp(tk.Tk):
             dlg.destroy()
 
         btns = ttk.Frame(frm, style="Card.TFrame")
-        btns.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        btns.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(6, 0))
         ttk.Button(btns, text="Exit", style="Secondary.TButton", command=dlg.destroy).pack(side="left")
+        ttk.Button(btns, text="Set DB Folder...", style="Secondary.TButton", command=_pick_db_folder).pack(side="left", padx=(8, 0))
         ttk.Button(btns, text="Sign In", style="Primary.TButton", command=_try_login).pack(side="right")
         u_ent.bind("<Return>", _try_login)
         p_ent.bind("<Return>", _try_login)
