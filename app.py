@@ -5707,6 +5707,11 @@ class AttendanceApp(tk.Tk):
         ttk.Button(btns, text="Unlock Month", style="Primary.TButton", command=_unlock).pack(side="left")
         ttk.Button(btns, text="Close", style="Secondary.TButton", command=dlg.destroy).pack(side="right")
         _reload()
+        dlg.update_idletasks()
+        req_w = max(900, dlg.winfo_reqwidth() + 20)
+        req_h = max(700, dlg.winfo_reqheight() + 20)
+        dlg.minsize(req_w, req_h)
+        dlg.geometry(f"{req_w}x{req_h}")
 
     def _export_selected_emp_statement(self) -> None:
         sel = self.mst_tree.selection()
@@ -6759,7 +6764,7 @@ class AttendanceApp(tk.Tk):
 
         dlg = tk.Toplevel(self)
         dlg.title("Application Users — Create, Edit, Permissions & Deactivate")
-        self._setup_modal_dialog(dlg, width=860, height=640)
+        self._setup_modal_dialog(dlg, width=900, height=700)
         frm = ttk.Frame(dlg, style="Card.TFrame", padding=14)
         frm.pack(fill="both", expand=True)
 
@@ -6791,7 +6796,7 @@ class AttendanceApp(tk.Tk):
             pv = tk.BooleanVar(value=(pk in init_p))
             perm_vars[pk] = pv
             ttk.Checkbutton(perm_f, text=plbl, variable=pv, style="Card.TCheckbutton").grid(
-                row=idx_p // 3, column=idx_p % 3, sticky="w", padx=(0, 14), pady=2,
+                row=idx_p // 4, column=idx_p % 4, sticky="w", padx=(0, 14), pady=2,
             )
 
         def _on_role_change(_e=None) -> None:
@@ -6810,7 +6815,7 @@ class AttendanceApp(tk.Tk):
         tf.columnconfigure(0, weight=1)
         tr = ttk.Treeview(
             tf, columns=("user", "name", "role", "status", "perms", "updated"),
-            show="headings", style="Modern.Treeview", selectmode="browse", height=6,
+            show="headings", style="Modern.Treeview", selectmode="browse", height=4,
         )
         for col, ttl, w in (
             ("user", "Username", 110), ("name", "Full Name", 155), ("role", "Role", 75),
@@ -6955,6 +6960,11 @@ class AttendanceApp(tk.Tk):
         ttk.Button(btns, text="Reset Password...", style="Secondary.TButton", command=_reset_pw).pack(side="left")
         ttk.Button(btns, text="Close", style="Secondary.TButton", command=dlg.destroy).pack(side="right")
         _reload()
+        dlg.update_idletasks()
+        req_w = max(900, dlg.winfo_reqwidth() + 20)
+        req_h = max(700, dlg.winfo_reqheight() + 20)
+        dlg.minsize(req_w, req_h)
+        dlg.geometry(f"{req_w}x{req_h}")
 
     def _audit(self, action: str, entity_type: str, target_record: str = "", details: str = "") -> None:
         try:
