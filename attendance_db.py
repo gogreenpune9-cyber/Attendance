@@ -373,6 +373,21 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
             (_c, _c, now_iso),
         )
     conn.execute("DELETE FROM companies WHERE code IN ('IHRD', 'ISDM', 'INOV') AND created_by = 'system'")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS skipped_generation_employees (
+            emp_id TEXT PRIMARY KEY,
+            raw_emp_id TEXT NOT NULL DEFAULT '',
+            emp_name TEXT NOT NULL DEFAULT '',
+            dept TEXT NOT NULL DEFAULT '',
+            emp_type TEXT NOT NULL DEFAULT '',
+            reason TEXT NOT NULL DEFAULT '',
+            year INTEGER NOT NULL DEFAULT 0,
+            month INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
     conn.commit()
     _INITIALIZED_DBS.add(cache_key)
     return conn
@@ -2138,6 +2153,81 @@ def assign_company_in_master_db(
                AND (company IS NULL OR TRIM(company) = '' OR UPPER(TRIM(company)) = 'NONE')
             """,
             [c_code, now_iso, *ids],
+        )
+        conn.commit()
+        return cur.rowcount
+    finally:
+        conn.close()
+
+
+def save_skipped_generation_employees(
+    rows: list[tuple[str, str, str, str, str, str, int, int]],
+    db_file: Path | None = None,
+) -> int:
+    """Persist employees skipped during attendance generation (excluding LEFT) for Tab 10 assignment."""
+    if not rows:
+        return 0
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    payload = [
+        (str(r[0]).strip(), str(r[1]).strip(), str(r[2]).strip(), str(r[3]).strip(),
+         str(r[4]).strip(), str(r[5]).strip(), int(r[6]), int(r[7]), now_iso)
+        for r in rows if str(r[0]).strip()
+    ]
+    if not payload:
+        return 0
+    conn = get_connection(db_file)
+    try:
+        conn.executemany(
+            """
+            INSERT INTO skipped_generation_employees
+                (emp_id, raw_emp_id, emp_name, dept, emp_type, reason, year, month, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(emp_id) DO UPDATE SET
+                raw_emp_id=excluded.raw_emp_id,
+                emp_name=excluded.emp_name,
+                dept=excluded.dept,
+                emp_type=excluded.emp_type,
+                reason=excluded.reason,
+                year=excluded.year,
+                month=excluded.month,
+                updated_at=excluded.updated_at
+            """,
+            payload,
+        )
+        conn.commit()
+        return len(payload)
+    finally:
+        conn.close()
+
+
+def list_skipped_generation_employees(db_file: Path | None = None) -> list[dict[str, object]]:
+    """Return skipped generation employees ordered by name."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute(
+            """
+            SELECT emp_id, raw_emp_id, emp_name, dept, emp_type, reason, year, month, updated_at
+              FROM skipped_generation_employees
+             ORDER BY UPPER(emp_name), emp_id
+            """
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def remove_skipped_generation_employees(emp_ids: list[str], db_file: Path | None = None) -> int:
+    """Remove resolved employees from skipped_generation_employees."""
+    ids = [str(e).strip() for e in (emp_ids or []) if str(e).strip()]
+    if not ids:
+        return 0
+    conn = get_connection(db_file)
+    try:
+        placeholders = ",".join("?" for _ in ids)
+        cur = conn.execute(
+            f"DELETE FROM skipped_generation_employees WHERE emp_id IN ({placeholders})",
+            ids,
         )
         conn.commit()
         return cur.rowcount

@@ -51,6 +51,7 @@ from attendance_db import (
     list_deviations,
     list_locked_months,
     list_sent_emails,
+    list_skipped_generation_employees,
     lock_month,
     log_admin_action,
     log_sent_email,
@@ -58,6 +59,7 @@ from attendance_db import (
     parse_permissions_str,
     publish_app_release_to_db,
     query_final_attendance_summary,
+    remove_skipped_generation_employees,
     reset_app_user_password,
     set_app_user_active,
     set_db_dir_setting,
@@ -6305,7 +6307,12 @@ class AttendanceApp(tk.Tk):
         terms = (self.comp_assign_search_var.get() or "").strip().lower().split()
 
         master_map = merged_master(self.policy)
+        self._comp_assign_skipped_cache: dict[str, dict[str, object]] = {}
+        display_rows: list[tuple[str, str, str, str, str, str, str, str]] = []
+
         for nid, rec in sorted(master_map.items(), key=lambda kv: (kv[1][5] or "NONE", (kv[1][0] or kv[1][2]).upper())):
+            if is_left_id(nid, self.policy):
+                continue
             name = (rec[0] or rec[2] or "").strip()
             dept = (rec[1] or "").strip()
             raw_id = (rec[3] or nid).strip()
@@ -6314,10 +6321,31 @@ class AttendanceApp(tk.Tk):
             reg = (rec[6] or "").strip()
             if only_none and comp != "NONE":
                 continue
-            hay = f"{raw_id} {nid} {name} {dept} {comp} {typ} {reg}".lower()
+            st = "Unassigned (Master)" if comp == "NONE" else "Active"
+            display_rows.append((nid, raw_id, name, dept, comp, typ, reg, st))
+
+        if only_none:
+            for sk in list_skipped_generation_employees():
+                nid = str(sk.get("emp_id") or "").strip()
+                if not nid or is_left_id(nid, self.policy):
+                    continue
+                m_rec = master_map.get(nid)
+                if m_rec and (m_rec[5] or "").strip().upper() not in ("", "NONE"):
+                    continue
+                self._comp_assign_skipped_cache[nid] = sk
+                if m_rec:
+                    continue  # Already added above as Unassigned (Master)
+                raw_id = str(sk.get("raw_emp_id") or nid).strip()
+                name = str(sk.get("emp_name") or "").strip()
+                dept = str(sk.get("dept") or "").strip()
+                typ = str(sk.get("emp_type") or "ESSL").strip()
+                reason = str(sk.get("reason") or "Skipped (Generate)").strip()
+                display_rows.append((nid, raw_id, name, dept, "NONE", typ, "", reason))
+
+        for nid, raw_id, name, dept, comp, typ, reg, st in display_rows:
+            hay = f"{raw_id} {nid} {name} {dept} {comp} {typ} {reg} {st}".lower()
             if terms and not all(t in hay for t in terms):
                 continue
-            st = "LEFT" if is_left_id(nid, self.policy) else "Active"
             chk = "\u2611" if nid in self._comp_assign_checked else "\u2610"
             self.comp_assign_tree.insert(
                 "", "end", iid=nid,
@@ -6365,18 +6393,28 @@ class AttendanceApp(tk.Tk):
             messagebox.showwarning("Select Company", "Choose a valid Company to assign.")
             return
         master_map = merged_master(self.policy)
-        ids_to_update = [nid for nid in self._comp_assign_checked if nid in master_map]
+        skipped_cache = getattr(self, "_comp_assign_skipped_cache", {})
+        ids_to_update = [nid for nid in self._comp_assign_checked if nid in master_map or nid in skipped_cache]
         if not ids_to_update:
             return
         for nid in ids_to_update:
-            rec = list(master_map[nid])
-            while len(rec) < 10:
-                rec.append("")
-            rec[5] = target_comp
-            self.policy.custom_master[nid] = tuple(rec)
+            if nid in master_map:
+                rec = list(master_map[nid])
+                while len(rec) < 10:
+                    rec.append("")
+                rec[5] = target_comp
+                self.policy.custom_master[nid] = tuple(rec)
+            else:
+                sk = skipped_cache[nid]
+                nm = str(sk.get("emp_name") or nid).strip()
+                raw_id = str(sk.get("raw_emp_id") or nid).strip()
+                dept = str(sk.get("dept") or "").strip()
+                typ = str(sk.get("emp_type") or "ESSL").strip()
+                self.policy.custom_master[nid] = (nm, dept, nm, raw_id, typ, target_comp, "", "", "No", "")
         save_config(self.policy)
         sync_master_to_db(self.policy)
         db_updated = assign_company_in_master_db(ids_to_update, target_comp)
+        remove_skipped_generation_employees(ids_to_update)
         self._audit(
             "ASSIGN_MASTER_COMPANY", "master_employees",
             target_record=target_comp,

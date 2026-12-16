@@ -33,6 +33,7 @@ from attendance_db import (
     get_connection,
     get_final_attendance_snapshot_meta,
     is_month_locked,
+    save_skipped_generation_employees,
     list_admin_audit_logs,
     list_available_months,
     list_comp_offs,
@@ -1223,6 +1224,7 @@ def generate_attendance(
         nim_empty_skipped = 0
         bad_blocks = 0
         form_j_comp_counts: dict[str, int] = {}
+        skipped_for_db: list[tuple[str, str, str, str, str, str, int, int]] = []
 
         if has_form_j:
             log(f"Opening Form J: {form_j_path}")
@@ -1249,20 +1251,36 @@ def generate_attendance(
                         if nid in seen_codes:
                             continue
                         rec = master_map.get(nid)
+                        if is_left_id(code, policy):
+                            left_skipped += 1
+                            continue
                         if company != "ALL":
                             if not rec or rec[5].upper() != company:
                                 comp_skipped += 1
+                                if not rec or (rec[5] or "").strip().upper() in ("", "NONE"):
+                                    skipped_for_db.append((
+                                        nid, code, t[5:].strip(),
+                                        rec[1] if rec else "", rec[4] if rec else "ESSL",
+                                        "Skipped (Not in Master / Unassigned)", yr, mo,
+                                    ))
                                 continue
                         if nid in excl_set:
                             excl_skipped += 1
-                            continue
-                        if is_left_id(code, policy):
-                            left_skipped += 1
+                            if not rec or (rec[5] or "").strip().upper() in ("", "NONE"):
+                                skipped_for_db.append((
+                                    nid, code, t[5:].strip(),
+                                    rec[1] if rec else "", rec[4] if rec else "ESSL",
+                                    "Skipped (Excluded & Unassigned)", yr, mo,
+                                ))
                             continue
                         in_a, out_a = read_block(src, r, s_day_col, s_max_day)
                         has_any_punch = any(in_a.get(d, -1) >= 0 or out_a.get(d, -1) >= 0 for d in range(1, s_max_day + 1))
                         if rec is None and not has_any_punch:
                             nim_empty_skipped += 1
+                            skipped_for_db.append((
+                                nid, code, t[5:].strip(), "", "ESSL",
+                                "Skipped (Not in Master - 0 Punches)", yr, mo,
+                            ))
                             continue
                         c_tag = rec[5].upper() if rec else "NOT_IN_MASTER"
                         form_j_comp_counts[c_tag] = form_j_comp_counts.get(c_tag, 0) + 1
@@ -1353,6 +1371,8 @@ def generate_attendance(
         try:
             sync_master_to_db(policy)
             import_register_to_db(out_path)
+            if skipped_for_db:
+                save_skipped_generation_employees(skipped_for_db)
         except Exception as exc:
             log(f"Warning: DB sync skipped ({exc})")
         log(f"Saved attendance register to: {out_path}")
