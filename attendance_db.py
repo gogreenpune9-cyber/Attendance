@@ -367,11 +367,12 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
         """
     )
     now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
-    for _c in ("IAM", "KIAM", "IHRD", "ISDM", "INOV"):
+    for _c in ("IAM", "KIAM", "IESG"):
         conn.execute(
             "INSERT OR IGNORE INTO companies (code, name, created_by, created_at) VALUES (?, ?, 'system', ?)",
             (_c, _c, now_iso),
         )
+    conn.execute("DELETE FROM companies WHERE code IN ('IHRD', 'ISDM', 'INOV') AND created_by = 'system'")
     conn.commit()
     _INITIALIZED_DBS.add(cache_key)
     return conn
@@ -2023,7 +2024,7 @@ def query_final_attendance_summary(
         conn.close()
 
 
-BUILTIN_COMPANIES: tuple[str, ...] = ("IAM", "KIAM", "IHRD", "ISDM", "INOV")
+BUILTIN_COMPANIES: tuple[str, ...] = ("IAM", "KIAM", "IESG")
 
 
 def list_companies(db_file: Path | None = None) -> list[dict[str, str]]:
