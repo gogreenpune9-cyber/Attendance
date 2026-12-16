@@ -98,21 +98,24 @@ def _legacy_db_candidates() -> list[Path]:
     return cands
 
 
+def _open_tuned_conn(target: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(target), timeout=15.0)
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA temp_store=MEMORY;")
+    conn.execute("PRAGMA cache_size=-16000;")
+    return conn
+
+
 def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
     """Open (and safely migrate/backup if needed) the SQLite attendance database."""
     target = db_file or db_path()
-    try:
-        cache_key = str(target.resolve())
-    except Exception:
-        cache_key = str(target)
-
-    bkp_file = target.parent / "backups" / f"attendance_pre_v{APP_VERSION}.db"
-    if cache_key in _INITIALIZED_DBS and target.exists() and bkp_file.exists():
-        return sqlite3.connect(str(target), timeout=15.0)
+    cache_key = str(target)
+    if cache_key in _INITIALIZED_DBS:
+        return _open_tuned_conn(target)
 
     with _DB_INIT_LOCK:
-        if cache_key in _INITIALIZED_DBS and target.exists() and bkp_file.exists():
-            return sqlite3.connect(str(target), timeout=15.0)
+        if cache_key in _INITIALIZED_DBS:
+            return _open_tuned_conn(target)
 
         target.parent.mkdir(parents=True, exist_ok=True)
         if not target.exists() and db_file is None:
@@ -132,7 +135,7 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
                     shutil.copy2(target, bkp_file)
                 except Exception:
                     pass
-        conn = sqlite3.connect(str(target), timeout=15.0)
+        conn = _open_tuned_conn(target)
         conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute(
         """

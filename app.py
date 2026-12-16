@@ -1092,12 +1092,16 @@ class AttendanceApp(tk.Tk):
             self.bind_all("<MouseWheel>", self._on_global_mousewheel)
         self._scroll_canvases.append((canvas, card))
 
+        last_sr: list[tuple[int, int]] = [(0, 0)]
+
         def _sync_scroll(_e=None) -> None:
             cw = max(1, canvas.winfo_width())
             ch = max(1, canvas.winfo_height())
             req_h = card.winfo_reqheight()
             h = max(req_h, ch)
-            canvas.configure(scrollregion=(0, 0, cw, h))
+            if last_sr[0] != (cw, h):
+                last_sr[0] = (cw, h)
+                canvas.configure(scrollregion=(0, 0, cw, h))
             if req_h <= ch:
                 canvas.yview_moveto(0.0)
 
@@ -5908,7 +5912,7 @@ class AttendanceApp(tk.Tk):
         vsb.grid(row=0, column=1, sticky="ns")
         hsb.grid(row=1, column=0, sticky="ew")
 
-        self._refresh_final_attendance()
+        self.after(150, self._refresh_final_attendance)
 
     def _get_final_period(self) -> tuple[int, int]:
         try:
@@ -5994,8 +5998,9 @@ class AttendanceApp(tk.Tk):
                 r.get("payable_days", 0.0),
             ))
             shown += 1
-        self._autofit_tree_columns(self.final_tree)
-        self._log(f"Final Attendance refreshed for {month:02d}/{year} ({comp}): {shown} employees.")
+        if not use_cache:
+            self._autofit_tree_columns(self.final_tree)
+            self._log(f"Final Attendance refreshed for {month:02d}/{year} ({comp}): {shown} employees.")
 
     def _upload_final_attendance(self) -> None:
         year, month = self._get_final_period()
@@ -6019,7 +6024,7 @@ class AttendanceApp(tk.Tk):
                 target_record=f"{month:02d}/{year}",
                 details=f"File={Path(path).name}, Employees={res.get('employees', 0)}, Records={res.get('records', 0)}",
             )
-            self._refresh_final_attendance()
+            self.after(150, self._refresh_final_attendance)
             messagebox.showinfo(
                 "Final Attendance Uploaded",
                 f"Uploaded '{Path(path).name}' to DB for {month:02d}/{year}.\n\n"
@@ -6087,7 +6092,7 @@ class AttendanceApp(tk.Tk):
             target_record=f"{month:02d}/{year}",
             details=f"Employees={len(rows)}",
         )
-        self._refresh_final_attendance()
+        self.after(150, self._refresh_final_attendance)
         messagebox.showinfo("Month Finalised & Locked", f"{month:02d}/{year} has been finalised and locked.")
 
     def _unlock_final_month(self) -> None:
@@ -6102,7 +6107,7 @@ class AttendanceApp(tk.Tk):
             return
         unlock_month(year, month)
         self._audit("UNLOCK_MONTH", "month_lock", target_record=f"{month:02d}/{year}", details="Unlocked via Tab 9")
-        self._refresh_final_attendance()
+        self.after(150, self._refresh_final_attendance)
         messagebox.showinfo("Month Unlocked", f"{month:02d}/{year} is now unlocked.")
 
     def _register_company_cb(
@@ -6286,7 +6291,7 @@ class AttendanceApp(tk.Tk):
         self.comp_assign_tree.bind("<Double-1>", self._on_comp_assign_double_click)
 
         self._refresh_companies_list()
-        self._refresh_comp_assign_tree()
+        self.after(180, self._refresh_comp_assign_tree)
 
     def _refresh_companies_list(self) -> None:
         if not hasattr(self, "comp_list_tree"):
@@ -6398,7 +6403,8 @@ class AttendanceApp(tk.Tk):
                 "", "end", iid=nid,
                 values=(chk, raw_id, name, dept, comp, typ, reg, st),
             )
-        self._autofit_tree_columns(self.comp_assign_tree)
+        if not use_cache:
+            self._autofit_tree_columns(self.comp_assign_tree)
         self.comp_assign_checked_var.set(f"Checked: {len(self._comp_assign_checked)}")
 
     def _on_comp_assign_click(self, event: tk.Event) -> None:
@@ -6472,7 +6478,7 @@ class AttendanceApp(tk.Tk):
         if hasattr(self, "mst_tree"):
             self._refresh_master_tree()
         if hasattr(self, "final_tree"):
-            self._refresh_final_attendance()
+            self.after(150, self._refresh_final_attendance)
         self._log(f"Assigned company '{target_comp}' to {len(ids_to_update)} Master employee(s) & synced to DB.")
         messagebox.showinfo(
             "Company Assigned",
@@ -6591,7 +6597,7 @@ class AttendanceApp(tk.Tk):
             if hasattr(self, "mst_tree"):
                 self._refresh_master_tree()
             if hasattr(self, "final_tree"):
-                self._refresh_final_attendance()
+                self.after(150, self._refresh_final_attendance)
 
         bf = ttk.Frame(frm, style="Card.TFrame")
         bf.grid(row=7, column=0, columnspan=2, sticky="e", pady=(10, 0))
@@ -6649,7 +6655,7 @@ class AttendanceApp(tk.Tk):
             if hasattr(self, "mst_tree"):
                 self._refresh_master_tree()
             if hasattr(self, "final_tree"):
-                self._refresh_final_attendance()
+                self.after(150, self._refresh_final_attendance)
             messagebox.showinfo(
                 "Mapping Uploaded",
                 f"Updated & synced {res.get('updated', 0)} employee(s) into Master & DB.\n"
