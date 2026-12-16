@@ -216,6 +216,8 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
         conn.execute("ALTER TABLE master_employees ADD COLUMN co_applicable TEXT NOT NULL DEFAULT ''")
     if "scheme" not in mst_cols:
         conn.execute("ALTER TABLE master_employees ADD COLUMN scheme TEXT NOT NULL DEFAULT ''")
+    if "exit_date" not in mst_cols:
+        conn.execute("ALTER TABLE master_employees ADD COLUMN exit_date TEXT NOT NULL DEFAULT ''")
     cols = {r[1] for r in conn.execute("PRAGMA table_info(deviations)").fetchall()}
     if "company" not in cols:
         conn.execute("ALTER TABLE deviations ADD COLUMN company TEXT NOT NULL DEFAULT ''")
@@ -2284,6 +2286,29 @@ def remove_skipped_generation_employees(emp_ids: list[str], db_file: Path | None
             f"DELETE FROM skipped_generation_employees WHERE emp_id IN ({placeholders})",
             ids,
         )
+        conn.commit()
+        return cur.rowcount
+    finally:
+        conn.close()
+
+
+def mark_employee_left_db(
+    emp_id: str,
+    exit_date: str = "",
+    db_file: Path | None = None,
+) -> int:
+    """Mark an employee as LEFT (is_left=1) with exit_date in master_employees and remove from skipped_generation_employees."""
+    eid = str(emp_id or "").strip()
+    if not eid:
+        return 0
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    conn = get_connection(db_file)
+    try:
+        cur = conn.execute(
+            "UPDATE master_employees SET is_left = 1, exit_date = ?, updated_at = ? WHERE emp_id = ?",
+            ((exit_date or "").strip(), now_iso, eid),
+        )
+        conn.execute("DELETE FROM skipped_generation_employees WHERE emp_id = ?", (eid,))
         conn.commit()
         return cur.rowcount
     finally:

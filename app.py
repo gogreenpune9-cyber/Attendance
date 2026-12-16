@@ -57,6 +57,7 @@ from attendance_db import (
     log_admin_action,
     log_sent_email,
     mark_deviations_complete,
+    mark_employee_left_db,
     parse_permissions_str,
     publish_app_release_to_db,
     query_final_attendance_summary,
@@ -3099,7 +3100,8 @@ class AttendanceApp(tk.Tk):
         self.mst_tree.configure(yscrollcommand=sb.set, xscrollcommand=sb_x.set)
         self.mst_tree.grid(row=0, column=0, sticky="nsew")
         self.mst_tree.bind("<Button-1>", self._on_mst_tree_click)
-        self.mst_tree.bind("<Double-1>", lambda _e: self._open_edit_employee_dialog())
+        self.mst_tree.bind("<Double-1>", self._on_mst_double_click)
+        self.mst_tree.bind("<Button-3>", lambda e: self._on_emp_tree_right_click(e, self.mst_tree))
         sb.grid(row=0, column=1, sticky="ns")
         sb_x.grid(row=1, column=0, sticky="ew")
 
@@ -6289,6 +6291,7 @@ class AttendanceApp(tk.Tk):
         hsb.grid(row=1, column=0, sticky="ew")
         self.comp_assign_tree.bind("<Button-1>", self._on_comp_assign_click)
         self.comp_assign_tree.bind("<Double-1>", self._on_comp_assign_double_click)
+        self.comp_assign_tree.bind("<Button-3>", lambda e: self._on_emp_tree_right_click(e, self.comp_assign_tree))
 
         self._refresh_companies_list()
         self.after(180, self._refresh_comp_assign_tree)
@@ -6509,100 +6512,264 @@ class AttendanceApp(tk.Tk):
         except Exception as exc:
             messagebox.showerror("Scan Failed", str(exc))
 
+    def _on_mst_double_click(self, event: tk.Event) -> None:
+        item = self.mst_tree.identify_row(event.y)
+        if not item:
+            self._open_edit_employee_dialog()
+            return
+        vals = self.mst_tree.item(item, "values")
+        if vals and len(vals) > 1:
+            self._open_full_employee_editor(norm_id(str(vals[1])))
+
     def _on_comp_assign_double_click(self, event: tk.Event) -> None:
         item = self.comp_assign_tree.identify_row(event.y)
         if not item:
             return
-        nid = str(item)
+        self._open_full_employee_editor(str(item))
+
+    def _on_emp_tree_right_click(self, event: tk.Event, tree: ttk.Treeview) -> None:
+        item = tree.identify_row(event.y)
+        if not item:
+            return
+        tree.selection_set(item)
+        if tree is self.mst_tree:
+            vals = tree.item(item, "values")
+            nid = norm_id(str(vals[1])) if vals and len(vals) > 1 else ""
+        else:
+            nid = str(item)
+        if not nid:
+            return
+
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(
+            label="Edit Employee Record...",
+            command=lambda: self._open_full_employee_editor(nid),
+        )
+        menu.add_command(
+            label="Mark as LEFT (with Date of Exit)...",
+            command=lambda: self._quick_mark_left_with_exit_date(nid),
+        )
+        comp_sub = tk.Menu(menu, tearoff=0)
+        for c_code in get_company_codes():
+            comp_sub.add_command(
+                label=c_code,
+                command=lambda cc=c_code: self._quick_assign_single_company(nid, cc),
+            )
+        menu.add_cascade(label="Assign Company", menu=comp_sub)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _quick_assign_single_company(self, nid: str, company_code: str) -> None:
         master_map = merged_master(self.policy)
         sk = getattr(self, "_comp_assign_skipped_cache", {}).get(nid, {})
         rec = master_map.get(nid)
         if rec:
-            cur_raw, cur_nm, cur_dp, cur_cp, cur_tp, cur_rg, cur_sc = (
-                rec[3] or nid, rec[0] or rec[2], rec[1], rec[5] or "NONE", rec[4] or "ESSL", rec[6], rec[9]
-            )
+            base = list(rec)
+            while len(base) < 10:
+                base.append("")
+            base[5] = company_code
+        else:
+            nm = str(sk.get("emp_name") or nid).strip()
+            raw_id = str(sk.get("raw_emp_id") or nid).strip()
+            dp = str(sk.get("dept") or "").strip()
+            tp = str(sk.get("emp_type") or "ESSL").strip()
+            base = [nm, dp, nm, raw_id, tp, company_code, "", "", "No", ""]
+        self.policy.custom_master[nid] = tuple(base)
+        save_config(self.policy)
+        sync_master_to_db(self.policy)
+        assign_company_in_master_db([nid], company_code)
+        remove_skipped_generation_employees([nid])
+        self._audit("ASSIGN_MASTER_COMPANY", "master_employees", target_record=nid, details=f"Company={company_code}")
+        self._refresh_comp_assign_tree()
+        if hasattr(self, "mst_tree"):
+            self._refresh_master_tree()
+        if hasattr(self, "final_tree"):
+            self.after(150, self._refresh_final_attendance)
+
+    def _quick_mark_left_with_exit_date(self, nid: str) -> None:
+        master_map = merged_master(self.policy)
+        sk = getattr(self, "_comp_assign_skipped_cache", {}).get(nid, {})
+        rec = master_map.get(nid)
+        emp_name = (rec[0] or rec[2]) if rec else str(sk.get("emp_name") or nid)
+        raw_id = (rec[3] or nid) if rec else str(sk.get("raw_emp_id") or nid)
+
+        dlg = tk.Toplevel(self)
+        dlg.title(f"Mark LEFT — {raw_id} ({emp_name})")
+        self._setup_modal_dialog(dlg, width=380, height=175)
+        frm = ttk.Frame(dlg, style="Card.TFrame", padding=14)
+        frm.pack(fill="both", expand=True)
+        frm.columnconfigure(1, weight=1)
+        ttk.Label(frm, text=f"Employee: {raw_id} | {emp_name}", style="Card.TLabel", font=("Segoe UI", 9, "bold")).grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 8),
+        )
+        ttk.Label(frm, text="Date of Exit (YYYY-MM-DD):", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
+        v_exit = tk.StringVar(value=dt_mod.date.today().isoformat())
+        ttk.Entry(frm, textvariable=v_exit, width=16).grid(row=1, column=1, sticky="ew", padx=8, pady=4)
+
+        def _confirm() -> None:
+            ex_dt = v_exit.get().strip()
+            self.policy.custom_left_ids[nid] = f"{emp_name} (Exit: {ex_dt})" if ex_dt else emp_name
+            if not rec:
+                self.policy.custom_master[nid] = (emp_name, str(sk.get("dept") or ""), emp_name, raw_id, str(sk.get("emp_type") or "ESSL"), "NONE", "", "", "No", "")
+            save_config(self.policy)
+            sync_master_to_db(self.policy)
+            mark_employee_left_db(nid, exit_date=ex_dt)
+            self._audit("MARK_LEFT", "master_employees", target_record=raw_id, details=f"ExitDate={ex_dt}")
+            dlg.destroy()
+            self._refresh_comp_assign_tree()
+            if hasattr(self, "mst_tree"):
+                self._refresh_master_tree()
+            self._refresh_kpi_cards()
+
+        bf = ttk.Frame(frm, style="Card.TFrame")
+        bf.grid(row=2, column=0, columnspan=2, sticky="e", pady=(10, 0))
+        ttk.Button(bf, text="Mark LEFT & Sync DB", style="Danger.TButton", command=_confirm).pack(side="left", padx=(0, 8))
+        ttk.Button(bf, text="Cancel", style="Secondary.TButton", command=dlg.destroy).pack(side="left")
+
+    def _open_full_employee_editor(self, nid: str) -> None:
+        master_map = merged_master(self.policy)
+        sk = getattr(self, "_comp_assign_skipped_cache", {}).get(nid, {})
+        rec = master_map.get(nid)
+        if rec:
+            cur_nm = rec[0] or rec[2]
+            cur_dp = rec[1]
+            cur_es = rec[2] or cur_nm
+            cur_raw = rec[3] or nid
+            cur_tp = rec[4] or "ESSL"
+            cur_cp = rec[5] or "NONE"
+            cur_rg = rec[6]
+            cur_bl = rec[7]
+            cur_co = rec[8] or "No"
+            cur_sc = rec[9]
+            cur_em = self.policy.emp_emails.get(nid, "")
         else:
             cur_raw = str(sk.get("raw_emp_id") or nid)
             cur_nm = str(sk.get("emp_name") or nid)
+            cur_es = cur_nm
             cur_dp = str(sk.get("dept") or "")
             cur_cp = "NONE"
             cur_tp = str(sk.get("emp_type") or "ESSL")
-            cur_rg, cur_sc = "", ""
+            cur_rg, cur_bl, cur_co, cur_sc, cur_em = "", "", "No", "", ""
+
+        is_cur_left = is_left_id(nid, self.policy) or nid in get_db_left_ids()
+        cur_exit_dt = ""
+        left_lbl = str(self.policy.custom_left_ids.get(nid, ""))
+        if "(Exit:" in left_lbl:
+            cur_exit_dt = left_lbl.split("(Exit:", 1)[1].rstrip(")").strip()
 
         dlg = tk.Toplevel(self)
-        dlg.title(f"Edit & Assign Company — {cur_raw} ({cur_nm})")
-        self._setup_modal_dialog(dlg, width=460, height=340)
+        dlg.title(f"Edit Employee Record — {cur_raw} ({cur_nm})")
+        self._setup_modal_dialog(dlg, width=520, height=540)
         frm = ttk.Frame(dlg, style="Card.TFrame", padding=14)
         frm.pack(fill="both", expand=True)
         frm.columnconfigure(1, weight=1)
 
         v_nm = tk.StringVar(value=cur_nm)
+        v_es = tk.StringVar(value=cur_es)
         v_dp = tk.StringVar(value=cur_dp)
         v_cp = tk.StringVar(value=cur_cp if cur_cp != "NONE" else (get_company_codes() or ["IAM"])[0])
         v_tp = tk.StringVar(value=cur_tp)
         v_rg = tk.StringVar(value=cur_rg)
+        v_bl = tk.StringVar(value=cur_bl)
+        v_co = tk.StringVar(value=cur_co if cur_co in ("Yes", "No") else "No")
         v_sc = tk.StringVar(value=cur_sc)
+        v_em = tk.StringVar(value=cur_em)
+        v_left = tk.BooleanVar(value=is_cur_left)
+        v_exit = tk.StringVar(value=cur_exit_dt or (dt_mod.date.today().isoformat() if is_cur_left else ""))
 
+        ttk.Label(frm, text="Emp ID:", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=3)
+        ttk.Label(frm, text=cur_raw, style="Card.TLabel", font=("Segoe UI", 9, "bold")).grid(
+            row=0, column=1, sticky="w", padx=8, pady=3,
+        )
         for ri, (lbl, var) in enumerate((
-            ("Emp ID:", None),
-            ("Employee Name:", v_nm),
+            ("MIS / Full Name:", v_nm),
+            ("ESSL Name:", v_es),
             ("Department:", v_dp),
             ("Region:", v_rg),
-        )):
-            ttk.Label(frm, text=lbl, style="Card.TLabel").grid(row=ri, column=0, sticky="w", pady=4)
-            if var is None:
-                ttk.Label(frm, text=cur_raw, style="Card.TLabel", font=("Segoe UI", 9, "bold")).grid(
-                    row=ri, column=1, sticky="w", padx=8, pady=4,
-                )
-            else:
-                ttk.Entry(frm, textvariable=var).grid(row=ri, column=1, sticky="ew", padx=8, pady=4)
+            ("Base Location:", v_bl),
+            ("E-mail:", v_em),
+        ), start=1):
+            ttk.Label(frm, text=lbl, style="Card.TLabel").grid(row=ri, column=0, sticky="w", pady=3)
+            ttk.Entry(frm, textvariable=var).grid(row=ri, column=1, sticky="ew", padx=8, pady=3)
 
-        ttk.Label(frm, text="Company:", style="Card.TLabel").grid(row=4, column=0, sticky="w", pady=4)
+        ttk.Label(frm, text="Company:", style="Card.TLabel").grid(row=7, column=0, sticky="w", pady=3)
         ttk.Combobox(frm, textvariable=v_cp, values=get_company_codes(include_none=True), state="readonly").grid(
-            row=4, column=1, sticky="ew", padx=8, pady=4,
+            row=7, column=1, sticky="ew", padx=8, pady=3,
         )
-        ttk.Label(frm, text="Type:", style="Card.TLabel").grid(row=5, column=0, sticky="w", pady=4)
+        ttk.Label(frm, text="Type:", style="Card.TLabel").grid(row=8, column=0, sticky="w", pady=3)
         ttk.Combobox(frm, textvariable=v_tp, values=["ESSL", "EFSR", "ESSL+EFSR"], state="readonly").grid(
-            row=5, column=1, sticky="ew", padx=8, pady=4,
+            row=8, column=1, sticky="ew", padx=8, pady=3,
         )
-        ttk.Label(frm, text="Scheme:", style="Card.TLabel").grid(row=6, column=0, sticky="w", pady=4)
+        ttk.Label(frm, text="Scheme:", style="Card.TLabel").grid(row=9, column=0, sticky="w", pady=3)
         ttk.Combobox(frm, textvariable=v_sc, values=[""] + ACTIVE_SCHEMES).grid(
-            row=6, column=1, sticky="ew", padx=8, pady=4,
+            row=9, column=1, sticky="ew", padx=8, pady=3,
         )
+        ttk.Label(frm, text="CO Applicable:", style="Card.TLabel").grid(row=10, column=0, sticky="w", pady=3)
+        ttk.Combobox(frm, textvariable=v_co, values=["No", "Yes"], state="readonly").grid(
+            row=10, column=1, sticky="ew", padx=8, pady=3,
+        )
+
+        left_box = ttk.LabelFrame(frm, text=" Exit / LEFT Status ", padding=6)
+        left_box.grid(row=11, column=0, columnspan=2, sticky="ew", pady=(6, 4))
+        left_box.columnconfigure(2, weight=1)
+        ttk.Checkbutton(left_box, text="Mark as LEFT", variable=v_left, style="Card.TCheckbutton").grid(
+            row=0, column=0, sticky="w", padx=(0, 10),
+        )
+        ttk.Label(left_box, text="Date of Exit (YYYY-MM-DD):", style="Card.TLabel").grid(row=0, column=1, sticky="w")
+        ttk.Entry(left_box, textvariable=v_exit, width=14).grid(row=0, column=2, sticky="ew", padx=(6, 0))
 
         def _save() -> None:
-            comp_val = (v_cp.get() or "").strip().upper()
-            if not comp_val or comp_val == "NONE":
-                messagebox.showwarning("Select Company", "Please choose a valid Company.", parent=dlg)
-                return
-            base = list(rec) if rec else ["", "", "", cur_raw, "ESSL", comp_val, "", "", "No", ""]
-            while len(base) < 10:
-                base.append("")
-            base[0] = v_nm.get().strip() or cur_raw
-            base[1] = v_dp.get().strip()
-            base[2] = base[2] or base[0]
-            base[3] = base[3] or cur_raw
-            base[4] = v_tp.get().strip() or "ESSL"
-            base[5] = comp_val
-            base[6] = v_rg.get().strip()
-            base[9] = v_sc.get().strip()
-            self.policy.custom_master[nid] = tuple(base)
+            comp_val = (v_cp.get() or "").strip().upper() or "NONE"
+            nm_val = v_nm.get().strip() or cur_raw
+            es_val = v_es.get().strip() or nm_val
+            self.policy.custom_master[nid] = (
+                nm_val, v_dp.get().strip(), es_val, cur_raw,
+                v_tp.get().strip() or "ESSL", comp_val, v_rg.get().strip(),
+                v_bl.get().strip(), v_co.get().strip() or "No", v_sc.get().strip(),
+            )
+            em_val = v_em.get().strip()
+            if em_val:
+                self.policy.emp_emails[nid] = em_val
+            else:
+                self.policy.emp_emails.pop(nid, None)
+
+            marked_left = bool(v_left.get())
+            ex_dt = v_exit.get().strip()
+            if marked_left:
+                self.policy.custom_left_ids[nid] = f"{nm_val} (Exit: {ex_dt})" if ex_dt else nm_val
+            else:
+                self.policy.custom_left_ids.pop(nid, None)
+
             save_config(self.policy)
             sync_master_to_db(self.policy)
-            assign_company_in_master_db([nid], comp_val)
-            remove_skipped_generation_employees([nid])
-            self._audit("EDIT_COMPANY_ASSIGN", "master_employees", target_record=cur_raw, details=f"Company={comp_val}")
+            if marked_left:
+                mark_employee_left_db(nid, exit_date=ex_dt)
+            elif comp_val != "NONE":
+                assign_company_in_master_db([nid], comp_val)
+                remove_skipped_generation_employees([nid])
+            self._audit(
+                "EDIT_EMP_RECORD", "master_employees", target_record=cur_raw,
+                details=f"Company={comp_val}, LEFT={marked_left}, Exit={ex_dt}",
+            )
             dlg.destroy()
             self._refresh_comp_assign_tree()
             if hasattr(self, "mst_tree"):
                 self._refresh_master_tree()
             if hasattr(self, "final_tree"):
                 self.after(150, self._refresh_final_attendance)
+            self._refresh_kpi_cards()
 
         bf = ttk.Frame(frm, style="Card.TFrame")
-        bf.grid(row=7, column=0, columnspan=2, sticky="e", pady=(10, 0))
+        bf.grid(row=12, column=0, columnspan=2, sticky="e", pady=(10, 0))
         ttk.Button(bf, text="Save & Sync to DB", style="Primary.TButton", command=_save).pack(side="left", padx=(0, 8))
         ttk.Button(bf, text="Cancel", style="Secondary.TButton", command=dlg.destroy).pack(side="left")
+        dlg.update_idletasks()
+        rw = max(520, dlg.winfo_reqwidth() + 20)
+        rh = max(540, dlg.winfo_reqheight() + 20)
+        dlg.minsize(rw, rh)
+        dlg.geometry(f"{rw}x{rh}")
 
     def _export_company_mapping(self) -> None:
         master_map = merged_master(self.policy)
