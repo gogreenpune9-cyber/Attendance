@@ -704,25 +704,22 @@ class AttendanceApp(tk.Tk):
                 self._tv_hdr_font = tkfont.Font(family="Segoe UI", size=9, weight="bold")
             cf, hf = self._tv_cell_font, self._tv_hdr_font
             mins = min_widths or {}
-            items = tree.get_children()[:500]
+            items = tree.get_children()[:120]
+            longest: list[str] = ["" for _ in cols]
+            for iid in items:
+                vals = tree.item(iid, "values")
+                for idx in range(min(len(cols), len(vals))):
+                    txt = str(vals[idx] if vals[idx] is not None else "")
+                    if len(txt) > len(longest[idx]):
+                        longest[idx] = txt
             for idx, col in enumerate(cols):
                 hdr_txt = str(tree.heading(col, "text") or "")
                 hdr_w = hf.measure(hdr_txt) + 20
                 if col == "sel":
                     hdr_w = max(hdr_w, 36)
                 floor_w = max(hdr_w, mins.get(col, 0))
-                best_w = floor_w
-                for iid in items:
-                    vals = tree.item(iid, "values")
-                    if idx < len(vals):
-                        txt = str(vals[idx] if vals[idx] is not None else "")
-                        if txt:
-                            cw = cf.measure(txt) + 18
-                            if cw > best_w:
-                                best_w = cw
-                best_w = min(best_w, max_col_width)
-                if best_w < floor_w:
-                    best_w = floor_w
+                cw = (cf.measure(longest[idx]) + 18) if longest[idx] else floor_w
+                best_w = min(max(cw, floor_w), max_col_width)
                 tree.column(col, width=best_w, minwidth=floor_w, stretch=False)
         except Exception:
             pass
@@ -5822,7 +5819,7 @@ class AttendanceApp(tk.Tk):
         ttk.Label(r1, text="Search:", style="Card.TLabel").pack(side="left", padx=(0, 4))
         s_ent = ttk.Entry(r1, textvariable=self.final_search_var, width=22)
         s_ent.pack(side="left", padx=(0, 6))
-        s_ent.bind("<KeyRelease>", lambda _e: self._refresh_final_attendance())
+        s_ent.bind("<KeyRelease>", lambda _e: self._schedule_final_filter())
         ttk.Button(
             r1, text="Clear",
             command=lambda: (self.final_search_var.set(""), self._refresh_final_attendance()),
@@ -5916,41 +5913,54 @@ class AttendanceApp(tk.Tk):
             y = dt_mod.date.today().year
         return y, m
 
-    def _refresh_final_attendance(self) -> None:
+    def _schedule_final_filter(self) -> None:
+        aft = getattr(self, "_final_search_after", None)
+        if aft is not None:
+            try:
+                self.after_cancel(aft)
+            except Exception:
+                pass
+        self._final_search_after = self.after(140, lambda: self._refresh_final_attendance(use_cache=True))
+
+    def _refresh_final_attendance(self, use_cache: bool = False) -> None:
         if not hasattr(self, "final_tree"):
             return
         year, month = self._get_final_period()
         comp = (self.final_comp_var.get() or "ALL").strip()
         q = (self.final_search_var.get() or "").strip().lower()
+        cache_key = (year, month, comp)
 
-        lock_info = is_month_locked(year, month)
-        if lock_info:
-            self.final_lock_status_var.set(
-                f"Status: LOCKED by {lock_info.get('locked_by') or '-'} ({lock_info.get('locked_at') or ''})"
-            )
-            self.btn_upload_final.configure(state="disabled")
-            self.btn_lock_final.configure(state="disabled")
-            is_admin = bool(self.current_user and str(self.current_user.get("role", "")) == "Admin")
-            self.btn_unlock_final.configure(state="normal" if is_admin else "disabled")
-        else:
-            self.final_lock_status_var.set("Status: UNLOCKED (Editable — upload or update before locking)")
-            self.btn_upload_final.configure(state="normal")
-            self.btn_lock_final.configure(state="normal")
-            self.btn_unlock_final.configure(state="disabled")
+        if not use_cache or getattr(self, "_final_cache_key", None) != cache_key or not hasattr(self, "_final_cache_rows"):
+            lock_info = is_month_locked(year, month)
+            if lock_info:
+                self.final_lock_status_var.set(
+                    f"Status: LOCKED by {lock_info.get('locked_by') or '-'} ({lock_info.get('locked_at') or ''})"
+                )
+                self.btn_upload_final.configure(state="disabled")
+                self.btn_lock_final.configure(state="disabled")
+                is_admin = bool(self.current_user and str(self.current_user.get("role", "")) == "Admin")
+                self.btn_unlock_final.configure(state="normal" if is_admin else "disabled")
+            else:
+                self.final_lock_status_var.set("Status: UNLOCKED (Editable — upload or update before locking)")
+                self.btn_upload_final.configure(state="normal")
+                self.btn_lock_final.configure(state="normal")
+                self.btn_unlock_final.configure(state="disabled")
 
-        snap = get_final_attendance_snapshot_meta(year, month)
-        if snap:
-            self.final_snap_status_var.set(
-                f"Uploaded Final Sheet: {snap.get('file_name')} "
-                f"(by {snap.get('uploaded_by') or '-'} at {snap.get('uploaded_at') or ''})"
-            )
-        else:
-            self.final_snap_status_var.set("Source: Live DB Attendance Records (No uploaded final sheet yet)")
+            snap = get_final_attendance_snapshot_meta(year, month)
+            if snap:
+                self.final_snap_status_var.set(
+                    f"Uploaded Final Sheet: {snap.get('file_name')} "
+                    f"(by {snap.get('uploaded_by') or '-'} at {snap.get('uploaded_at') or ''})"
+                )
+            else:
+                self.final_snap_status_var.set("Source: Live DB Attendance Records (No uploaded final sheet yet)")
+            self._final_cache_rows = query_final_attendance_summary(year, month, company=comp)
+            self._final_cache_key = cache_key
 
         for item in self.final_tree.get_children():
             self.final_tree.delete(item)
 
-        rows = query_final_attendance_summary(year, month, company=comp)
+        rows = self._final_cache_rows
         shown = 0
         for r in rows:
             hay = f"{r.get('emp_id', '')} {r.get('name', '')} {r.get('department', '')} {r.get('company', '')}".lower()
@@ -6188,7 +6198,7 @@ class AttendanceApp(tk.Tk):
         ttk.Label(flt, text="Partial Search (ID / Name / Dept / Comp):", style="Card.TLabel").pack(side="left", padx=(0, 4))
         s_ent = ttk.Entry(flt, textvariable=self.comp_assign_search_var, width=26)
         s_ent.pack(side="left", padx=(0, 6))
-        s_ent.bind("<KeyRelease>", lambda _e: self._refresh_comp_assign_tree())
+        s_ent.bind("<KeyRelease>", lambda _e: self._schedule_comp_assign_filter())
         ttk.Button(
             flt, text="Clear", style="Secondary.TButton",
             command=lambda: (self.comp_assign_search_var.set(""), self._refresh_comp_assign_tree()),
@@ -6304,7 +6314,16 @@ class AttendanceApp(tk.Tk):
         except Exception as exc:
             messagebox.showerror("Cannot Delete", str(exc))
 
-    def _refresh_comp_assign_tree(self) -> None:
+    def _schedule_comp_assign_filter(self) -> None:
+        aft = getattr(self, "_comp_assign_after", None)
+        if aft is not None:
+            try:
+                self.after_cancel(aft)
+            except Exception:
+                pass
+        self._comp_assign_after = self.after(140, lambda: self._refresh_comp_assign_tree(use_cache=True))
+
+    def _refresh_comp_assign_tree(self, use_cache: bool = False) -> None:
         if not hasattr(self, "comp_assign_tree"):
             return
         for item in self.comp_assign_tree.get_children():
@@ -6312,43 +6331,46 @@ class AttendanceApp(tk.Tk):
         only_none = self.comp_assign_mode_var.get().startswith("NONE")
         terms = (self.comp_assign_search_var.get() or "").strip().lower().split()
 
-        master_map = merged_master(self.policy)
-        self._comp_assign_skipped_cache: dict[str, dict[str, object]] = {}
-        display_rows: list[tuple[str, str, str, str, str, str, str, str]] = []
+        if not use_cache or getattr(self, "_comp_assign_cache_mode", None) != only_none or not hasattr(self, "_comp_assign_cache_rows"):
+            master_map = merged_master(self.policy)
+            self._comp_assign_skipped_cache: dict[str, dict[str, object]] = {}
+            display_rows: list[tuple[str, str, str, str, str, str, str, str]] = []
 
-        for nid, rec in sorted(master_map.items(), key=lambda kv: (kv[1][5] or "NONE", (kv[1][0] or kv[1][2]).upper())):
-            if is_left_id(nid, self.policy):
-                continue
-            name = (rec[0] or rec[2] or "").strip()
-            dept = (rec[1] or "").strip()
-            raw_id = (rec[3] or nid).strip()
-            typ = (rec[4] or "").strip()
-            comp = (rec[5] or "NONE").strip().upper() or "NONE"
-            reg = (rec[6] or "").strip()
-            if only_none and comp != "NONE":
-                continue
-            st = "Unassigned (Master)" if comp == "NONE" else "Active"
-            display_rows.append((nid, raw_id, name, dept, comp, typ, reg, st))
-
-        if only_none:
-            for sk in list_skipped_generation_employees():
-                nid = str(sk.get("emp_id") or "").strip()
-                if not nid or is_left_id(nid, self.policy):
+            for nid, rec in sorted(master_map.items(), key=lambda kv: (kv[1][5] or "NONE", (kv[1][0] or kv[1][2]).upper())):
+                if is_left_id(nid, self.policy):
                     continue
-                m_rec = master_map.get(nid)
-                if m_rec and (m_rec[5] or "").strip().upper() not in ("", "NONE"):
+                name = (rec[0] or rec[2] or "").strip()
+                dept = (rec[1] or "").strip()
+                raw_id = (rec[3] or nid).strip()
+                typ = (rec[4] or "").strip()
+                comp = (rec[5] or "NONE").strip().upper() or "NONE"
+                reg = (rec[6] or "").strip()
+                if only_none and comp != "NONE":
                     continue
-                self._comp_assign_skipped_cache[nid] = sk
-                if m_rec:
-                    continue  # Already added above as Unassigned (Master)
-                raw_id = str(sk.get("raw_emp_id") or nid).strip()
-                name = str(sk.get("emp_name") or "").strip()
-                dept = str(sk.get("dept") or "").strip()
-                typ = str(sk.get("emp_type") or "ESSL").strip()
-                reason = str(sk.get("reason") or "Skipped (Generate)").strip()
-                display_rows.append((nid, raw_id, name, dept, "NONE", typ, "", reason))
+                st = "Unassigned (Master)" if comp == "NONE" else "Active"
+                display_rows.append((nid, raw_id, name, dept, comp, typ, reg, st))
 
-        for nid, raw_id, name, dept, comp, typ, reg, st in display_rows:
+            if only_none:
+                for sk in list_skipped_generation_employees():
+                    nid = str(sk.get("emp_id") or "").strip()
+                    if not nid or is_left_id(nid, self.policy):
+                        continue
+                    m_rec = master_map.get(nid)
+                    if m_rec and (m_rec[5] or "").strip().upper() not in ("", "NONE"):
+                        continue
+                    self._comp_assign_skipped_cache[nid] = sk
+                    if m_rec:
+                        continue  # Already added above as Unassigned (Master)
+                    raw_id = str(sk.get("raw_emp_id") or nid).strip()
+                    name = str(sk.get("emp_name") or "").strip()
+                    dept = str(sk.get("dept") or "").strip()
+                    typ = str(sk.get("emp_type") or "ESSL").strip()
+                    reason = str(sk.get("reason") or "Skipped (Generate)").strip()
+                    display_rows.append((nid, raw_id, name, dept, "NONE", typ, "", reason))
+            self._comp_assign_cache_rows = display_rows
+            self._comp_assign_cache_mode = only_none
+
+        for nid, raw_id, name, dept, comp, typ, reg, st in self._comp_assign_cache_rows:
             hay = f"{raw_id} {nid} {name} {dept} {comp} {typ} {reg} {st}".lower()
             if terms and not all(t in hay for t in terms):
                 continue
@@ -6737,7 +6759,7 @@ class AttendanceApp(tk.Tk):
 
         dlg = tk.Toplevel(self)
         dlg.title("Application Users — Create, Edit, Permissions & Deactivate")
-        self._setup_modal_dialog(dlg, width=840, height=580)
+        self._setup_modal_dialog(dlg, width=860, height=640)
         frm = ttk.Frame(dlg, style="Card.TFrame", padding=14)
         frm.pack(fill="both", expand=True)
 
@@ -6778,6 +6800,9 @@ class AttendanceApp(tk.Tk):
                 pv.set(pk in defs)
 
         role_cb.bind("<<ComboboxSelected>>", _on_role_change)
+
+        btns = ttk.Frame(frm, style="Card.TFrame")
+        btns.pack(side="bottom", fill="x", pady=(6, 0))
 
         tf = ttk.Frame(frm, style="Card.TFrame")
         tf.pack(fill="both", expand=True, pady=4)
@@ -6924,8 +6949,6 @@ class AttendanceApp(tk.Tk):
         ttk.Button(act_top, text="+ Create User", style="Primary.TButton", command=_create).pack(side="left", padx=(0, 6))
         ttk.Button(act_top, text="Update Selected", style="Secondary.TButton", command=_edit).pack(side="left")
 
-        btns = ttk.Frame(frm, style="Card.TFrame")
-        btns.pack(fill="x", pady=(6, 0))
         ttk.Button(btns, text="Deactivate", style="Danger.TButton", command=lambda: _set_active(False)).pack(side="left", padx=(0, 6))
         ttk.Button(btns, text="Activate", style="Primary.TButton", command=lambda: _set_active(True)).pack(side="left", padx=(0, 6))
         ttk.Button(btns, text="Delete User", style="Danger.TButton", command=_delete).pack(side="left", padx=(0, 6))
@@ -6962,6 +6985,9 @@ class AttendanceApp(tk.Tk):
             state="readonly", width=16,
         )
         cb.pack(side="left")
+
+        btns = ttk.Frame(frm, style="Card.TFrame")
+        btns.pack(side="bottom", fill="x", pady=(6, 0))
 
         tf = ttk.Frame(frm, style="Card.TFrame")
         tf.pack(fill="both", expand=True, pady=4)
@@ -7056,6 +7082,9 @@ class AttendanceApp(tk.Tk):
         cnt_lbl = ttk.Label(top, text="", style="Muted.TLabel")
         cnt_lbl.pack(side="left")
         ttk.Button(top, text="Open Excel", style="Secondary.TButton", command=lambda: self._open_path(register_path)).pack(side="right")
+
+        btns = ttk.Frame(frm, style="Card.TFrame")
+        btns.pack(side="bottom", fill="x", pady=(6, 0))
 
         tf = ttk.Frame(frm, style="Card.TFrame")
         tf.pack(fill="both", expand=True, pady=4)
