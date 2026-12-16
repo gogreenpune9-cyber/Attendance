@@ -340,6 +340,22 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS final_attendance_snapshots (
+            year INTEGER NOT NULL,
+            month INTEGER NOT NULL,
+            file_name TEXT NOT NULL,
+            file_blob BLOB NOT NULL,
+            sha256 TEXT NOT NULL,
+            file_size INTEGER NOT NULL,
+            uploaded_by TEXT NOT NULL DEFAULT '',
+            uploaded_at TEXT NOT NULL,
+            note TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (year, month)
+        )
+        """
+    )
     conn.commit()
     _INITIALIZED_DBS.add(cache_key)
     return conn
@@ -1373,6 +1389,7 @@ ALL_APP_PERMISSIONS: list[tuple[str, str]] = [
     ("mail", "6. Send Mail"),
     ("deviations", "7. Deviations"),
     ("comp_off", "8. Comp-OFF Register"),
+    ("final_att", "9. Final Attendance"),
     ("manage_users", "Manage App Users"),
 ]
 
@@ -1810,5 +1827,159 @@ def extract_app_release_exe(version: str, dest_path: Path, db_file: Path | None 
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_bytes(blob)
         return out_p
+    finally:
+        conn.close()
+
+
+def save_final_attendance_snapshot(
+    year: int,
+    month: int,
+    file_path: Path,
+    uploaded_by: str = "",
+    note: str = "",
+    db_file: Path | None = None,
+) -> dict[str, object]:
+    """Store an uploaded/finalised Excel workbook for (year, month) in final_attendance_snapshots."""
+    src = Path(file_path)
+    if not src.exists() or not src.is_file():
+        raise ValueError(f"Final attendance file not found: {file_path}")
+    blob = src.read_bytes()
+    sha = hashlib.sha256(blob).hexdigest()
+    now_iso = dt_mod.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    up_by = (uploaded_by or os.environ.get("USERNAME", "Admin")).strip()
+    conn = get_connection(db_file)
+    try:
+        conn.execute(
+            """
+            INSERT INTO final_attendance_snapshots (
+                year, month, file_name, file_blob, sha256, file_size, uploaded_by, uploaded_at, note
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(year, month) DO UPDATE SET
+                file_name = excluded.file_name,
+                file_blob = excluded.file_blob,
+                sha256 = excluded.sha256,
+                file_size = excluded.file_size,
+                uploaded_by = excluded.uploaded_by,
+                uploaded_at = excluded.uploaded_at,
+                note = excluded.note
+            """,
+            (int(year), int(month), src.name, sqlite3.Binary(blob), sha, len(blob), up_by, now_iso, note.strip()),
+        )
+        conn.commit()
+        return {"year": int(year), "month": int(month), "file_name": src.name, "file_size": len(blob), "uploaded_at": now_iso}
+    finally:
+        conn.close()
+
+
+def get_final_attendance_snapshot_meta(
+    year: int,
+    month: int,
+    db_file: Path | None = None,
+) -> dict[str, object] | None:
+    """Return metadata (without BLOB) for the stored Final Attendance workbook of (year, month)."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute(
+            """
+            SELECT year, month, file_name, sha256, file_size, uploaded_by, uploaded_at, note
+              FROM final_attendance_snapshots
+             WHERE year = ? AND month = ?
+            """,
+            (int(year), int(month)),
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def extract_final_attendance_snapshot(
+    year: int,
+    month: int,
+    dest_path: Path,
+    db_file: Path | None = None,
+) -> Path:
+    """Extract the stored Final Attendance workbook for (year, month) to dest_path."""
+    conn = get_connection(db_file)
+    try:
+        row = conn.execute(
+            "SELECT file_blob, sha256 FROM final_attendance_snapshots WHERE year = ? AND month = ?",
+            (int(year), int(month)),
+        ).fetchone()
+        if not row:
+            raise ValueError(f"No uploaded Final Attendance snapshot stored for {month:02d}/{year}.")
+        blob = bytes(row[0])
+        if hashlib.sha256(blob).hexdigest() != str(row[1]):
+            raise ValueError("Final Attendance snapshot checksum mismatch.")
+        out_p = Path(dest_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_bytes(blob)
+        return out_p
+    finally:
+        conn.close()
+
+
+def query_final_attendance_summary(
+    year: int,
+    month: int,
+    company: str = "ALL",
+    db_file: Path | None = None,
+) -> list[dict[str, object]]:
+    """Aggregate attendance_records in DB per employee for (year, month) for the Final Attendance tab."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        comp_f = (company or "ALL").strip().upper()
+        if comp_f != "ALL":
+            rows = conn.execute(
+                """
+                SELECT emp_id, raw_emp_id, emp_name, dept, company, scheme, day, status, updated_at
+                  FROM attendance_records
+                 WHERE year = ? AND month = ? AND UPPER(company) = ?
+                 ORDER BY UPPER(company), UPPER(emp_name), day
+                """,
+                (int(year), int(month), comp_f),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT emp_id, raw_emp_id, emp_name, dept, company, scheme, day, status, updated_at
+                  FROM attendance_records
+                 WHERE year = ? AND month = ?
+                 ORDER BY UPPER(company), UPPER(emp_name), day
+                """,
+                (int(year), int(month)),
+            ).fetchall()
+
+        by_emp: dict[str, dict[str, object]] = {}
+        codes = ("P", "LM", "EG", "HD", "A", "L", "WFH", "CO", "COHD", "WO", "PH", "LWP")
+        for r in rows:
+            eid = str(r["emp_id"])
+            entry = by_emp.setdefault(
+                eid,
+                {
+                    "emp_id": str(r["raw_emp_id"] or eid),
+                    "norm_id": eid,
+                    "name": str(r["emp_name"]),
+                    "dept": str(r["dept"]),
+                    "company": str(r["company"]),
+                    "scheme": str(r["scheme"]),
+                    "updated_at": str(r["updated_at"]),
+                    **{c: 0 for c in codes},
+                    "payable": 0.0,
+                },
+            )
+            st = str(r["status"] or "").strip().upper()
+            if st in codes:
+                entry[st] = int(entry[st]) + 1
+            if st in ("P", "LM", "EG", "WFH", "CO", "WO", "PH", "PW", "HW"):
+                entry["payable"] = round(float(entry["payable"]) + 1.0, 2)
+            elif st in ("HD", "COHD", "QD"):
+                entry["payable"] = round(float(entry["payable"]) + 0.5, 2)
+            elif st == "L":
+                entry["payable"] = round(float(entry["payable"]) + 1.0, 2)
+            if str(r["updated_at"]) > str(entry["updated_at"]):
+                entry["updated_at"] = str(r["updated_at"])
+        return list(by_emp.values())
     finally:
         conn.close()

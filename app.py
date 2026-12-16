@@ -34,6 +34,7 @@ from attendance_db import (
     extract_app_release_exe,
     get_comp_off_summary,
     get_db_dir_setting,
+    get_final_attendance_snapshot_meta,
     get_latest_app_release_meta,
     has_admin_user,
     has_app_users,
@@ -51,6 +52,7 @@ from attendance_db import (
     mark_deviations_complete,
     parse_permissions_str,
     publish_app_release_to_db,
+    query_final_attendance_summary,
     reset_app_user_password,
     set_app_user_active,
     set_db_dir_setting,
@@ -72,6 +74,7 @@ from attendance_engine import (
     export_admin_audit_logs_excel,
     export_comp_off_report,
     export_employee_statement,
+    export_final_attendance_from_db,
     export_master_and_left,
     fetch_efsr_from_portal,
     generate_attendance,
@@ -556,6 +559,7 @@ class AttendanceApp(tk.Tk):
         self._build_mail_tab()
         self._build_deviations_tab()
         self._build_comp_off_tab()
+        self._build_final_attendance_tab()
 
         nav_meta = [
             ("\u26A1  1. Generate", "1. Generate", "Create new monthly attendance register from Form J / EFSR"),
@@ -566,10 +570,11 @@ class AttendanceApp(tk.Tk):
             ("\u2709  6. Send Mail", "6. Send Mail", "Scan register deviations and send proof emails via Outlook/SMTP"),
             ("\u26A0  7. Deviations", "7. Deviations", "Track pending/completed attendance deviations in SQLite"),
             ("\U0001F381  8. Comp-OFF Register", "8. Comp-OFF Register", "Track 90-day Comp-OFF grants, dashboard & auto-utilisation"),
+            ("\U0001F4CB  9. Final Attendance", "9. Final Attendance", "Review DB final attendance, upload final sheet, download & lock month"),
         ]
         self._nav_buttons: list[tuple[tk.Button, str, str]] = []
         tab_ids = self.nb.tabs()
-        tab_perm_keys = ["generate", "update", "rules", "leave", "employees", "mail", "deviations", "comp_off"]
+        tab_perm_keys = ["generate", "update", "rules", "leave", "employees", "mail", "deviations", "comp_off", "final_att"]
 
         def _select_tab(idx: int) -> None:
             if 0 <= idx < len(tab_ids):
@@ -1040,8 +1045,28 @@ class AttendanceApp(tk.Tk):
                 self._toggle_log_panel(force=True)
         self.after(0, _append)
 
+    def _on_global_mousewheel(self, event) -> str | None:
+        if not event.delta:
+            return None
+        try:
+            under = self.winfo_containing(event.x_root, event.y_root)
+            if isinstance(under, (ttk.Treeview, tk.Text, scrolledtext.ScrolledText)):
+                return None
+        except Exception:
+            pass
+        for canvas, card in getattr(self, "_scroll_canvases", []):
+            try:
+                if not canvas.winfo_ismapped():
+                    continue
+                if card.winfo_reqheight() > canvas.winfo_height() + 2:
+                    canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+                    return "break"
+            except Exception:
+                continue
+        return None
+
     def _make_scrollable_card(self, tab: ttk.Frame, padding: int = 16) -> ttk.Frame:
-        """Create a vertically scrollable card frame that stretches to the tab width."""
+        """Create a vertically scrollable card frame that stretches to the tab width without empty-space overshoot."""
         canvas = tk.Canvas(tab, bg=self._cur_theme()["bg_card"], highlightthickness=0, borderwidth=0)
         self._themed_canvases.append(canvas)
         vsb = ttk.Scrollbar(tab, orient="vertical", command=canvas.yview)
@@ -1051,21 +1076,26 @@ class AttendanceApp(tk.Tk):
 
         card = ttk.Frame(canvas, style="Card.TFrame", padding=padding)
         win_id = canvas.create_window((0, 0), window=card, anchor="nw")
+        if not hasattr(self, "_scroll_canvases"):
+            self._scroll_canvases: list[tuple[tk.Canvas, ttk.Frame]] = []
+            self.bind_all("<MouseWheel>", self._on_global_mousewheel)
+        self._scroll_canvases.append((canvas, card))
 
-        def _on_card_cfg(_e=None) -> None:
-            canvas.configure(scrollregion=canvas.bbox("all"))
+        def _sync_scroll(_e=None) -> None:
+            cw = max(1, canvas.winfo_width())
+            ch = max(1, canvas.winfo_height())
+            req_h = card.winfo_reqheight()
+            h = max(req_h, ch)
+            canvas.configure(scrollregion=(0, 0, cw, h))
+            if req_h <= ch:
+                canvas.yview_moveto(0.0)
 
         def _on_canvas_cfg(event) -> None:
             canvas.itemconfigure(win_id, width=event.width)
+            _sync_scroll()
 
-        def _on_mousewheel(event) -> None:
-            if event.delta:
-                canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-
-        card.bind("<Configure>", _on_card_cfg)
+        card.bind("<Configure>", _sync_scroll)
         canvas.bind("<Configure>", _on_canvas_cfg)
-        canvas.bind("<Enter>", lambda _e: canvas.bind_all("<MouseWheel>", _on_mousewheel))
-        canvas.bind("<Leave>", lambda _e: canvas.unbind_all("<MouseWheel>"))
         return card
 
     def _open_path(self, path: str, folder_only: bool = False) -> None:
@@ -5718,6 +5748,322 @@ class AttendanceApp(tk.Tk):
         tr.grid(row=0, column=0, sticky="nsew")
         vsb.grid(row=0, column=1, sticky="ns")
         hsb.grid(row=1, column=0, sticky="ew")
+
+    # ── Tab 9: Final Attendance ───────────────────────────────────────────────
+
+    def _build_final_attendance_tab(self) -> None:
+        tab = ttk.Frame(self.nb, style="Card.TFrame")
+        self.nb.add(tab, text="9. Final Attendance")
+
+        wrap = ttk.Frame(tab, style="Card.TFrame", padding=12)
+        wrap.pack(fill="both", expand=True)
+
+        today = dt_mod.date.today()
+        self.final_month_var = tk.StringVar(value=str(today.month))
+        self.final_year_var = tk.StringVar(value=str(today.year))
+        self.final_comp_var = tk.StringVar(value="ALL")
+        self.final_search_var = tk.StringVar()
+        self.final_lock_status_var = tk.StringVar(value="Status: Checking...")
+        self.final_snap_status_var = tk.StringVar(value="Source: Checking...")
+
+        # Filter & Period Bar
+        flt = ttk.LabelFrame(wrap, text=" Month, Filter & Source Status ", padding=8)
+        flt.pack(fill="x", pady=(0, 8))
+
+        r1 = ttk.Frame(flt, style="Card.TFrame")
+        r1.pack(fill="x", pady=(0, 4))
+        ttk.Label(r1, text="Month:", style="Card.TLabel").pack(side="left", padx=(0, 4))
+        m_cb = ttk.Combobox(
+            r1, textvariable=self.final_month_var,
+            values=[str(i) for i in range(1, 13)], width=4, state="readonly",
+        )
+        m_cb.pack(side="left", padx=(0, 10))
+        m_cb.bind("<<ComboboxSelected>>", lambda _e: self._refresh_final_attendance())
+
+        ttk.Label(r1, text="Year:", style="Card.TLabel").pack(side="left", padx=(0, 4))
+        y_vals = [str(y) for y in range(2024, today.year + 2)]
+        y_cb = ttk.Combobox(
+            r1, textvariable=self.final_year_var,
+            values=y_vals, width=6, state="readonly",
+        )
+        y_cb.pack(side="left", padx=(0, 10))
+        y_cb.bind("<<ComboboxSelected>>", lambda _e: self._refresh_final_attendance())
+
+        ttk.Label(r1, text="Company:", style="Card.TLabel").pack(side="left", padx=(0, 4))
+        c_cb = ttk.Combobox(
+            r1, textvariable=self.final_comp_var,
+            values=["ALL", "IAM", "KIAM", "IHRD", "ISDM", "INOV"], width=8, state="readonly",
+        )
+        c_cb.pack(side="left", padx=(0, 10))
+        c_cb.bind("<<ComboboxSelected>>", lambda _e: self._refresh_final_attendance())
+
+        ttk.Label(r1, text="Search:", style="Card.TLabel").pack(side="left", padx=(0, 4))
+        s_ent = ttk.Entry(r1, textvariable=self.final_search_var, width=22)
+        s_ent.pack(side="left", padx=(0, 6))
+        s_ent.bind("<KeyRelease>", lambda _e: self._refresh_final_attendance())
+        ttk.Button(
+            r1, text="Clear",
+            command=lambda: (self.final_search_var.set(""), self._refresh_final_attendance()),
+        ).pack(side="left", padx=(0, 8))
+        ttk.Button(r1, text="Refresh", command=self._refresh_final_attendance).pack(side="right")
+
+        r2 = ttk.Frame(flt, style="Card.TFrame")
+        r2.pack(fill="x")
+        ttk.Label(
+            r2, textvariable=self.final_lock_status_var, style="Card.TLabel",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left", padx=(0, 18))
+        ttk.Label(
+            r2, textvariable=self.final_snap_status_var, style="Card.TLabel",
+        ).pack(side="left")
+
+        # Action Bar (pinned bottom so buttons never disappear on smaller screens)
+        act = ttk.Frame(wrap, style="Card.TFrame")
+        act.pack(side="bottom", fill="x", pady=(8, 0))
+        self.btn_upload_final = ttk.Button(
+            act, text="Upload Final Attendance (.xlsx/.xlsm)",
+            style="Primary.TButton", command=self._upload_final_attendance,
+        )
+        self.btn_upload_final.pack(side="left", padx=(0, 8))
+        ttk.Button(
+            act, text="Download Final Attendance (.xlsx)",
+            style="Primary.TButton", command=self._download_final_attendance,
+        ).pack(side="left", padx=(0, 8))
+        self.btn_lock_final = ttk.Button(
+            act, text="Finalise & Lock Month",
+            command=self._finalise_and_lock_month,
+        )
+        self.btn_lock_final.pack(side="right")
+        self.btn_unlock_final = ttk.Button(
+            act, text="Unlock Month (Admin)",
+            command=self._unlock_final_month,
+        )
+        self.btn_unlock_final.pack(side="right", padx=(0, 8))
+
+        # Summary Treeview
+        tree_frm = ttk.Frame(wrap, style="Card.TFrame")
+        tree_frm.pack(fill="both", expand=True)
+        tree_frm.rowconfigure(0, weight=1)
+        tree_frm.columnconfigure(0, weight=1)
+
+        cols = (
+            "emp_id", "name", "company", "department", "type",
+            "P", "A", "L", "WO", "PH", "CO", "LM", "EG", "HD", "WFH", "OT", "payable",
+        )
+        self.final_tree = ttk.Treeview(tree_frm, columns=cols, show="headings", selectmode="browse")
+        col_specs = [
+            ("emp_id", "Emp ID", 75, "center"),
+            ("name", "Employee Name", 170, "w"),
+            ("company", "Company", 75, "center"),
+            ("department", "Department", 120, "w"),
+            ("type", "Type", 90, "center"),
+            ("P", "P", 48, "center"),
+            ("A", "A", 48, "center"),
+            ("L", "L", 48, "center"),
+            ("WO", "WO", 48, "center"),
+            ("PH", "PH", 48, "center"),
+            ("CO", "CO", 48, "center"),
+            ("LM", "LM", 48, "center"),
+            ("EG", "EG", 48, "center"),
+            ("HD", "HD", 48, "center"),
+            ("WFH", "WFH", 50, "center"),
+            ("OT", "OT", 48, "center"),
+            ("payable", "Payable Days", 90, "center"),
+        ]
+        for c_id, c_lbl, c_w, c_anc in col_specs:
+            self.final_tree.heading(c_id, text=c_lbl)
+            self.final_tree.column(c_id, width=c_w, minwidth=c_w, anchor=c_anc, stretch=False)
+
+        vsb = ttk.Scrollbar(tree_frm, orient="vertical", command=self.final_tree.yview)
+        hsb = ttk.Scrollbar(tree_frm, orient="horizontal", command=self.final_tree.xview)
+        self.final_tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        self.final_tree.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        hsb.grid(row=1, column=0, sticky="ew")
+
+        self._refresh_final_attendance()
+
+    def _get_final_period(self) -> tuple[int, int]:
+        try:
+            m = int(self.final_month_var.get())
+        except Exception:
+            m = dt_mod.date.today().month
+        try:
+            y = int(self.final_year_var.get())
+        except Exception:
+            y = dt_mod.date.today().year
+        return y, m
+
+    def _refresh_final_attendance(self) -> None:
+        if not hasattr(self, "final_tree"):
+            return
+        year, month = self._get_final_period()
+        comp = (self.final_comp_var.get() or "ALL").strip()
+        q = (self.final_search_var.get() or "").strip().lower()
+
+        lock_info = is_month_locked(year, month)
+        if lock_info:
+            self.final_lock_status_var.set(
+                f"Status: LOCKED by {lock_info.get('locked_by') or '-'} ({lock_info.get('locked_at') or ''})"
+            )
+            self.btn_upload_final.configure(state="disabled")
+            self.btn_lock_final.configure(state="disabled")
+            is_admin = bool(self.current_user and str(self.current_user.get("role", "")) == "Admin")
+            self.btn_unlock_final.configure(state="normal" if is_admin else "disabled")
+        else:
+            self.final_lock_status_var.set("Status: UNLOCKED (Editable — upload or update before locking)")
+            self.btn_upload_final.configure(state="normal")
+            self.btn_lock_final.configure(state="normal")
+            self.btn_unlock_final.configure(state="disabled")
+
+        snap = get_final_attendance_snapshot_meta(year, month)
+        if snap:
+            self.final_snap_status_var.set(
+                f"Uploaded Final Sheet: {snap.get('file_name')} "
+                f"(by {snap.get('uploaded_by') or '-'} at {snap.get('uploaded_at') or ''})"
+            )
+        else:
+            self.final_snap_status_var.set("Source: Live DB Attendance Records (No uploaded final sheet yet)")
+
+        for item in self.final_tree.get_children():
+            self.final_tree.delete(item)
+
+        rows = query_final_attendance_summary(year, month, company=comp)
+        shown = 0
+        for r in rows:
+            hay = f"{r.get('emp_id', '')} {r.get('name', '')} {r.get('department', '')} {r.get('company', '')}".lower()
+            if q and q not in hay:
+                continue
+            self.final_tree.insert("", "end", values=(
+                r.get("emp_id", ""),
+                r.get("name", ""),
+                r.get("company", ""),
+                r.get("department", ""),
+                r.get("type", ""),
+                r.get("P", 0),
+                r.get("A", 0),
+                r.get("L", 0),
+                r.get("WO", 0),
+                r.get("PH", 0),
+                r.get("CO", 0),
+                r.get("LM", 0),
+                r.get("EG", 0),
+                r.get("HD", 0),
+                r.get("WFH", 0),
+                r.get("OT", 0),
+                r.get("payable_days", 0.0),
+            ))
+            shown += 1
+        self._autofit_tree_columns(self.final_tree)
+        self._log(f"Final Attendance refreshed for {month:02d}/{year} ({comp}): {shown} employees.")
+
+    def _upload_final_attendance(self) -> None:
+        year, month = self._get_final_period()
+        if is_month_locked(year, month):
+            messagebox.showwarning("Month Locked", f"{month:02d}/{year} is locked. Unlock it first before uploading.")
+            return
+        path = filedialog.askopenfilename(
+            title=f"Upload Final Attendance Workbook ({month:02d}/{year})",
+            filetypes=[("Excel Workbooks", "*.xlsx *.xlsm"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        user_name = (self.current_user or {}).get("username", "") if self.current_user else ""
+        try:
+            res = upload_final_attendance_to_db(
+                path, year=year, month=month, uploaded_by=user_name,
+                note=f"Uploaded via Tab 9 ({month:02d}/{year})",
+            )
+            self._audit(
+                "UPLOAD_FINAL_ATTENDANCE", "final_attendance",
+                target_record=f"{month:02d}/{year}",
+                details=f"File={Path(path).name}, Employees={res.get('employees', 0)}, Records={res.get('records', 0)}",
+            )
+            self._refresh_final_attendance()
+            messagebox.showinfo(
+                "Final Attendance Uploaded",
+                f"Uploaded '{Path(path).name}' to DB for {month:02d}/{year}.\n\n"
+                f"Employees imported: {res.get('employees', 0)}\n"
+                f"Daily records saved: {res.get('records', 0)}\n\n"
+                "DB now uses this attendance as the final attendance for the month.",
+            )
+        except Exception as exc:
+            messagebox.showerror("Upload Failed", str(exc))
+
+    def _download_final_attendance(self) -> None:
+        year, month = self._get_final_period()
+        comp = (self.final_comp_var.get() or "ALL").strip()
+        default_name = f"Final_Attendance_{year}_{month:02d}_{comp}.xlsx"
+        out_path = filedialog.asksaveasfilename(
+            title="Save Final Attendance Workbook",
+            defaultextension=".xlsx",
+            initialfile=default_name,
+            filetypes=[("Excel Workbook", "*.xlsx")],
+        )
+        if not out_path:
+            return
+        try:
+            res = export_final_attendance_from_db(
+                year=year, month=month, out_path=out_path,
+                company=comp, policy=self.policy, prefer_snapshot=True,
+            )
+            self._audit(
+                "DOWNLOAD_FINAL_ATTENDANCE", "final_attendance",
+                target_record=f"{month:02d}/{year}",
+                details=f"Company={comp}, Source={res.get('source')}, File={Path(out_path).name}",
+            )
+            messagebox.showinfo(
+                "Final Attendance Downloaded",
+                f"Saved Final Attendance to:\n{out_path}\n\n"
+                f"Source: {res.get('source')} | Employees: {res.get('employees', 0)}",
+            )
+        except Exception as exc:
+            messagebox.showerror("Download Failed", str(exc))
+
+    def _finalise_and_lock_month(self) -> None:
+        year, month = self._get_final_period()
+        if is_month_locked(year, month):
+            messagebox.showinfo("Already Locked", f"{month:02d}/{year} is already locked.")
+            return
+        rows = query_final_attendance_summary(year, month, company="ALL")
+        if not rows:
+            messagebox.showwarning(
+                "No Attendance Data",
+                f"No attendance records found in DB for {month:02d}/{year}.\n"
+                "Generate/update attendance or upload a Final Attendance sheet first.",
+            )
+            return
+        if not messagebox.askyesno(
+            "Finalise & Lock Month",
+            f"Finalise and lock {month:02d}/{year} ({len(rows)} employees in DB)?\n\n"
+            "Once locked, attendance edits and Final Attendance uploads for this month will be blocked "
+            "unless unlocked by an Admin.",
+        ):
+            return
+        user_name = (self.current_user or {}).get("username", "") if self.current_user else ""
+        lock_month(year, month, locked_by=user_name, note="Finalised via Tab 9 (Final Attendance)")
+        self._audit(
+            "FINALISE_LOCK_MONTH", "month_lock",
+            target_record=f"{month:02d}/{year}",
+            details=f"Employees={len(rows)}",
+        )
+        self._refresh_final_attendance()
+        messagebox.showinfo("Month Finalised & Locked", f"{month:02d}/{year} has been finalised and locked.")
+
+    def _unlock_final_month(self) -> None:
+        if self.current_user and str(self.current_user.get("role", "")) != "Admin":
+            messagebox.showinfo("Admin Only", "Only Admin users can unlock a finalised month.")
+            return
+        year, month = self._get_final_period()
+        if not is_month_locked(year, month):
+            messagebox.showinfo("Not Locked", f"{month:02d}/{year} is not locked.")
+            return
+        if not messagebox.askyesno("Unlock Month", f"Unlock {month:02d}/{year} for editing/re-uploading?"):
+            return
+        unlock_month(year, month)
+        self._audit("UNLOCK_MONTH", "month_lock", target_record=f"{month:02d}/{year}", details="Unlocked via Tab 9")
+        self._refresh_final_attendance()
+        messagebox.showinfo("Month Unlocked", f"{month:02d}/{year} is now unlocked.")
 
     def _open_push_update_dialog(self) -> None:
         if self.current_user and str(self.current_user.get("role", "")) != "Admin":

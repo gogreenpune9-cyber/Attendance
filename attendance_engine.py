@@ -28,7 +28,10 @@ from attendance_db import (
     add_comp_off,
     auto_close_matching_deviations,
     consume_comp_off_row,
+    extract_final_attendance_snapshot,
     get_comp_off_summary,
+    get_connection,
+    get_final_attendance_snapshot_meta,
     is_month_locked,
     list_admin_audit_logs,
     list_available_months,
@@ -37,6 +40,7 @@ from attendance_db import (
     parse_months_input,
     query_proofs_for_months,
     restore_comp_off_state,
+    save_final_attendance_snapshot,
     snapshot_comp_off_state,
     upsert_attendance_rows,
     upsert_master_employees,
@@ -4521,3 +4525,165 @@ def read_register_records_for_review(
                 })
     wb.close()
     return {"month": mo_out, "year": yr_out, "sheets": sheet_names, "rows": rows}
+
+
+def upload_final_attendance_to_db(
+    sheet_path: str,
+    year: int | None = None,
+    month: int | None = None,
+    uploaded_by: str = "",
+    note: str = "",
+    db_file: Path | None = None,
+) -> dict[str, object]:
+    """Upload a final Excel register into DB (before month lock) so DB uses it as final attendance."""
+    p = Path(sheet_path)
+    if not p.exists() or p.suffix.lower() not in (".xlsx", ".xlsm"):
+        raise ValueError("Final attendance file must be an existing .xlsx or .xlsm workbook.")
+    wb = openpyxl.load_workbook(sheet_path, data_only=True)
+    try:
+        ws, _, _ = _get_attendance_sheet(wb)
+        det_mo, det_yr = _sheet_month_year(ws)
+    finally:
+        wb.close()
+    mo = int(month or det_mo)
+    yr = int(year or det_yr)
+    _assert_month_unlocked(yr, mo, db_file=db_file)
+    imp_res = import_register_to_db(sheet_path, db_file=db_file)
+    snap = save_final_attendance_snapshot(yr, mo, p, uploaded_by=uploaded_by, note=note, db_file=db_file)
+    return {
+        "year": yr,
+        "month": mo,
+        "records": imp_res.get("records", 0),
+        "employees": imp_res.get("employees", 0),
+        "file_name": snap["file_name"],
+        "uploaded_at": snap["uploaded_at"],
+    }
+
+
+def export_final_attendance_from_db(
+    year: int,
+    month: int,
+    out_path: str,
+    company: str = "ALL",
+    policy: PolicyConfig | None = None,
+    prefer_snapshot: bool = True,
+    db_file: Path | None = None,
+) -> dict[str, object]:
+    """Download Final Attendance (.xlsx) from uploaded DB snapshot or generated directly from DB records."""
+    comp_f = (company or "ALL").strip().upper()
+    out_p = Path(out_path)
+    if prefer_snapshot and comp_f == "ALL":
+        meta = get_final_attendance_snapshot_meta(year, month, db_file=db_file)
+        if meta is not None:
+            extract_final_attendance_snapshot(year, month, out_p, db_file=db_file)
+            return {"source": "uploaded_snapshot", "out_path": str(out_p), "employees": 0}
+
+    conn = get_connection(db_file)
+    try:
+        if comp_f != "ALL":
+            rows = conn.execute(
+                """
+                SELECT emp_id, raw_emp_id, emp_name, dept, company, region, scheme, day, status, comment
+                  FROM attendance_records
+                 WHERE year = ? AND month = ? AND UPPER(company) = ?
+                 ORDER BY UPPER(company), UPPER(emp_name), day
+                """,
+                (int(year), int(month), comp_f),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT emp_id, raw_emp_id, emp_name, dept, company, region, scheme, day, status, comment
+                  FROM attendance_records
+                 WHERE year = ? AND month = ?
+                 ORDER BY UPPER(company), UPPER(emp_name), day
+                """,
+                (int(year), int(month)),
+            ).fetchall()
+    finally:
+        conn.close()
+
+    if not rows:
+        raise ValueError(f"No attendance records found in database for {month:02d}/{year}.")
+
+    days_in_mo = calendar.monthrange(int(year), int(month))[1]
+    by_comp: dict[str, dict[str, dict[str, object]]] = {}
+    for eid, raw_id, nm, dept, comp, reg, scheme, d, st, cmt in rows:
+        c_key = (comp or "OTHER").strip().upper()
+        emp_map = by_comp.setdefault(c_key, {})
+        erec = emp_map.setdefault(
+            str(eid),
+            {
+                "raw_id": str(raw_id or eid),
+                "name": str(nm),
+                "dept": str(dept),
+                "company": c_key,
+                "region": str(reg),
+                "scheme": str(scheme),
+                "days": {},
+            },
+        )
+        erec["days"][int(d)] = (str(st or ""), str(cmt or ""))
+
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    fills = get_status_fills(policy)
+    hdr_fill = PatternFill("solid", fgColor="1E293B")
+    hdr_font = Font(bold=True, color="FFFFFF", size=10)
+    thin = Side(style="thin", color="CBD5E1")
+    bdr = Border(left=thin, right=thin, top=thin, bottom=thin)
+    mo_lbl = dt_mod.date(int(year), int(month), 1).strftime("%B %Y")
+
+    total_emps = 0
+    for c_name in sorted(by_comp.keys()):
+        ws = wb.create_sheet(c_name)
+        ws["A1"] = f"{c_name} — Final Attendance — {mo_lbl}"
+        ws["A1"].font = Font(bold=True, size=12)
+        headers = ["Sr", "Emp ID", "Department", "Name", "ESSL Name", "Company", "Type", "Scheme", "Region"]
+        headers.extend(str(d) for d in range(1, days_in_mo + 1))
+        headers.append("Payable Days")
+        for ci, h in enumerate(headers, start=1):
+            cel = ws.cell(row=5, column=ci, value=h)
+            cel.fill = hdr_fill
+            cel.font = hdr_font
+            cel.alignment = Alignment(horizontal="center")
+            cel.border = bdr
+        r_idx = 6
+        for sr_i, erec in enumerate(sorted(by_comp[c_name].values(), key=lambda x: str(x["name"]).upper()), start=1):
+            total_emps += 1
+            ws.cell(row=r_idx, column=1, value=sr_i).border = bdr
+            ws.cell(row=r_idx, column=2, value=erec["raw_id"]).border = bdr
+            ws.cell(row=r_idx, column=3, value=erec["dept"]).border = bdr
+            ws.cell(row=r_idx, column=4, value=erec["name"]).border = bdr
+            ws.cell(row=r_idx, column=5, value=erec["name"]).border = bdr
+            ws.cell(row=r_idx, column=6, value=erec["company"]).border = bdr
+            ws.cell(row=r_idx, column=7, value="").border = bdr
+            ws.cell(row=r_idx, column=8, value=erec["scheme"]).border = bdr
+            ws.cell(row=r_idx, column=9, value=erec["region"]).border = bdr
+            pay = 0.0
+            for d in range(1, days_in_mo + 1):
+                st, cmt = erec["days"].get(d, ("", ""))
+                cel = ws.cell(row=r_idx, column=9 + d, value=st)
+                cel.border = bdr
+                cel.alignment = Alignment(horizontal="center")
+                if st in fills:
+                    cel.fill = fills[st]
+                if cmt:
+                    cel.comment = Comment(cmt, "AttendanceGen")
+                if st in ("P", "LM", "EG", "WFH", "CO", "WO", "PH", "PW", "HW", "L"):
+                    pay += 1.0
+                elif st in ("HD", "COHD", "QD"):
+                    pay += 0.5
+            p_cel = ws.cell(row=r_idx, column=10 + days_in_mo, value=round(pay, 2))
+            p_cel.border = bdr
+            p_cel.alignment = Alignment(horizontal="center")
+            r_idx += 1
+        ws.freeze_panes = "E6"
+        for ci in range(1, 10):
+            ws.column_dimensions[get_column_letter(ci)].width = 16 if ci in (3, 4, 5) else 10
+        for d in range(1, days_in_mo + 1):
+            ws.column_dimensions[get_column_letter(9 + d)].width = 6
+
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(out_p)
+    return {"source": "db_generated", "out_path": str(out_p), "employees": total_emps}

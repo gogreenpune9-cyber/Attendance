@@ -1244,6 +1244,84 @@ class TestCompOffRegister(unittest.TestCase):
             extract_app_release_exe("3.2", ext_p, db_file=db_tmp)
             self.assertEqual(ext_p.read_bytes(), b"MZ-FAKE-EXE-PAYLOAD-v3.2")
 
+    def test_final_attendance_upload_download_and_lock(self) -> None:
+        from attendance_db import (
+            get_final_attendance_snapshot_meta,
+            lock_month,
+            query_final_attendance_summary,
+            unlock_month,
+        )
+        from attendance_engine import (
+            export_final_attendance_from_db,
+            upload_final_attendance_to_db,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            db_tmp = tdir / "final_att.db"
+
+            # Create a Final Attendance workbook for Dec 2026
+            fin_p = tdir / "Final_Dec2026.xlsx"
+            wb_f = openpyxl.Workbook()
+            ws_f = wb_f.active
+            ws_f.title = "IAM"
+            ws_f["A1"] = "ATTENDANCE REGISTER - IAM - DECEMBER 2026"
+            headers = ["Sr No", "Emp ID", "Department", "MIS Name", "ESSL Name", "Company", "Type", "Region"]
+            for idx, h in enumerate(headers, start=1):
+                ws_f.cell(row=4, column=idx, value=h)
+            for d in range(1, 32):
+                ws_f.cell(row=4, column=8 + d, value=d)
+            ws_f.cell(row=4, column=40, value="P")
+            ws_f.cell(row=6, column=1, value=1)
+            ws_f.cell(row=6, column=2, value="1062")
+            ws_f.cell(row=6, column=4, value="Akash Mohan Kumbhar")
+            ws_f.cell(row=6, column=9, value="P")
+            ws_f.cell(row=6, column=10, value="A")
+            ws_f.cell(row=6, column=11, value="L")
+            wb_f.save(fin_p)
+
+            # 1. Upload Final Attendance to DB
+            up_res = upload_final_attendance_to_db(
+                str(fin_p), year=2026, month=12, uploaded_by="hr_admin", note="Test upload", db_file=db_tmp,
+            )
+            self.assertEqual(up_res["employees"], 1)
+            self.assertGreaterEqual(up_res["records"], 3)
+
+            snap = get_final_attendance_snapshot_meta(2026, 12, db_file=db_tmp)
+            self.assertIsNotNone(snap)
+            self.assertEqual(snap["file_name"], "Final_Dec2026.xlsx")
+
+            # 2. Query summary from DB
+            summ = query_final_attendance_summary(2026, 12, company="ALL", db_file=db_tmp)
+            self.assertEqual(len(summ), 1)
+            self.assertEqual(summ[0]["emp_id"], "1062")
+            self.assertEqual(summ[0]["P"], 1)
+            self.assertEqual(summ[0]["A"], 1)
+            self.assertEqual(summ[0]["L"], 1)
+
+            # 3. Export snapshot and live DB export
+            out_snap = tdir / "Downloaded_Snap.xlsx"
+            res_snap = export_final_attendance_from_db(
+                2026, 12, str(out_snap), company="ALL", policy=self.policy, prefer_snapshot=True, db_file=db_tmp,
+            )
+            self.assertEqual(res_snap["source"], "uploaded_snapshot")
+            self.assertTrue(out_snap.exists())
+
+            out_live = tdir / "Downloaded_Live.xlsx"
+            res_live = export_final_attendance_from_db(
+                2026, 12, str(out_live), company="ALL", policy=self.policy, prefer_snapshot=False, db_file=db_tmp,
+            )
+            self.assertEqual(res_live["source"], "db_generated")
+            self.assertTrue(out_live.exists())
+
+            # 4. Lock month -> upload must raise ValueError; unlock -> succeeds again
+            lock_month(2026, 12, locked_by="hr_admin", note="Locked", db_file=db_tmp)
+            with self.assertRaises(ValueError):
+                upload_final_attendance_to_db(
+                    str(fin_p), year=2026, month=12, uploaded_by="hr_admin", db_file=db_tmp,
+                )
+            self.assertTrue(unlock_month(2026, 12, db_file=db_tmp))
+
 
 if __name__ == "__main__":
     unittest.main()
