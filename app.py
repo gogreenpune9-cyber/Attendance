@@ -38,6 +38,7 @@ from attendance_db import (
     get_comp_off_summary,
     get_company_codes,
     get_db_dir_setting,
+    get_db_left_ids,
     get_final_attendance_snapshot_meta,
     get_latest_app_release_meta,
     has_admin_user,
@@ -80,6 +81,7 @@ from attendance_engine import (
     download_bulk_leave_template,
     export_admin_audit_logs_excel,
     export_comp_off_report,
+    export_company_mapping_excel,
     export_employee_statement,
     export_final_attendance_from_db,
     export_master_and_left,
@@ -90,6 +92,7 @@ from attendance_engine import (
     get_status_colors,
     hm,
     import_comp_off_excel,
+    import_company_mapping_excel,
     import_register_to_db,
     is_left_id,
     list_available_months,
@@ -6231,7 +6234,15 @@ class AttendanceApp(tk.Tk):
         ttk.Button(
             bar, text="Assign to Checked & Add/Sync to DB", style="Primary.TButton",
             command=self._assign_company_to_checked,
-        ).pack(side="left", padx=(0, 10))
+        ).pack(side="left", padx=(0, 8))
+        ttk.Button(
+            bar, text="Export Mapping (.xlsx)", style="Secondary.TButton",
+            command=self._export_company_mapping,
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            bar, text="Upload Mapping (.xlsx)", style="Secondary.TButton",
+            command=self._upload_company_mapping,
+        ).pack(side="left", padx=(0, 8))
         ttk.Button(
             bar, text="Refresh", style="Secondary.TButton",
             command=lambda: (self._refresh_companies_list(), self._refresh_comp_assign_tree()),
@@ -6272,6 +6283,7 @@ class AttendanceApp(tk.Tk):
         vsb.grid(row=0, column=1, sticky="ns")
         hsb.grid(row=1, column=0, sticky="ew")
         self.comp_assign_tree.bind("<Button-1>", self._on_comp_assign_click)
+        self.comp_assign_tree.bind("<Double-1>", self._on_comp_assign_double_click)
 
         self._refresh_companies_list()
         self._refresh_comp_assign_tree()
@@ -6338,11 +6350,12 @@ class AttendanceApp(tk.Tk):
 
         if not use_cache or getattr(self, "_comp_assign_cache_mode", None) != only_none or not hasattr(self, "_comp_assign_cache_rows"):
             master_map = merged_master(self.policy)
+            db_left_ids = get_db_left_ids()
             self._comp_assign_skipped_cache: dict[str, dict[str, object]] = {}
             display_rows: list[tuple[str, str, str, str, str, str, str, str]] = []
 
             for nid, rec in sorted(master_map.items(), key=lambda kv: (kv[1][5] or "NONE", (kv[1][0] or kv[1][2]).upper())):
-                if is_left_id(nid, self.policy):
+                if nid in db_left_ids or is_left_id(nid, self.policy):
                     continue
                 name = (rec[0] or rec[2] or "").strip()
                 dept = (rec[1] or "").strip()
@@ -6357,8 +6370,9 @@ class AttendanceApp(tk.Tk):
 
             if only_none:
                 for sk in list_skipped_generation_employees():
-                    nid = str(sk.get("emp_id") or "").strip()
-                    if not nid or is_left_id(nid, self.policy):
+                    raw_sk = str(sk.get("emp_id") or "").strip()
+                    nid = norm_id(raw_sk)
+                    if not nid or nid in db_left_ids or is_left_id(nid, self.policy) or is_left_id(raw_sk, self.policy):
                         continue
                     m_rec = master_map.get(nid)
                     if m_rec and (m_rec[5] or "").strip().upper() not in ("", "NONE"):
@@ -6366,7 +6380,7 @@ class AttendanceApp(tk.Tk):
                     self._comp_assign_skipped_cache[nid] = sk
                     if m_rec:
                         continue  # Already added above as Unassigned (Master)
-                    raw_id = str(sk.get("raw_emp_id") or nid).strip()
+                    raw_id = str(sk.get("raw_emp_id") or raw_sk).strip()
                     name = str(sk.get("emp_name") or "").strip()
                     dept = str(sk.get("dept") or "").strip()
                     typ = str(sk.get("emp_type") or "ESSL").strip()
@@ -6488,6 +6502,161 @@ class AttendanceApp(tk.Tk):
             )
         except Exception as exc:
             messagebox.showerror("Scan Failed", str(exc))
+
+    def _on_comp_assign_double_click(self, event: tk.Event) -> None:
+        item = self.comp_assign_tree.identify_row(event.y)
+        if not item:
+            return
+        nid = str(item)
+        master_map = merged_master(self.policy)
+        sk = getattr(self, "_comp_assign_skipped_cache", {}).get(nid, {})
+        rec = master_map.get(nid)
+        if rec:
+            cur_raw, cur_nm, cur_dp, cur_cp, cur_tp, cur_rg, cur_sc = (
+                rec[3] or nid, rec[0] or rec[2], rec[1], rec[5] or "NONE", rec[4] or "ESSL", rec[6], rec[9]
+            )
+        else:
+            cur_raw = str(sk.get("raw_emp_id") or nid)
+            cur_nm = str(sk.get("emp_name") or nid)
+            cur_dp = str(sk.get("dept") or "")
+            cur_cp = "NONE"
+            cur_tp = str(sk.get("emp_type") or "ESSL")
+            cur_rg, cur_sc = "", ""
+
+        dlg = tk.Toplevel(self)
+        dlg.title(f"Edit & Assign Company — {cur_raw} ({cur_nm})")
+        self._setup_modal_dialog(dlg, width=460, height=340)
+        frm = ttk.Frame(dlg, style="Card.TFrame", padding=14)
+        frm.pack(fill="both", expand=True)
+        frm.columnconfigure(1, weight=1)
+
+        v_nm = tk.StringVar(value=cur_nm)
+        v_dp = tk.StringVar(value=cur_dp)
+        v_cp = tk.StringVar(value=cur_cp if cur_cp != "NONE" else (get_company_codes() or ["IAM"])[0])
+        v_tp = tk.StringVar(value=cur_tp)
+        v_rg = tk.StringVar(value=cur_rg)
+        v_sc = tk.StringVar(value=cur_sc)
+
+        for ri, (lbl, var) in enumerate((
+            ("Emp ID:", None),
+            ("Employee Name:", v_nm),
+            ("Department:", v_dp),
+            ("Region:", v_rg),
+        )):
+            ttk.Label(frm, text=lbl, style="Card.TLabel").grid(row=ri, column=0, sticky="w", pady=4)
+            if var is None:
+                ttk.Label(frm, text=cur_raw, style="Card.TLabel", font=("Segoe UI", 9, "bold")).grid(
+                    row=ri, column=1, sticky="w", padx=8, pady=4,
+                )
+            else:
+                ttk.Entry(frm, textvariable=var).grid(row=ri, column=1, sticky="ew", padx=8, pady=4)
+
+        ttk.Label(frm, text="Company:", style="Card.TLabel").grid(row=4, column=0, sticky="w", pady=4)
+        ttk.Combobox(frm, textvariable=v_cp, values=get_company_codes(include_none=True), state="readonly").grid(
+            row=4, column=1, sticky="ew", padx=8, pady=4,
+        )
+        ttk.Label(frm, text="Type:", style="Card.TLabel").grid(row=5, column=0, sticky="w", pady=4)
+        ttk.Combobox(frm, textvariable=v_tp, values=["ESSL", "EFSR", "ESSL+EFSR"], state="readonly").grid(
+            row=5, column=1, sticky="ew", padx=8, pady=4,
+        )
+        ttk.Label(frm, text="Scheme:", style="Card.TLabel").grid(row=6, column=0, sticky="w", pady=4)
+        ttk.Combobox(frm, textvariable=v_sc, values=[""] + ACTIVE_SCHEMES).grid(
+            row=6, column=1, sticky="ew", padx=8, pady=4,
+        )
+
+        def _save() -> None:
+            comp_val = (v_cp.get() or "").strip().upper()
+            if not comp_val or comp_val == "NONE":
+                messagebox.showwarning("Select Company", "Please choose a valid Company.", parent=dlg)
+                return
+            base = list(rec) if rec else ["", "", "", cur_raw, "ESSL", comp_val, "", "", "No", ""]
+            while len(base) < 10:
+                base.append("")
+            base[0] = v_nm.get().strip() or cur_raw
+            base[1] = v_dp.get().strip()
+            base[2] = base[2] or base[0]
+            base[3] = base[3] or cur_raw
+            base[4] = v_tp.get().strip() or "ESSL"
+            base[5] = comp_val
+            base[6] = v_rg.get().strip()
+            base[9] = v_sc.get().strip()
+            self.policy.custom_master[nid] = tuple(base)
+            save_config(self.policy)
+            sync_master_to_db(self.policy)
+            assign_company_in_master_db([nid], comp_val)
+            remove_skipped_generation_employees([nid])
+            self._audit("EDIT_COMPANY_ASSIGN", "master_employees", target_record=cur_raw, details=f"Company={comp_val}")
+            dlg.destroy()
+            self._refresh_comp_assign_tree()
+            if hasattr(self, "mst_tree"):
+                self._refresh_master_tree()
+            if hasattr(self, "final_tree"):
+                self._refresh_final_attendance()
+
+        bf = ttk.Frame(frm, style="Card.TFrame")
+        bf.grid(row=7, column=0, columnspan=2, sticky="e", pady=(10, 0))
+        ttk.Button(bf, text="Save & Sync to DB", style="Primary.TButton", command=_save).pack(side="left", padx=(0, 8))
+        ttk.Button(bf, text="Cancel", style="Secondary.TButton", command=dlg.destroy).pack(side="left")
+
+    def _export_company_mapping(self) -> None:
+        master_map = merged_master(self.policy)
+        export_rows: list[tuple[str, str, str, str, str, str, str, str]] = []
+        for item in self.comp_assign_tree.get_children():
+            vals = self.comp_assign_tree.item(item, "values")
+            if not vals:
+                continue
+            nid = str(item)
+            sc = master_map[nid][9] if nid in master_map else ""
+            export_rows.append((
+                str(vals[1]), str(vals[2]), str(vals[3]), str(vals[4]),
+                str(vals[5]), str(vals[6]), sc, str(vals[7]),
+            ))
+        if not export_rows:
+            messagebox.showinfo("Nothing to Export", "No employee rows are currently displayed to export.")
+            return
+        out_path = filedialog.asksaveasfilename(
+            title="Export Employee Company Mapping",
+            defaultextension=".xlsx",
+            initialfile="Employee_Company_Mapping.xlsx",
+            filetypes=[("Excel Workbook", "*.xlsx")],
+        )
+        if not out_path:
+            return
+        try:
+            cnt = export_company_mapping_excel(export_rows, out_path)
+            messagebox.showinfo("Export Complete", f"Exported {cnt} employee mapping row(s) to:\n{out_path}")
+        except Exception as exc:
+            messagebox.showerror("Export Failed", str(exc))
+
+    def _upload_company_mapping(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Upload Employee Company Mapping Workbook",
+            filetypes=[("Excel Workbooks", "*.xlsx *.xlsm *.xls"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        user_name = (self.current_user or {}).get("username", "") if self.current_user else ""
+        try:
+            res = import_company_mapping_excel(path, self.policy, created_by=user_name)
+            save_config(self.policy)
+            self._audit(
+                "UPLOAD_COMPANY_MAPPING", "master_employees",
+                target_record=Path(path).name,
+                details=f"Updated={res.get('updated', 0)}, Skipped={res.get('skipped', 0)}",
+            )
+            self._refresh_companies_list()
+            self._refresh_comp_assign_tree()
+            if hasattr(self, "mst_tree"):
+                self._refresh_master_tree()
+            if hasattr(self, "final_tree"):
+                self._refresh_final_attendance()
+            messagebox.showinfo(
+                "Mapping Uploaded",
+                f"Updated & synced {res.get('updated', 0)} employee(s) into Master & DB.\n"
+                f"Skipped (blank/NONE Company): {res.get('skipped', 0)}",
+            )
+        except Exception as exc:
+            messagebox.showerror("Upload Failed", str(exc))
 
     def _open_push_update_dialog(self) -> None:
         if self.current_user and str(self.current_user.get("role", "")) != "Admin":

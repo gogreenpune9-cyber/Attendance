@@ -2200,11 +2200,29 @@ def save_skipped_generation_employees(
         conn.close()
 
 
+def get_db_left_ids(db_file: Path | None = None) -> set[str]:
+    """Return normalized emp_ids marked is_left=1 in master_employees."""
+    conn = get_connection(db_file)
+    try:
+        return {
+            str(r[0] or "").strip()
+            for r in conn.execute("SELECT emp_id FROM master_employees WHERE is_left = 1").fetchall()
+            if str(r[0] or "").strip()
+        }
+    finally:
+        conn.close()
+
+
 def list_skipped_generation_employees(db_file: Path | None = None) -> list[dict[str, object]]:
     """Return skipped generation employees + unassigned Not_in_Master attendance_records ordered by name."""
     conn = get_connection(db_file)
     conn.row_factory = sqlite3.Row
     try:
+        left_ids = {
+            str(r[0] or "").strip()
+            for r in conn.execute("SELECT emp_id FROM master_employees WHERE is_left = 1").fetchall()
+            if str(r[0] or "").strip()
+        }
         rows = conn.execute(
             """
             SELECT emp_id, raw_emp_id, emp_name, dept, emp_type, reason, year, month, updated_at
@@ -2212,7 +2230,11 @@ def list_skipped_generation_employees(db_file: Path | None = None) -> list[dict[
              ORDER BY UPPER(emp_name), emp_id
             """
         ).fetchall()
-        by_id: dict[str, dict[str, object]] = {str(r["emp_id"]).strip(): dict(r) for r in rows if str(r["emp_id"]).strip()}
+        by_id: dict[str, dict[str, object]] = {
+            str(r["emp_id"]).strip(): dict(r)
+            for r in rows
+            if str(r["emp_id"]).strip() and str(r["emp_id"]).strip() not in left_ids
+        }
         att_rows = conn.execute(
             """
             SELECT emp_id, MAX(raw_emp_id) AS raw_emp_id, MAX(emp_name) AS emp_name,
@@ -2227,7 +2249,7 @@ def list_skipped_generation_employees(db_file: Path | None = None) -> list[dict[
         ).fetchall()
         for ar in att_rows:
             eid = str(ar["emp_id"] or "").strip()
-            if not eid or eid in by_id:
+            if not eid or eid in by_id or eid in left_ids:
                 continue
             by_id[eid] = {
                 "emp_id": eid,

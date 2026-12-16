@@ -26,10 +26,13 @@ from openpyxl.worksheet.datavalidation import DataValidation
 
 from attendance_db import (
     add_comp_off,
+    assign_company_in_master_db,
     auto_close_matching_deviations,
     consume_comp_off_row,
+    create_company,
     extract_final_attendance_snapshot,
     get_comp_off_summary,
+    get_company_codes,
     get_connection,
     get_final_attendance_snapshot_meta,
     is_month_locked,
@@ -40,6 +43,7 @@ from attendance_db import (
     load_master_extra_from_db,
     parse_months_input,
     query_proofs_for_months,
+    remove_skipped_generation_employees,
     restore_comp_off_state,
     save_final_attendance_snapshot,
     snapshot_comp_off_state,
@@ -4805,3 +4809,107 @@ def scan_form_j_unassigned(
     if found:
         save_skipped_generation_employees(found, db_file=db_file)
     return len(found)
+
+
+def export_company_mapping_excel(
+    rows: list[tuple[str, str, str, str, str, str, str, str]],
+    out_path: str,
+) -> int:
+    """Export Company Mapping rows [(emp_id, name, dept, company, type, region, scheme, status), ...] to Excel."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Employee_Company_Mapping"
+    hdr_fill = PatternFill(start_color="1F4E79", end_color="1F4E79", fill_type="solid")
+    hdr_font = Font(bold=True, color="FFFFFF")
+    headers = ["Emp ID", "Employee Name", "Department", "Company", "Type", "Region", "Scheme", "Master Status"]
+    for ci, h in enumerate(headers, start=1):
+        c = ws.cell(row=1, column=ci, value=h)
+        c.fill = hdr_fill
+        c.font = hdr_font
+        c.alignment = Alignment(horizontal="center", vertical="center")
+    for r_idx, row in enumerate(rows, start=2):
+        for ci, val in enumerate(row[:8], start=1):
+            ws.cell(row=r_idx, column=ci, value=val)
+    ws.freeze_panes = "A2"
+    widths = (12, 28, 22, 14, 14, 14, 14, 24)
+    for ci, w in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(ci)].width = w
+    out_p = Path(out_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(out_p)
+    return len(rows)
+
+
+def import_company_mapping_excel(
+    sheet_path: str,
+    policy: PolicyConfig,
+    created_by: str = "",
+    db_file: Path | None = None,
+) -> dict[str, int]:
+    """Import Employee Company Mapping (.xlsx/.xlsm) into Master & DB."""
+    wb, tmp_dir = _open_workbook_with_xls_support(sheet_path, data_only=True)
+    master_map = merged_master(policy)
+    existing_comps = set(get_company_codes(db_file=db_file))
+    by_comp: dict[str, list[str]] = {}
+    updated_ids: list[str] = []
+    skipped = 0
+    try:
+        ws = wb.active
+        hdr_map: dict[str, int] = {}
+        for c in range(1, ws.max_column + 1):
+            k = _cell_text(ws, 1, c).strip().lower()
+            if k:
+                hdr_map[k] = c
+        c_id = hdr_map.get("emp id", 1)
+        c_nm = hdr_map.get("employee name", 2)
+        c_dp = hdr_map.get("department", 3)
+        c_cp = hdr_map.get("company", 4)
+        c_tp = hdr_map.get("type", 5)
+        c_rg = hdr_map.get("region", 6)
+        c_sc = hdr_map.get("scheme", 7)
+
+        for r in range(2, ws.max_row + 1):
+            raw_id = _cell_text(ws, r, c_id).strip()
+            if not raw_id:
+                continue
+            nid = norm_id(raw_id)
+            if not nid:
+                continue
+            comp = _cell_text(ws, r, c_cp).strip().upper()
+            if not comp or comp in ("NONE", "ALL"):
+                skipped += 1
+                continue
+            if comp not in existing_comps:
+                create_company(comp, name=comp, created_by=created_by, db_file=db_file)
+                existing_comps.add(comp)
+
+            base = list(master_map.get(nid, ("", "", "", raw_id, "ESSL", comp, "", "", "No", "")))
+            while len(base) < 10:
+                base.append("")
+            nm = _cell_text(ws, r, c_nm).strip() or base[0] or raw_id
+            dp = _cell_text(ws, r, c_dp).strip() or base[1]
+            tp = _cell_text(ws, r, c_tp).strip() or base[4] or "ESSL"
+            rg = _cell_text(ws, r, c_rg).strip() or base[6]
+            sc = _cell_text(ws, r, c_sc).strip() or base[9]
+            base[0] = nm
+            base[1] = dp
+            base[2] = base[2] or nm
+            base[3] = base[3] or raw_id
+            base[4] = tp
+            base[5] = comp
+            base[6] = rg
+            base[9] = sc
+            policy.custom_master[nid] = tuple(base)
+            updated_ids.append(nid)
+            by_comp.setdefault(comp, []).append(nid)
+    finally:
+        wb.close()
+        if tmp_dir:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    if updated_ids:
+        sync_master_to_db(policy, db_file=db_file)
+        for comp, ids in by_comp.items():
+            assign_company_in_master_db(ids, comp, db_file=db_file)
+        remove_skipped_generation_employees(updated_ids, db_file=db_file)
+    return {"updated": len(updated_ids), "skipped": skipped}
