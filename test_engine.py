@@ -1322,6 +1322,48 @@ class TestCompOffRegister(unittest.TestCase):
                 )
             self.assertTrue(unlock_month(2026, 12, db_file=db_tmp))
 
+    def test_company_creation_and_master_assignment(self) -> None:
+        from attendance_db import (
+            assign_company_in_master_db,
+            create_company,
+            delete_company,
+            get_company_codes,
+            get_connection,
+            upsert_master_employees,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_tmp = Path(tmp) / "comp_test.db"
+            # Built-in companies seeded
+            codes = get_company_codes(db_file=db_tmp)
+            self.assertIn("IAM", codes)
+            self.assertIn("KIAM", codes)
+
+            # Create custom company
+            c_res = create_company("TECH", name="Tech Division", created_by="admin", db_file=db_tmp)
+            self.assertEqual(c_res["code"], "TECH")
+            self.assertIn("TECH", get_company_codes(db_file=db_tmp))
+
+            # Assign company to NONE employee in master_employees
+            upsert_master_employees(
+                [("9801", "9801", "Unassigned User", "Sales", "Unassigned User", "NONE", "EFSR", "West", "", 0)],
+                db_file=db_tmp,
+            )
+            cnt = assign_company_in_master_db(["9801"], "TECH", db_file=db_tmp)
+            self.assertEqual(cnt, 1)
+            conn = get_connection(db_tmp)
+            try:
+                row = conn.execute("SELECT company FROM master_employees WHERE emp_id='9801'").fetchone()
+                self.assertEqual(row[0], "TECH")
+            finally:
+                conn.close()
+
+            # Built-in cannot be deleted; custom can
+            with self.assertRaises(ValueError):
+                delete_company("IAM", db_file=db_tmp)
+            self.assertTrue(delete_company("TECH", db_file=db_tmp))
+            self.assertNotIn("TECH", get_company_codes(db_file=db_tmp))
+
 
 if __name__ == "__main__":
     unittest.main()

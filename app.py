@@ -23,16 +23,20 @@ from attendance_db import (
     ALL_APP_PERMISSIONS,
     add_comp_off,
     add_deviation,
+    assign_company_in_master_db,
     authenticate_app_user,
     create_app_user,
+    create_company,
     db_path,
     default_permissions_for_role,
     delete_app_user,
+    delete_company,
     delete_comp_offs,
     delete_deviations,
     export_db_bundle,
     extract_app_release_exe,
     get_comp_off_summary,
+    get_company_codes,
     get_db_dir_setting,
     get_final_attendance_snapshot_meta,
     get_latest_app_release_meta,
@@ -42,6 +46,7 @@ from attendance_db import (
     is_month_locked,
     list_admin_audit_logs,
     list_app_users,
+    list_companies,
     list_comp_offs,
     list_deviations,
     list_locked_months,
@@ -551,6 +556,7 @@ class AttendanceApp(tk.Tk):
         self.nb = ttk.Notebook(main_area, style="Hidden.TNotebook")
         self.nb.pack(fill="both", expand=True, padx=16, pady=(8, 6))
 
+        self._company_cb_specs: list[tuple[ttk.Combobox, bool, bool, bool]] = []
         self._build_generate_tab()
         self._build_update_tab()
         self._build_settings_tab()
@@ -560,6 +566,7 @@ class AttendanceApp(tk.Tk):
         self._build_deviations_tab()
         self._build_comp_off_tab()
         self._build_final_attendance_tab()
+        self._build_companies_tab()
 
         nav_meta = [
             ("\u26A1  1. Generate", "1. Generate", "Create new monthly attendance register from Form J / EFSR"),
@@ -571,10 +578,11 @@ class AttendanceApp(tk.Tk):
             ("\u26A0  7. Deviations", "7. Deviations", "Track pending/completed attendance deviations in SQLite"),
             ("\U0001F381  8. Comp-OFF Register", "8. Comp-OFF Register", "Track 90-day Comp-OFF grants, dashboard & auto-utilisation"),
             ("\U0001F4CB  9. Final Attendance", "9. Final Attendance", "Review DB final attendance, upload final sheet, download & lock month"),
+            ("\U0001F3E2  10. Companies", "10. Companies", "Create companies, assign NONE in Master & partial-search add to DB"),
         ]
         self._nav_buttons: list[tuple[tk.Button, str, str]] = []
         tab_ids = self.nb.tabs()
-        tab_perm_keys = ["generate", "update", "rules", "leave", "employees", "mail", "deviations", "comp_off", "final_att"]
+        tab_perm_keys = ["generate", "update", "rules", "leave", "employees", "mail", "deviations", "comp_off", "final_att", "companies"]
 
         def _select_tab(idx: int) -> None:
             if 0 <= idx < len(tab_ids):
@@ -1149,10 +1157,13 @@ class AttendanceApp(tk.Tk):
         ttk.Label(card, text="Company Filter:", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=5)
         comp_row = ttk.Frame(card, style="Card.TFrame")
         comp_row.grid(row=2, column=1, columnspan=2, sticky="w", padx=10)
-        ttk.Combobox(
-            comp_row, textvariable=self.gen_comp_var, values=["ALL", "IESG", "IAM", "KIAM"],
+        gen_comp_cb = ttk.Combobox(
+            comp_row, textvariable=self.gen_comp_var,
+            values=get_company_codes(include_all=True),
             state="readonly", width=18,
-        ).pack(side="left")
+        )
+        gen_comp_cb.pack(side="left")
+        self._register_company_cb(gen_comp_cb, include_all=True)
         ttk.Checkbutton(
             comp_row, text="Calculate till current date", variable=self.gen_till_today_var,
         ).pack(side="left", padx=(18, 0))
@@ -1533,7 +1544,7 @@ class AttendanceApp(tk.Tk):
         eflt2 = ttk.Frame(emp_box, style="Card.TFrame")
         eflt2.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 6))
         for flt_lbl, flt_var, flt_vals, w in (
-            ("Company:", self.upd_comp_flt, ["ALL", "IAM", "KIAM", "IESG"], 6),
+            ("Company:", self.upd_comp_flt, get_company_codes(include_all=True, include_none=True), 8),
             ("Type:", self.upd_type_flt, ["ALL", "ESSL", "EFSR", "ESSL+EFSR"], 10),
             ("Scheme:", self.upd_scheme_flt, ["ALL"] + ACTIVE_SCHEMES, 9),
         ):
@@ -1541,6 +1552,8 @@ class AttendanceApp(tk.Tk):
             cb_u = ttk.Combobox(eflt2, textvariable=flt_var, values=flt_vals, state="readonly", width=w)
             cb_u.pack(side="left", padx=(0, 10))
             cb_u.bind("<<ComboboxSelected>>", lambda _e: self._filter_upd_employees())
+            if flt_lbl == "Company:":
+                self._register_company_cb(cb_u, include_all=True, include_none=True)
 
         self.upd_tree = ttk.Treeview(
             emp_box,
@@ -3001,7 +3014,7 @@ class AttendanceApp(tk.Tk):
         flt_row = ttk.Frame(wrap, style="Card.TFrame")
         flt_row.pack(fill="x", pady=(0, 6))
         for flt_lbl, flt_var, flt_vals, w in (
-            ("Company:", self.mst_comp_flt, ["ALL", "IAM", "KIAM", "IESG"], 6),
+            ("Company:", self.mst_comp_flt, get_company_codes(include_all=True, include_none=True), 8),
             ("Type:", self.mst_type_flt, ["ALL", "ESSL", "EFSR", "ESSL+EFSR"], 10),
             ("Scheme:", self.mst_scheme_flt, ["ALL"] + ACTIVE_SCHEMES, 9),
         ):
@@ -3009,6 +3022,8 @@ class AttendanceApp(tk.Tk):
             cb_m = ttk.Combobox(flt_row, textvariable=flt_var, values=flt_vals, state="readonly", width=w)
             cb_m.pack(side="left", padx=(0, 10))
             cb_m.bind("<<ComboboxSelected>>", lambda _e: self._refresh_master_tree())
+            if flt_lbl == "Company:":
+                self._register_company_cb(cb_m, include_all=True, include_none=True)
 
         bulk_frm = ttk.Frame(wrap, style="Card.TFrame")
         bulk_frm.pack(side="bottom", fill="x", pady=(8, 0))
@@ -3124,7 +3139,7 @@ class AttendanceApp(tk.Tk):
             row=7, column=1, sticky="w", padx=8, pady=4
         )
         ttk.Label(frm, text="Company:", style="Card.TLabel").grid(row=8, column=0, sticky="w", pady=4)
-        ttk.Combobox(frm, textvariable=v_comp, values=["IESG", "IAM", "KIAM"], state="readonly").grid(
+        ttk.Combobox(frm, textvariable=v_comp, values=get_company_codes(include_none=True), state="readonly").grid(
             row=8, column=1, sticky="w", padx=8, pady=4
         )
         ttk.Label(frm, text="Type:", style="Card.TLabel").grid(row=9, column=0, sticky="w", pady=4)
@@ -3265,7 +3280,7 @@ class AttendanceApp(tk.Tk):
             row=7, column=1, sticky="w", padx=8, pady=4
         )
         ttk.Label(frm, text="Company:", style="Card.TLabel").grid(row=8, column=0, sticky="w", pady=4)
-        ttk.Combobox(frm, textvariable=v_comp, values=["IESG", "IAM", "KIAM"], state="readonly").grid(
+        ttk.Combobox(frm, textvariable=v_comp, values=get_company_codes(include_none=True), state="readonly").grid(
             row=8, column=1, sticky="w", padx=8, pady=4
         )
         ttk.Label(frm, text="Type:", style="Card.TLabel").grid(row=9, column=0, sticky="w", pady=4)
@@ -3368,7 +3383,7 @@ class AttendanceApp(tk.Tk):
         ttk.Entry(frm, textvariable=v_base).grid(row=3, column=1, sticky="ew", padx=8, pady=4)
 
         ttk.Label(frm, text="Company:", style="Card.TLabel").grid(row=4, column=0, sticky="w", pady=4)
-        ttk.Combobox(frm, textvariable=v_comp, values=["(Keep Existing)", "IESG", "IAM", "KIAM"], state="readonly").grid(
+        ttk.Combobox(frm, textvariable=v_comp, values=["(Keep Existing)"] + get_company_codes(include_none=True), state="readonly").grid(
             row=4, column=1, sticky="w", padx=8, pady=4
         )
 
@@ -3519,7 +3534,7 @@ class AttendanceApp(tk.Tk):
         t_flt = self.mst_type_flt.get().strip().upper() if hasattr(self, "mst_type_flt") else "ALL"
         s_flt = self.mst_scheme_flt.get().strip().upper() if hasattr(self, "mst_scheme_flt") else "ALL"
         for eid, name, dept, comp, typ, reg, scheme, base_loc, co_app, st, essl_nm in rows:
-            if c_flt != "ALL" and comp.strip().upper() != c_flt:
+            if c_flt != "ALL" and (comp.strip().upper() or "NONE") != c_flt:
                 continue
             if t_flt != "ALL" and typ.strip().upper() != t_flt:
                 continue
@@ -4372,7 +4387,8 @@ class AttendanceApp(tk.Tk):
         top2 = ttk.Frame(wrap, style="Card.TFrame")
         top2.pack(fill="x", pady=(0, 6))
         ttk.Label(top2, text="Company:", style="Card.TLabel").pack(side="left", padx=(0, 4))
-        comp_cb = ttk.Combobox(top2, textvariable=self.dev_comp_var, values=["ALL", "IESG", "IAM", "KIAM"], state="readonly", width=7)
+        comp_cb = ttk.Combobox(top2, textvariable=self.dev_comp_var, values=get_company_codes(include_all=True), state="readonly", width=8)
+        self._register_company_cb(comp_cb, include_all=True)
         comp_cb.pack(side="left", padx=(0, 10))
         comp_cb.bind("<<ComboboxSelected>>", lambda _e: self._refresh_deviations_tree())
         ttk.Label(top2, text="Status:", style="Card.TLabel").pack(side="left", padx=(0, 4))
@@ -4937,9 +4953,10 @@ class AttendanceApp(tk.Tk):
 
         ttk.Label(flt, text="Company:", style="Card.TLabel").pack(side="left", padx=(6, 3))
         cb_cp = ttk.Combobox(
-            flt, textvariable=self.co_comp_var, values=["ALL", "IAM", "KIAM", "IESG"],
-            state="readonly", width=7,
+            flt, textvariable=self.co_comp_var, values=get_company_codes(include_all=True),
+            state="readonly", width=8,
         )
+        self._register_company_cb(cb_cp, include_all=True)
         cb_cp.pack(side="left")
         cb_cp.bind("<<ComboboxSelected>>", lambda _e: self._refresh_co_tree())
 
@@ -5792,8 +5809,9 @@ class AttendanceApp(tk.Tk):
         ttk.Label(r1, text="Company:", style="Card.TLabel").pack(side="left", padx=(0, 4))
         c_cb = ttk.Combobox(
             r1, textvariable=self.final_comp_var,
-            values=["ALL", "IAM", "KIAM", "IHRD", "ISDM", "INOV"], width=8, state="readonly",
+            values=get_company_codes(include_all=True), width=8, state="readonly",
         )
+        self._register_company_cb(c_cb, include_all=True)
         c_cb.pack(side="left", padx=(0, 10))
         c_cb.bind("<<ComboboxSelected>>", lambda _e: self._refresh_final_attendance())
 
@@ -6064,6 +6082,317 @@ class AttendanceApp(tk.Tk):
         self._audit("UNLOCK_MONTH", "month_lock", target_record=f"{month:02d}/{year}", details="Unlocked via Tab 9")
         self._refresh_final_attendance()
         messagebox.showinfo("Month Unlocked", f"{month:02d}/{year} is now unlocked.")
+
+    def _register_company_cb(
+        self,
+        cb: ttk.Combobox,
+        include_all: bool = False,
+        include_none: bool = False,
+        include_keep: bool = False,
+    ) -> None:
+        if not hasattr(self, "_company_cb_specs"):
+            self._company_cb_specs = []
+        self._company_cb_specs.append((cb, include_all, include_none, include_keep))
+
+    def _refresh_all_company_cbs(self) -> None:
+        for cb, inc_all, inc_none, inc_keep in list(getattr(self, "_company_cb_specs", [])):
+            try:
+                if not cb.winfo_exists():
+                    continue
+                vals = (
+                    ["(Keep Existing)"] + get_company_codes(include_none=inc_none)
+                    if inc_keep
+                    else get_company_codes(include_all=inc_all, include_none=inc_none)
+                )
+                cb.configure(values=vals)
+            except Exception:
+                pass
+
+    # ── Tab 10: Companies & Master Assignment ────────────────────────────────
+
+    def _build_companies_tab(self) -> None:
+        tab = ttk.Frame(self.nb, style="Card.TFrame")
+        self.nb.add(tab, text="10. Companies")
+
+        wrap = ttk.Frame(tab, style="Card.TFrame", padding=12)
+        wrap.pack(fill="both", expand=True)
+
+        # 1. Company Creation Box
+        top_box = ttk.LabelFrame(wrap, text=" Create & Manage Companies (Saved in Shared DB) ", padding=8)
+        top_box.pack(fill="x", pady=(0, 8))
+
+        r_add = ttk.Frame(top_box, style="Card.TFrame")
+        r_add.pack(fill="x", pady=(0, 6))
+        self.new_comp_code_var = tk.StringVar()
+        self.new_comp_name_var = tk.StringVar()
+        ttk.Label(r_add, text="Company Code:", style="Card.TLabel").pack(side="left", padx=(0, 4))
+        ttk.Entry(r_add, textvariable=self.new_comp_code_var, width=14).pack(side="left", padx=(0, 10))
+        ttk.Label(r_add, text="Full Name (optional):", style="Card.TLabel").pack(side="left", padx=(0, 4))
+        ttk.Entry(r_add, textvariable=self.new_comp_name_var, width=28).pack(side="left", padx=(0, 10))
+        ttk.Button(
+            r_add, text="+ Create / Update Company", style="Primary.TButton",
+            command=self._create_company_action,
+        ).pack(side="left", padx=(0, 8))
+        ttk.Button(
+            r_add, text="Delete Selected", style="Danger.TButton",
+            command=self._delete_company_action,
+        ).pack(side="left")
+
+        c_frm = ttk.Frame(top_box, style="Card.TFrame")
+        c_frm.pack(fill="x")
+        c_frm.columnconfigure(0, weight=1)
+        self.comp_list_tree = ttk.Treeview(
+            c_frm, columns=("code", "name", "created_by", "created_at"),
+            show="headings", height=4, selectmode="browse",
+        )
+        for cid, clbl, cw, canc in (
+            ("code", "Code", 100, "center"),
+            ("name", "Company Name", 240, "w"),
+            ("created_by", "Created By", 120, "center"),
+            ("created_at", "Created At", 150, "center"),
+        ):
+            self.comp_list_tree.heading(cid, text=clbl)
+            self.comp_list_tree.column(cid, width=cw, minwidth=cw, anchor=canc, stretch=False)
+        c_vsb = ttk.Scrollbar(c_frm, orient="vertical", command=self.comp_list_tree.yview)
+        self.comp_list_tree.configure(yscrollcommand=c_vsb.set)
+        self.comp_list_tree.grid(row=0, column=0, sticky="ew")
+        c_vsb.grid(row=0, column=1, sticky="ns")
+
+        # 2. Master Assignment Box (NONE / Missing / Partial Search & Add to DB)
+        asg_box = ttk.LabelFrame(
+            wrap, text=" Assign Company in Master & Add/Sync to DB (Partial Search Supported) ", padding=8,
+        )
+        asg_box.pack(fill="both", expand=True)
+
+        flt = ttk.Frame(asg_box, style="Card.TFrame")
+        flt.pack(fill="x", pady=(0, 6))
+        self.comp_assign_mode_var = tk.StringVar(value="NONE / Unassigned Only")
+        self.comp_assign_search_var = tk.StringVar()
+        self.comp_assign_target_var = tk.StringVar(value=(get_company_codes() or ["IAM"])[0])
+        self.comp_assign_checked_var = tk.StringVar(value="Checked: 0")
+        self._comp_assign_checked: set[str] = set()
+
+        ttk.Label(flt, text="Show:", style="Card.TLabel").pack(side="left", padx=(0, 4))
+        mode_cb = ttk.Combobox(
+            flt, textvariable=self.comp_assign_mode_var,
+            values=["NONE / Unassigned Only", "All Master Employees"],
+            state="readonly", width=23,
+        )
+        mode_cb.pack(side="left", padx=(0, 10))
+        mode_cb.bind("<<ComboboxSelected>>", lambda _e: self._refresh_comp_assign_tree())
+
+        ttk.Label(flt, text="Partial Search (ID / Name / Dept / Comp):", style="Card.TLabel").pack(side="left", padx=(0, 4))
+        s_ent = ttk.Entry(flt, textvariable=self.comp_assign_search_var, width=26)
+        s_ent.pack(side="left", padx=(0, 6))
+        s_ent.bind("<KeyRelease>", lambda _e: self._refresh_comp_assign_tree())
+        ttk.Button(
+            flt, text="Clear", style="Secondary.TButton",
+            command=lambda: (self.comp_assign_search_var.set(""), self._refresh_comp_assign_tree()),
+        ).pack(side="left", padx=(0, 8))
+        ttk.Label(flt, textvariable=self.comp_assign_checked_var, style="Muted.TLabel").pack(side="left", padx=(4, 8))
+        ttk.Button(
+            flt, text="Select All (Filtered)", style="Secondary.TButton",
+            command=lambda: self._toggle_all_comp_assign(True),
+        ).pack(side="right", padx=(4, 0))
+        ttk.Button(
+            flt, text="Uncheck All", style="Secondary.TButton",
+            command=lambda: self._toggle_all_comp_assign(False),
+        ).pack(side="right")
+
+        # Bottom pinned assignment bar
+        bar = ttk.Frame(asg_box, style="Card.TFrame")
+        bar.pack(side="bottom", fill="x", pady=(8, 0))
+        ttk.Label(bar, text="Assign Company:", style="Card.TLabel", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 6))
+        self.comp_assign_target_cb = ttk.Combobox(
+            bar, textvariable=self.comp_assign_target_var,
+            values=get_company_codes(), state="readonly", width=16,
+        )
+        self.comp_assign_target_cb.pack(side="left", padx=(0, 10))
+        self._register_company_cb(self.comp_assign_target_cb)
+        ttk.Button(
+            bar, text="Assign to Checked & Add/Sync to DB", style="Primary.TButton",
+            command=self._assign_company_to_checked,
+        ).pack(side="left", padx=(0, 10))
+        ttk.Button(
+            bar, text="Refresh", style="Secondary.TButton",
+            command=lambda: (self._refresh_companies_list(), self._refresh_comp_assign_tree()),
+        ).pack(side="right")
+
+        # Assignment Treeview
+        t_frm = ttk.Frame(asg_box, style="Card.TFrame")
+        t_frm.pack(fill="both", expand=True)
+        t_frm.rowconfigure(0, weight=1)
+        t_frm.columnconfigure(0, weight=1)
+
+        self.comp_assign_tree = ttk.Treeview(
+            t_frm,
+            columns=("sel", "emp_id", "name", "department", "company", "type", "region", "status"),
+            show="headings", selectmode="browse",
+        )
+        for cid, clbl, cw, canc in (
+            ("sel", "\u2610", 38, "center"),
+            ("emp_id", "Emp ID", 75, "center"),
+            ("name", "Employee Name", 190, "w"),
+            ("department", "Department", 140, "w"),
+            ("company", "Company", 85, "center"),
+            ("type", "Type", 90, "center"),
+            ("region", "Region", 90, "center"),
+            ("status", "Master Status", 110, "center"),
+        ):
+            self.comp_assign_tree.heading(cid, text=clbl)
+            self.comp_assign_tree.column(cid, width=cw, minwidth=cw, anchor=canc, stretch=False)
+
+        vsb = ttk.Scrollbar(t_frm, orient="vertical", command=self.comp_assign_tree.yview)
+        hsb = ttk.Scrollbar(t_frm, orient="horizontal", command=self.comp_assign_tree.xview)
+        self.comp_assign_tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        self.comp_assign_tree.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        hsb.grid(row=1, column=0, sticky="ew")
+        self.comp_assign_tree.bind("<Button-1>", self._on_comp_assign_click)
+
+        self._refresh_companies_list()
+        self._refresh_comp_assign_tree()
+
+    def _refresh_companies_list(self) -> None:
+        if not hasattr(self, "comp_list_tree"):
+            return
+        for item in self.comp_list_tree.get_children():
+            self.comp_list_tree.delete(item)
+        for c in list_companies():
+            self.comp_list_tree.insert("", "end", values=(c["code"], c["name"], c["created_by"], c["created_at"]))
+        self._autofit_tree_columns(self.comp_list_tree)
+        self._refresh_all_company_cbs()
+
+    def _create_company_action(self) -> None:
+        code = (self.new_comp_code_var.get() or "").strip().upper()
+        name = (self.new_comp_name_var.get() or "").strip()
+        if not code:
+            messagebox.showwarning("Missing Code", "Please enter a Company Code (e.g. IESG, TECH).")
+            return
+        user_name = (self.current_user or {}).get("username", "") if self.current_user else ""
+        try:
+            res = create_company(code, name=name, created_by=user_name)
+            self._audit("CREATE_COMPANY", "company", target_record=res["code"], details=f"Name={res['name']}")
+            self.new_comp_code_var.set("")
+            self.new_comp_name_var.set("")
+            self._refresh_companies_list()
+            self.comp_assign_target_var.set(res["code"])
+            messagebox.showinfo("Company Saved", f"Company '{res['code']}' ({res['name']}) is now available across all tabs.")
+        except Exception as exc:
+            messagebox.showerror("Error", str(exc))
+
+    def _delete_company_action(self) -> None:
+        sel = self.comp_list_tree.selection()
+        if not sel:
+            messagebox.showinfo("Select Company", "Select a custom company row to delete.")
+            return
+        code = str(self.comp_list_tree.item(sel[0], "values")[0])
+        if not messagebox.askyesno("Delete Company", f"Delete custom company '{code}'?"):
+            return
+        try:
+            delete_company(code)
+            self._audit("DELETE_COMPANY", "company", target_record=code, details="Deleted custom company")
+            self._refresh_companies_list()
+        except Exception as exc:
+            messagebox.showerror("Cannot Delete", str(exc))
+
+    def _refresh_comp_assign_tree(self) -> None:
+        if not hasattr(self, "comp_assign_tree"):
+            return
+        for item in self.comp_assign_tree.get_children():
+            self.comp_assign_tree.delete(item)
+        only_none = self.comp_assign_mode_var.get().startswith("NONE")
+        terms = (self.comp_assign_search_var.get() or "").strip().lower().split()
+
+        master_map = merged_master(self.policy)
+        for nid, rec in sorted(master_map.items(), key=lambda kv: (kv[1][5] or "NONE", (kv[1][0] or kv[1][2]).upper())):
+            name = (rec[0] or rec[2] or "").strip()
+            dept = (rec[1] or "").strip()
+            raw_id = (rec[3] or nid).strip()
+            typ = (rec[4] or "").strip()
+            comp = (rec[5] or "NONE").strip().upper() or "NONE"
+            reg = (rec[6] or "").strip()
+            if only_none and comp != "NONE":
+                continue
+            hay = f"{raw_id} {nid} {name} {dept} {comp} {typ} {reg}".lower()
+            if terms and not all(t in hay for t in terms):
+                continue
+            st = "LEFT" if is_left_id(nid, self.policy) else "Active"
+            chk = "\u2611" if nid in self._comp_assign_checked else "\u2610"
+            self.comp_assign_tree.insert(
+                "", "end", iid=nid,
+                values=(chk, raw_id, name, dept, comp, typ, reg, st),
+            )
+        self._autofit_tree_columns(self.comp_assign_tree)
+        self.comp_assign_checked_var.set(f"Checked: {len(self._comp_assign_checked)}")
+
+    def _on_comp_assign_click(self, event: tk.Event) -> None:
+        item = self.comp_assign_tree.identify_row(event.y)
+        if not item:
+            return
+        if item in self._comp_assign_checked:
+            self._comp_assign_checked.remove(item)
+            chk = "\u2610"
+        else:
+            self._comp_assign_checked.add(item)
+            chk = "\u2611"
+        vals = list(self.comp_assign_tree.item(item, "values"))
+        if vals:
+            vals[0] = chk
+            self.comp_assign_tree.item(item, values=vals)
+        self.comp_assign_checked_var.set(f"Checked: {len(self._comp_assign_checked)}")
+
+    def _toggle_all_comp_assign(self, checked: bool) -> None:
+        for item in self.comp_assign_tree.get_children():
+            if checked:
+                self._comp_assign_checked.add(item)
+                chk = "\u2611"
+            else:
+                self._comp_assign_checked.discard(item)
+                chk = "\u2610"
+            vals = list(self.comp_assign_tree.item(item, "values"))
+            if vals:
+                vals[0] = chk
+                self.comp_assign_tree.item(item, values=vals)
+        self.comp_assign_checked_var.set(f"Checked: {len(self._comp_assign_checked)}")
+
+    def _assign_company_to_checked(self) -> None:
+        if not self._comp_assign_checked:
+            messagebox.showwarning("No Employees Checked", "Check one or more employees to assign a company.")
+            return
+        target_comp = (self.comp_assign_target_var.get() or "").strip().upper()
+        if not target_comp or target_comp == "NONE":
+            messagebox.showwarning("Select Company", "Choose a valid Company to assign.")
+            return
+        master_map = merged_master(self.policy)
+        ids_to_update = [nid for nid in self._comp_assign_checked if nid in master_map]
+        if not ids_to_update:
+            return
+        for nid in ids_to_update:
+            rec = list(master_map[nid])
+            while len(rec) < 10:
+                rec.append("")
+            rec[5] = target_comp
+            self.policy.custom_master[nid] = tuple(rec)
+        save_config(self.policy)
+        sync_master_to_db(self.policy)
+        db_updated = assign_company_in_master_db(ids_to_update, target_comp)
+        self._audit(
+            "ASSIGN_MASTER_COMPANY", "master_employees",
+            target_record=target_comp,
+            details=f"Employees={len(ids_to_update)}, DBUpdated={db_updated}",
+        )
+        self._comp_assign_checked.clear()
+        self._refresh_comp_assign_tree()
+        if hasattr(self, "mst_tree"):
+            self._refresh_master_tree()
+        if hasattr(self, "final_tree"):
+            self._refresh_final_attendance()
+        self._log(f"Assigned company '{target_comp}' to {len(ids_to_update)} Master employee(s) & synced to DB.")
+        messagebox.showinfo(
+            "Company Assigned",
+            f"Assigned '{target_comp}' to {len(ids_to_update)} employee(s) in Master & synced to DB.",
+        )
 
     def _open_push_update_dialog(self) -> None:
         if self.current_user and str(self.current_user.get("role", "")) != "Admin":

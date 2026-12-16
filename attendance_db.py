@@ -356,6 +356,22 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS companies (
+            code TEXT PRIMARY KEY,
+            name TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    for _c in ("IAM", "KIAM", "IHRD", "ISDM", "INOV"):
+        conn.execute(
+            "INSERT OR IGNORE INTO companies (code, name, created_by, created_at) VALUES (?, ?, 'system', ?)",
+            (_c, _c, now_iso),
+        )
     conn.commit()
     _INITIALIZED_DBS.add(cache_key)
     return conn
@@ -1390,6 +1406,7 @@ ALL_APP_PERMISSIONS: list[tuple[str, str]] = [
     ("deviations", "7. Deviations"),
     ("comp_off", "8. Comp-OFF Register"),
     ("final_att", "9. Final Attendance"),
+    ("companies", "10. Companies"),
     ("manage_users", "Manage App Users"),
 ]
 
@@ -2002,5 +2019,126 @@ def query_final_attendance_summary(
         out = list(by_emp.values())
         out.sort(key=lambda x: (str(x.get("company", "")), str(x.get("name", "")).upper()))
         return out
+    finally:
+        conn.close()
+
+
+BUILTIN_COMPANIES: tuple[str, ...] = ("IAM", "KIAM", "IHRD", "ISDM", "INOV")
+
+
+def list_companies(db_file: Path | None = None) -> list[dict[str, str]]:
+    """Return all configured companies (built-in + custom) from DB."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute(
+            "SELECT code, name, created_by, created_at FROM companies ORDER BY code"
+        ).fetchall()
+        order_idx = {c: i for i, c in enumerate(BUILTIN_COMPANIES)}
+        res = [
+            {
+                "code": str(r["code"] or "").strip().upper(),
+                "name": str(r["name"] or r["code"] or "").strip(),
+                "created_by": str(r["created_by"] or ""),
+                "created_at": str(r["created_at"] or ""),
+            }
+            for r in rows
+            if str(r["code"] or "").strip()
+        ]
+        res.sort(key=lambda x: (0 if x["code"] in order_idx else 1, order_idx.get(x["code"], 999), x["code"]))
+        return res
+    finally:
+        conn.close()
+
+
+def get_company_codes(
+    include_all: bool = False,
+    include_none: bool = False,
+    db_file: Path | None = None,
+) -> list[str]:
+    """Return list of company codes for dropdowns."""
+    codes = [c["code"] for c in list_companies(db_file=db_file)]
+    if include_all:
+        codes = ["ALL"] + codes
+    if include_none and "NONE" not in codes:
+        codes.append("NONE")
+    return codes
+
+
+def create_company(
+    code: str,
+    name: str = "",
+    created_by: str = "",
+    db_file: Path | None = None,
+) -> dict[str, str]:
+    """Create or update a company in DB."""
+    c_code = (code or "").strip().upper()
+    if not c_code or c_code in ("ALL", "NONE"):
+        raise ValueError("Company code must be non-empty and cannot be 'ALL' or 'NONE'.")
+    if not all(ch.isalnum() or ch in ("_", "-", " ") for ch in c_code):
+        raise ValueError("Company code may only contain letters, numbers, spaces, '-' or '_'.")
+    c_name = (name or c_code).strip()
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    conn = get_connection(db_file)
+    try:
+        conn.execute(
+            """
+            INSERT INTO companies (code, name, created_by, created_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(code) DO UPDATE SET name=excluded.name
+            """,
+            (c_code, c_name, (created_by or "").strip(), now_iso),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return {"code": c_code, "name": c_name, "created_by": (created_by or "").strip(), "created_at": now_iso}
+
+
+def delete_company(code: str, db_file: Path | None = None) -> bool:
+    """Delete a custom company from DB (built-in companies cannot be deleted)."""
+    c_code = (code or "").strip().upper()
+    if c_code in BUILTIN_COMPANIES:
+        raise ValueError(f"Built-in company '{c_code}' cannot be deleted.")
+    conn = get_connection(db_file)
+    try:
+        cur = conn.execute("DELETE FROM companies WHERE code = ?", (c_code,))
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def assign_company_in_master_db(
+    emp_ids: list[str],
+    company_code: str,
+    db_file: Path | None = None,
+) -> int:
+    """Assign a company code to the given normalized employee IDs in master_employees (and fill missing attendance_records)."""
+    c_code = (company_code or "").strip().upper()
+    if not c_code:
+        raise ValueError("Company code cannot be empty.")
+    ids = [str(e).strip() for e in (emp_ids or []) if str(e).strip()]
+    if not ids:
+        return 0
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    conn = get_connection(db_file)
+    try:
+        placeholders = ",".join("?" for _ in ids)
+        cur = conn.execute(
+            f"UPDATE master_employees SET company = ?, updated_at = ? WHERE emp_id IN ({placeholders})",
+            [c_code, now_iso, *ids],
+        )
+        conn.execute(
+            f"""
+            UPDATE attendance_records
+               SET company = ?, updated_at = ?
+             WHERE emp_id IN ({placeholders})
+               AND (company IS NULL OR TRIM(company) = '' OR UPPER(TRIM(company)) = 'NONE')
+            """,
+            [c_code, now_iso, *ids],
+        )
+        conn.commit()
+        return cur.rowcount
     finally:
         conn.close()
