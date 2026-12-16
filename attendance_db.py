@@ -1929,44 +1929,60 @@ def query_final_attendance_summary(
     conn = get_connection(db_file)
     conn.row_factory = sqlite3.Row
     try:
-        comp_f = (company or "ALL").strip().upper()
-        if comp_f != "ALL":
-            rows = conn.execute(
-                """
-                SELECT emp_id, raw_emp_id, emp_name, dept, company, scheme, day, status, updated_at
-                  FROM attendance_records
-                 WHERE year = ? AND month = ? AND UPPER(company) = ?
-                 ORDER BY UPPER(company), UPPER(emp_name), day
-                """,
-                (int(year), int(month), comp_f),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT emp_id, raw_emp_id, emp_name, dept, company, scheme, day, status, updated_at
-                  FROM attendance_records
-                 WHERE year = ? AND month = ?
-                 ORDER BY UPPER(company), UPPER(emp_name), day
-                """,
-                (int(year), int(month)),
-            ).fetchall()
+        master_map: dict[str, dict[str, str]] = {}
+        for m in conn.execute(
+            "SELECT emp_id, mis_name, essl_name, dept, company, emp_type, region, scheme FROM master_employees"
+        ).fetchall():
+            mid = str(m["emp_id"] or "").strip()
+            if not mid:
+                continue
+            master_map[mid] = {
+                "name": str(m["mis_name"] or m["essl_name"] or "").strip(),
+                "department": str(m["dept"] or "").strip(),
+                "company": str(m["company"] or "").strip().upper(),
+                "type": str(m["emp_type"] or "").strip(),
+                "scheme": str(m["scheme"] or "").strip(),
+            }
 
+        rows = conn.execute(
+            """
+            SELECT emp_id, raw_emp_id, emp_name, dept, company, scheme, day, status, updated_at
+              FROM attendance_records
+             WHERE year = ? AND month = ?
+             ORDER BY UPPER(emp_name), day
+            """,
+            (int(year), int(month)),
+        ).fetchall()
+
+        comp_f = (company or "ALL").strip().upper()
         by_emp: dict[str, dict[str, object]] = {}
-        codes = ("P", "LM", "EG", "HD", "A", "L", "WFH", "CO", "COHD", "WO", "PH", "LWP")
+        codes = ("P", "LM", "EG", "HD", "A", "L", "WFH", "CO", "COHD", "WO", "PH", "LWP", "OT")
         for r in rows:
-            eid = str(r["emp_id"])
+            eid = str(r["emp_id"]).strip()
+            m_info = master_map.get(eid, {})
+            resolved_comp = (m_info.get("company") or str(r["company"] or "")).strip().upper()
+            if comp_f != "ALL" and resolved_comp != comp_f:
+                continue
+            resolved_name = m_info.get("name") or str(r["emp_name"] or "").strip()
+            resolved_dept = m_info.get("department") or str(r["dept"] or "").strip()
+            resolved_type = m_info.get("type") or ""
+            resolved_scheme = m_info.get("scheme") or str(r["scheme"] or "").strip()
+
             entry = by_emp.setdefault(
                 eid,
                 {
                     "emp_id": str(r["raw_emp_id"] or eid),
                     "norm_id": eid,
-                    "name": str(r["emp_name"]),
-                    "dept": str(r["dept"]),
-                    "company": str(r["company"]),
-                    "scheme": str(r["scheme"]),
+                    "name": resolved_name,
+                    "dept": resolved_dept,
+                    "department": resolved_dept,
+                    "company": resolved_comp,
+                    "type": resolved_type,
+                    "scheme": resolved_scheme,
                     "updated_at": str(r["updated_at"]),
                     **{c: 0 for c in codes},
                     "payable": 0.0,
+                    "payable_days": 0.0,
                 },
             )
             st = str(r["status"] or "").strip().upper()
@@ -1974,12 +1990,17 @@ def query_final_attendance_summary(
                 entry[st] = int(entry[st]) + 1
             if st in ("P", "LM", "EG", "WFH", "CO", "WO", "PH", "PW", "HW"):
                 entry["payable"] = round(float(entry["payable"]) + 1.0, 2)
+                entry["payable_days"] = entry["payable"]
             elif st in ("HD", "COHD", "QD"):
                 entry["payable"] = round(float(entry["payable"]) + 0.5, 2)
+                entry["payable_days"] = entry["payable"]
             elif st == "L":
                 entry["payable"] = round(float(entry["payable"]) + 1.0, 2)
+                entry["payable_days"] = entry["payable"]
             if str(r["updated_at"]) > str(entry["updated_at"]):
                 entry["updated_at"] = str(r["updated_at"])
-        return list(by_emp.values())
+        out = list(by_emp.values())
+        out.sort(key=lambda x: (str(x.get("company", "")), str(x.get("name", "")).upper()))
+        return out
     finally:
         conn.close()
