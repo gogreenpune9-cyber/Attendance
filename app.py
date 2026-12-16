@@ -1483,9 +1483,17 @@ class AttendanceApp(tk.Tk):
             eflt, text="Load from File", style="Secondary.TButton",
             command=lambda: self._load_upd_employees(silent=False),
         ).pack(side="right")
+        def _clear_upd_all() -> None:
+            self.upd_search_var.set("")
+            self.upd_comp_flt.set("ALL")
+            self.upd_type_flt.set("ALL")
+            self.upd_scheme_flt.set("ALL")
+            self._toggle_all_upd(False)
+            self._filter_upd_employees()
+
         ttk.Button(
             eflt, text="Clear", style="Secondary.TButton",
-            command=lambda: self._toggle_all_upd(False),
+            command=_clear_upd_all,
         ).pack(side="right", padx=(0, 4))
         ttk.Button(
             eflt, text="Select All (Filtered)", style="Secondary.TButton",
@@ -2603,7 +2611,12 @@ class AttendanceApp(tk.Tk):
         self.lv_search_var.trace_add("write", lambda *_: self._schedule_lv_filter())
         self.lv_sel_lbl = ttk.Label(srch_frm, text="Checked: 0", style="Muted.TLabel")
         self.lv_sel_lbl.pack(side="right", padx=(4, 0))
-        ttk.Button(srch_frm, text="Clear", style="Secondary.TButton", command=lambda: self._toggle_all_lv(False)).pack(side="right", padx=2)
+        def _clear_lv_all() -> None:
+            self.lv_search_var.set("")
+            self._toggle_all_lv(False)
+            self._filter_lv_employees()
+
+        ttk.Button(srch_frm, text="Clear", style="Secondary.TButton", command=_clear_lv_all).pack(side="right", padx=2)
         ttk.Button(srch_frm, text="Select All", style="Secondary.TButton", command=lambda: self._toggle_all_lv(True)).pack(side="right", padx=2)
 
         lst_frm = ttk.Frame(mid, style="Card.TFrame")
@@ -2926,7 +2939,8 @@ class AttendanceApp(tk.Tk):
         tab = ttk.Frame(self.nb, style="Card.TFrame")
         self.nb.add(tab, text="5. Employees & LEFT")
 
-        wrap = self._make_scrollable_card(tab, padding=14)
+        wrap = ttk.Frame(tab, style="Card.TFrame", padding=14)
+        wrap.pack(fill="both", expand=True)
 
         self.mst_search_var = tk.StringVar()
         self.mst_sheet_var = tk.StringVar()
@@ -2941,7 +2955,16 @@ class AttendanceApp(tk.Tk):
         self.mst_search_var.trace_add("write", lambda *_: self._schedule_mst_filter())
         self.mst_sel_lbl = ttk.Label(top, text="Checked: 0", style="Muted.TLabel")
         self.mst_sel_lbl.pack(side="left", padx=(4, 6))
-        ttk.Button(top, text="Clear", style="Secondary.TButton", command=lambda: self._toggle_all_mst(False)).pack(side="left", padx=2)
+
+        def _clear_mst_all() -> None:
+            self.mst_search_var.set("")
+            self.mst_comp_flt.set("ALL")
+            self.mst_type_flt.set("ALL")
+            self.mst_scheme_flt.set("ALL")
+            self._toggle_all_mst(False)
+            self._refresh_master_tree()
+
+        ttk.Button(top, text="Clear", style="Secondary.TButton", command=_clear_mst_all).pack(side="left", padx=2)
         ttk.Button(top, text="+ Add New Employee", style="Primary.TButton", command=self._open_add_employee_dialog).pack(side="right")
         ttk.Button(top, text="Edit Selected", style="Secondary.TButton", command=self._open_edit_employee_dialog).pack(side="right", padx=(0, 6))
 
