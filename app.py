@@ -110,6 +110,7 @@ from attendance_engine import (
     rollback_finalised_backup,
     run_preflight_check,
     scan_attendance_for_emails,
+    scan_form_j_unassigned,
     scan_pending_comp_off_targets,
     send_attendance_emails,
     sync_master_to_db,
@@ -1415,6 +1416,7 @@ class AttendanceApp(tk.Tk):
                 self.after(0, lambda: self.open_file_btn.configure(state="normal"))
                 self.after(0, lambda: self.open_dir_btn.configure(state="normal"))
                 self.after(0, lambda: self._sync_last_session(form_j=src, finalised=str(res["out_path"]), efsr_map=self.efsr_vars))
+                self.after(0, self._refresh_comp_assign_tree)
                 out_saved = str(res["out_path"])
                 self.after(0, lambda m=msg, p=out_saved: (messagebox.showinfo("Success", m), self._open_review_records_dialog(p, title_prefix="Generated Records")))
             except Exception as exc:
@@ -6219,6 +6221,10 @@ class AttendanceApp(tk.Tk):
             bar, text="Refresh", style="Secondary.TButton",
             command=lambda: (self._refresh_companies_list(), self._refresh_comp_assign_tree()),
         ).pack(side="right")
+        ttk.Button(
+            bar, text="Scan Detailed Form J...", style="Secondary.TButton",
+            command=self._scan_form_j_for_unassigned,
+        ).pack(side="right", padx=(0, 8))
 
         # Assignment Treeview
         t_frm = ttk.Frame(asg_box, style="Card.TFrame")
@@ -6431,6 +6437,30 @@ class AttendanceApp(tk.Tk):
             "Company Assigned",
             f"Assigned '{target_comp}' to {len(ids_to_update)} employee(s) in Master & synced to DB.",
         )
+
+    def _scan_form_j_for_unassigned(self) -> None:
+        default_src = (self.gen_src_var.get() or "").strip() if hasattr(self, "gen_src_var") else ""
+        path = default_src if (default_src and Path(default_src).exists()) else ""
+        if not path or not messagebox.askyesno(
+            "Scan Detailed Form J",
+            f"Use the Form J currently selected in Tab 1?\n\n{path}\n\n(Click No to browse another Form J file.)",
+        ):
+            path = filedialog.askopenfilename(
+                title="Select Detailed Form J Workbook",
+                filetypes=[("Excel Workbooks", "*.xlsx *.xls *.xlsm"), ("All files", "*.*")],
+            )
+        if not path:
+            return
+        try:
+            cnt = scan_form_j_unassigned(path, self.policy)
+            self._refresh_comp_assign_tree()
+            messagebox.showinfo(
+                "Form J Scanned",
+                f"Found {cnt} non-LEFT employee(s) missing in Master or with NONE company.\n"
+                "They are now listed under 'NONE / Unassigned Only'.",
+            )
+        except Exception as exc:
+            messagebox.showerror("Scan Failed", str(exc))
 
     def _open_push_update_dialog(self) -> None:
         if self.current_user and str(self.current_user.get("role", "")) != "Admin":

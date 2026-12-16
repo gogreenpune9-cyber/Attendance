@@ -1282,6 +1282,16 @@ def generate_attendance(
                                 "Skipped (Not in Master - 0 Punches)", yr, mo,
                             ))
                             continue
+                        if rec is None:
+                            skipped_for_db.append((
+                                nid, code, t[5:].strip(), "", "ESSL",
+                                "Not in Master (Form J)", yr, mo,
+                            ))
+                        elif (rec[5] or "").strip().upper() in ("", "NONE"):
+                            skipped_for_db.append((
+                                nid, code, rec[0] or t[5:].strip(), rec[1], rec[4],
+                                "Unassigned Company (Form J)", yr, mo,
+                            ))
                         c_tag = rec[5].upper() if rec else "NOT_IN_MASTER"
                         form_j_comp_counts[c_tag] = form_j_comp_counts.get(c_tag, 0) + 1
                         seen_codes.add(nid)
@@ -4707,3 +4717,46 @@ def export_final_attendance_from_db(
     out_p.parent.mkdir(parents=True, exist_ok=True)
     wb.save(out_p)
     return {"source": "db_generated", "out_path": str(out_p), "employees": total_emps}
+
+
+def scan_form_j_unassigned(
+    form_j_path: str,
+    policy: PolicyConfig | None = None,
+    db_file: Path | None = None,
+) -> int:
+    """Scan a Detailed Form J workbook for non-LEFT employees missing in Master or with NONE company and save to DB."""
+    master_map = merged_master(policy)
+    wb_src, tmp_dir = _open_workbook_with_xls_support(form_j_path, data_only=True)
+    found: list[tuple[str, str, str, str, str, str, int, int]] = []
+    seen: set[str] = set()
+    try:
+        mo, yr, _dc, _md, parsed_sheets = _iter_form_j_sheets(wb_src)
+        for src, hdr_row, name_col, _sdc, _smd in parsed_sheets:
+            for r in range(hdr_row + 1, src.max_row + 1):
+                t = _cell_text(src, r, name_col).strip()
+                if not t.lower().startswith("name:"):
+                    continue
+                in_lbl = _cell_text(src, r + 1, name_col + 1).strip().lower()
+                out_lbl = _cell_text(src, r + 2, name_col + 1).strip().lower()
+                if in_lbl != "intime" or out_lbl != "outtime":
+                    continue
+                code = extract_id(_cell_text(src, r + 1, name_col))
+                nid = norm_id(code)
+                if not nid or nid in seen or is_left_id(code, policy):
+                    continue
+                seen.add(nid)
+                rec = master_map.get(nid)
+                if rec is None:
+                    found.append((nid, code, t[5:].strip(), "", "ESSL", "Not in Master (Form J)", yr, mo))
+                elif (rec[5] or "").strip().upper() in ("", "NONE"):
+                    found.append((
+                        nid, code, rec[0] or t[5:].strip(), rec[1], rec[4],
+                        "Unassigned Company (Form J)", yr, mo,
+                    ))
+    finally:
+        wb_src.close()
+        if tmp_dir:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+    if found:
+        save_skipped_generation_employees(found, db_file=db_file)
+    return len(found)
