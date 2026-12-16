@@ -6251,6 +6251,10 @@ class AttendanceApp(tk.Tk):
             command=self._upload_company_mapping,
         ).pack(side="left", padx=(0, 8))
         ttk.Button(
+            bar, text="Mark Exit / LEFT...", style="Danger.TButton",
+            command=self._mark_exit_checked_or_selected,
+        ).pack(side="left", padx=(0, 8))
+        ttk.Button(
             bar, text="Refresh", style="Secondary.TButton",
             command=lambda: (self._refresh_companies_list(), self._refresh_comp_assign_tree()),
         ).pack(side="right")
@@ -6588,40 +6592,69 @@ class AttendanceApp(tk.Tk):
         if hasattr(self, "final_tree"):
             self.after(150, self._refresh_final_attendance)
 
+    def _mark_exit_checked_or_selected(self) -> None:
+        nids = sorted(self._comp_assign_checked)
+        if not nids:
+            sel = self.comp_assign_tree.selection()
+            if sel:
+                nids = [str(sel[0])]
+        if not nids:
+            messagebox.showwarning("No Employees Selected", "Check one or more employees (or select a row) to mark Exit / LEFT.")
+            return
+        self._mark_exit_for_nids(nids)
+
     def _quick_mark_left_with_exit_date(self, nid: str) -> None:
+        self._mark_exit_for_nids([nid])
+
+    def _mark_exit_for_nids(self, nids: list[str]) -> None:
         master_map = merged_master(self.policy)
-        sk = getattr(self, "_comp_assign_skipped_cache", {}).get(nid, {})
-        rec = master_map.get(nid)
-        emp_name = (rec[0] or rec[2]) if rec else str(sk.get("emp_name") or nid)
-        raw_id = (rec[3] or nid) if rec else str(sk.get("raw_emp_id") or nid)
+        sk_cache = getattr(self, "_comp_assign_skipped_cache", {})
+        targets: list[tuple[str, str, str, object, dict]] = []
+        for nid in nids:
+            rec = master_map.get(nid)
+            sk = sk_cache.get(nid, {})
+            emp_name = (rec[0] or rec[2]) if rec else str(sk.get("emp_name") or nid)
+            raw_id = (rec[3] or nid) if rec else str(sk.get("raw_emp_id") or nid)
+            targets.append((nid, raw_id, emp_name, rec, sk))
+        if not targets:
+            return
 
         dlg = tk.Toplevel(self)
-        dlg.title(f"Mark LEFT — {raw_id} ({emp_name})")
-        self._setup_modal_dialog(dlg, width=380, height=175)
+        title_lbl = f"{targets[0][1]} ({targets[0][2]})" if len(targets) == 1 else f"{len(targets)} Employees"
+        dlg.title(f"Mark Exit / LEFT — {title_lbl}")
+        self._setup_modal_dialog(dlg, width=400, height=180)
         frm = ttk.Frame(dlg, style="Card.TFrame", padding=14)
         frm.pack(fill="both", expand=True)
         frm.columnconfigure(1, weight=1)
-        ttk.Label(frm, text=f"Employee: {raw_id} | {emp_name}", style="Card.TLabel", font=("Segoe UI", 9, "bold")).grid(
+        hdr = f"Employee: {targets[0][1]} | {targets[0][2]}" if len(targets) == 1 else f"Selected Employees: {len(targets)}"
+        ttk.Label(frm, text=hdr, style="Card.TLabel", font=("Segoe UI", 9, "bold")).grid(
             row=0, column=0, columnspan=2, sticky="w", pady=(0, 8),
         )
-        ttk.Label(frm, text="Date of Exit (YYYY-MM-DD):", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
-        v_exit = tk.StringVar(value=dt_mod.date.today().isoformat())
+        ttk.Label(frm, text="Date of Exit (YYYY-MM-DD, optional):", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
+        v_exit = tk.StringVar(value="")
         ttk.Entry(frm, textvariable=v_exit, width=16).grid(row=1, column=1, sticky="ew", padx=8, pady=4)
 
         def _confirm() -> None:
             ex_dt = v_exit.get().strip()
-            self.policy.custom_left_ids[nid] = f"{emp_name} (Exit: {ex_dt})" if ex_dt else emp_name
-            if not rec:
-                self.policy.custom_master[nid] = (emp_name, str(sk.get("dept") or ""), emp_name, raw_id, str(sk.get("emp_type") or "ESSL"), "NONE", "", "", "No", "")
+            for nid, raw_id, emp_name, rec, sk in targets:
+                self.policy.custom_left_ids[nid] = f"{emp_name} (Exit: {ex_dt})" if ex_dt else emp_name
+                if not rec:
+                    self.policy.custom_master[nid] = (
+                        emp_name, str(sk.get("dept") or ""), emp_name, raw_id,
+                        str(sk.get("emp_type") or "ESSL"), "NONE", "", "", "No", "",
+                    )
             save_config(self.policy)
             sync_master_to_db(self.policy)
-            mark_employee_left_db(nid, exit_date=ex_dt)
-            self._audit("MARK_LEFT", "master_employees", target_record=raw_id, details=f"ExitDate={ex_dt}")
+            for nid, raw_id, _emp_name, _rec, _sk in targets:
+                mark_employee_left_db(nid, exit_date=ex_dt)
+                self._audit("MARK_LEFT", "master_employees", target_record=raw_id, details=f"ExitDate={ex_dt}")
+                self._comp_assign_checked.discard(nid)
             dlg.destroy()
             self._refresh_comp_assign_tree()
             if hasattr(self, "mst_tree"):
                 self._refresh_master_tree()
             self._refresh_kpi_cards()
+            messagebox.showinfo("Marked LEFT", f"Marked {len(targets)} employee(s) as LEFT and synced to DB.")
 
         bf = ttk.Frame(frm, style="Card.TFrame")
         bf.grid(row=2, column=0, columnspan=2, sticky="e", pady=(10, 0))
@@ -6677,7 +6710,7 @@ class AttendanceApp(tk.Tk):
         v_sc = tk.StringVar(value=cur_sc)
         v_em = tk.StringVar(value=cur_em)
         v_left = tk.BooleanVar(value=is_cur_left)
-        v_exit = tk.StringVar(value=cur_exit_dt or (dt_mod.date.today().isoformat() if is_cur_left else ""))
+        v_exit = tk.StringVar(value=cur_exit_dt)
 
         ttk.Label(frm, text="Emp ID:", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=3)
         ttk.Label(frm, text=cur_raw, style="Card.TLabel", font=("Segoe UI", 9, "bold")).grid(
