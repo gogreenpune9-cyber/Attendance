@@ -2201,7 +2201,7 @@ def save_skipped_generation_employees(
 
 
 def list_skipped_generation_employees(db_file: Path | None = None) -> list[dict[str, object]]:
-    """Return skipped generation employees ordered by name."""
+    """Return skipped generation employees + unassigned Not_in_Master attendance_records ordered by name."""
     conn = get_connection(db_file)
     conn.row_factory = sqlite3.Row
     try:
@@ -2212,7 +2212,37 @@ def list_skipped_generation_employees(db_file: Path | None = None) -> list[dict[
              ORDER BY UPPER(emp_name), emp_id
             """
         ).fetchall()
-        return [dict(r) for r in rows]
+        by_id: dict[str, dict[str, object]] = {str(r["emp_id"]).strip(): dict(r) for r in rows if str(r["emp_id"]).strip()}
+        att_rows = conn.execute(
+            """
+            SELECT emp_id, MAX(raw_emp_id) AS raw_emp_id, MAX(emp_name) AS emp_name,
+                   MAX(dept) AS dept, MAX(year) AS year, MAX(month) AS month, MAX(updated_at) AS updated_at
+              FROM attendance_records
+             WHERE TRIM(COALESCE(company, '')) = ''
+                OR UPPER(TRIM(COALESCE(company, ''))) = 'NONE'
+                OR LOWER(TRIM(COALESCE(dept, ''))) = 'not in master'
+             GROUP BY emp_id
+             ORDER BY UPPER(MAX(emp_name)), emp_id
+            """
+        ).fetchall()
+        for ar in att_rows:
+            eid = str(ar["emp_id"] or "").strip()
+            if not eid or eid in by_id:
+                continue
+            by_id[eid] = {
+                "emp_id": eid,
+                "raw_emp_id": str(ar["raw_emp_id"] or eid).strip(),
+                "emp_name": str(ar["emp_name"] or "").strip(),
+                "dept": str(ar["dept"] or "Not in master").strip(),
+                "emp_type": "ESSL",
+                "reason": "Not in master (Register DB)",
+                "year": int(ar["year"] or 0),
+                "month": int(ar["month"] or 0),
+                "updated_at": str(ar["updated_at"] or ""),
+            }
+        out = list(by_id.values())
+        out.sort(key=lambda x: (str(x.get("emp_name") or "").upper(), str(x.get("emp_id") or "")))
+        return out
     finally:
         conn.close()
 

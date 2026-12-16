@@ -6237,7 +6237,7 @@ class AttendanceApp(tk.Tk):
             command=lambda: (self._refresh_companies_list(), self._refresh_comp_assign_tree()),
         ).pack(side="right")
         ttk.Button(
-            bar, text="Scan Detailed Form J...", style="Secondary.TButton",
+            bar, text="Scan Form J / Register...", style="Secondary.TButton",
             command=self._scan_form_j_for_unassigned,
         ).pack(side="right", padx=(0, 8))
 
@@ -6473,7 +6473,7 @@ class AttendanceApp(tk.Tk):
             f"Use the Form J currently selected in Tab 1?\n\n{path}\n\n(Click No to browse another Form J file.)",
         ):
             path = filedialog.askopenfilename(
-                title="Select Detailed Form J Workbook",
+                title="Select Detailed Form J or Attendance Register Workbook",
                 filetypes=[("Excel Workbooks", "*.xlsx *.xls *.xlsm"), ("All files", "*.*")],
             )
         if not path:

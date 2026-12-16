@@ -4724,35 +4724,80 @@ def scan_form_j_unassigned(
     policy: PolicyConfig | None = None,
     db_file: Path | None = None,
 ) -> int:
-    """Scan a Detailed Form J workbook for non-LEFT employees missing in Master or with NONE company and save to DB."""
+    """Scan a Detailed Form J or Generated Attendance Register (Not_in_Master) for non-LEFT unassigned employees."""
     master_map = merged_master(policy)
     wb_src, tmp_dir = _open_workbook_with_xls_support(form_j_path, data_only=True)
     found: list[tuple[str, str, str, str, str, str, int, int]] = []
     seen: set[str] = set()
     try:
-        mo, yr, _dc, _md, parsed_sheets = _iter_form_j_sheets(wb_src)
-        for src, hdr_row, name_col, _sdc, _smd in parsed_sheets:
-            for r in range(hdr_row + 1, src.max_row + 1):
-                t = _cell_text(src, r, name_col).strip()
-                if not t.lower().startswith("name:"):
+        # Check if this is a generated Attendance Register (e.g. has Not_in_Master or register headers)
+        has_reg = any(
+            ws.title.strip().lower() == "not_in_master"
+            or _cell_text(ws, 4, 2).strip().lower() == "emp id"
+            for ws in wb_src.worksheets
+        )
+        if has_reg:
+            for ws in wb_src.worksheets:
+                if ws.title.strip().lower() in ("summary", "change log", "changes", "master"):
                     continue
-                in_lbl = _cell_text(src, r + 1, name_col + 1).strip().lower()
-                out_lbl = _cell_text(src, r + 2, name_col + 1).strip().lower()
-                if in_lbl != "intime" or out_lbl != "outtime":
+                hdr_r = None
+                for rr in range(1, min(10, ws.max_row + 1)):
+                    if _cell_text(ws, rr, 2).strip().lower() == "emp id":
+                        hdr_r = rr
+                        break
+                if hdr_r is None:
                     continue
-                code = extract_id(_cell_text(src, r + 1, name_col))
-                nid = norm_id(code)
-                if not nid or nid in seen or is_left_id(code, policy):
-                    continue
-                seen.add(nid)
-                rec = master_map.get(nid)
-                if rec is None:
-                    found.append((nid, code, t[5:].strip(), "", "ESSL", "Not in Master (Form J)", yr, mo))
-                elif (rec[5] or "").strip().upper() in ("", "NONE"):
-                    found.append((
-                        nid, code, rec[0] or t[5:].strip(), rec[1], rec[4],
-                        "Unassigned Company (Form J)", yr, mo,
-                    ))
+                yr, mo = 0, 0
+                try:
+                    mo, yr = _parse_month_year_from_title(_cell_text(ws, 1, 1))
+                except Exception:
+                    pass
+                for r in range(hdr_r + 1, ws.max_row + 1):
+                    raw_id = _cell_text(ws, r, 2).strip()
+                    if not raw_id or raw_id.lower() in ("emp id", "total"):
+                        continue
+                    nid = norm_id(raw_id)
+                    if not nid or nid in seen or is_left_id(raw_id, policy):
+                        continue
+                    dept = _cell_text(ws, r, 3).strip()
+                    name = (_cell_text(ws, r, 4).strip() or _cell_text(ws, r, 5).strip())
+                    comp = _cell_text(ws, r, 6).strip().upper()
+                    typ = _cell_text(ws, r, 7).strip() or "ESSL"
+                    rec = master_map.get(nid)
+                    if rec is None or ws.title.strip().lower() == "not_in_master" or comp in ("", "NONE"):
+                        if rec is not None and (rec[5] or "").strip().upper() not in ("", "NONE"):
+                            continue
+                        seen.add(nid)
+                        found.append((
+                            nid, raw_id, name or (rec[0] if rec else raw_id),
+                            dept if dept.lower() != "not in master" else "",
+                            rec[4] if rec else typ,
+                            f"Not in Master ({ws.title})", yr, mo,
+                        ))
+        else:
+            mo, yr, _dc, _md, parsed_sheets = _iter_form_j_sheets(wb_src)
+            for src, hdr_row, name_col, _sdc, _smd in parsed_sheets:
+                for r in range(hdr_row + 1, src.max_row + 1):
+                    t = _cell_text(src, r, name_col).strip()
+                    if not t.lower().startswith("name:"):
+                        continue
+                    in_lbl = _cell_text(src, r + 1, name_col + 1).strip().lower()
+                    out_lbl = _cell_text(src, r + 2, name_col + 1).strip().lower()
+                    if in_lbl != "intime" or out_lbl != "outtime":
+                        continue
+                    code = extract_id(_cell_text(src, r + 1, name_col))
+                    nid = norm_id(code)
+                    if not nid or nid in seen or is_left_id(code, policy):
+                        continue
+                    seen.add(nid)
+                    rec = master_map.get(nid)
+                    if rec is None:
+                        found.append((nid, code, t[5:].strip(), "", "ESSL", "Not in Master (Form J)", yr, mo))
+                    elif (rec[5] or "").strip().upper() in ("", "NONE"):
+                        found.append((
+                            nid, code, rec[0] or t[5:].strip(), rec[1], rec[4],
+                            "Unassigned Company (Form J)", yr, mo,
+                        ))
     finally:
         wb_src.close()
         if tmp_dir:
