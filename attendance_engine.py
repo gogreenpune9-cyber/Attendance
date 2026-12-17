@@ -2613,7 +2613,7 @@ def download_bulk_employee_template(out_path: str) -> str:
 
     headers = [
         "Action", "Emp ID", "MIS Name", "Department", "ESSL Name",
-        "Company", "Type", "Region", "Base Location", "CO Applicable", "Scheme", "E-mail",
+        "Company", "Type", "Region", "Base Location", "CO Applicable", "Scheme", "E-mail", "Exit Date (DD-MMM-YYYY)",
     ]
     hdr_fill = PatternFill(start_color="1F4E79", end_color="1F4E79", fill_type="solid")
     hdr_font = Font(bold=True, color="FFFFFF")
@@ -2628,7 +2628,7 @@ def download_bulk_employee_template(out_path: str) -> str:
         cel.alignment = center
         cel.border = thin_border
 
-    widths = {1: 12, 2: 14, 3: 28, 4: 22, 5: 28, 6: 12, 7: 14, 8: 16, 9: 18, 10: 15, 11: 14, 12: 30}
+    widths = {1: 12, 2: 14, 3: 28, 4: 22, 5: 28, 6: 12, 7: 14, 8: 16, 9: 18, 10: 15, 11: 14, 12: 30, 13: 22}
     for col_idx, w in widths.items():
         ws.column_dimensions[get_column_letter(col_idx)].width = w
     ws.freeze_panes = "A2"
@@ -2637,8 +2637,12 @@ def download_bulk_employee_template(out_path: str) -> str:
     for r in range(2, 501):
         ws.cell(row=r, column=2).number_format = "@"
 
+    try:
+        comp_csv = ",".join(get_company_codes(include_none=True) or ["IESG", "IAM", "KIAM"])
+    except Exception:
+        comp_csv = "IESG,IAM,KIAM,NONE"
     dv_action = DataValidation(type="list", formula1='"ADD,UPDATE,LEFT"', allow_blank=True)
-    dv_comp = DataValidation(type="list", formula1='"IESG,IAM,KIAM"', allow_blank=True)
+    dv_comp = DataValidation(type="list", formula1=f'"{comp_csv}"', allow_blank=True)
     dv_type = DataValidation(type="list", formula1='"ESSL,EFSR,ESSL+EFSR"', allow_blank=True)
     dv_co = DataValidation(type="list", formula1='"Yes,No"', allow_blank=True)
     dv_scheme = DataValidation(type="list", formula1='"CMYKPY"', allow_blank=True)
@@ -2705,31 +2709,61 @@ def process_bulk_employee_file(
             log_cb(msg)
 
     wb_in = openpyxl.load_workbook(bulk_path, data_only=True, read_only=True)
+    master_existing = merged_master(policy)
+    ops: list[tuple[int, str, str, str, str, str, str, str, str, str, str, str, str, str]] = []
     try:
-        ws_in = wb_in["Bulk_Employees"] if "Bulk_Employees" in wb_in.sheetnames else wb_in.worksheets[0]
-        hdrs_in = [_cell_text(ws_in, 1, cc).strip().lower() for cc in range(1, 20)]
-        col_reg = next((i + 1 for i, h in enumerate(hdrs_in) if "region" in h), 0)
-        col_base = next((i + 1 for i, h in enumerate(hdrs_in) if "base" in h), 0)
-        col_co = next((i + 1 for i, h in enumerate(hdrs_in) if "co" in h and "comp" not in h), 0)
-        col_scheme = next((i + 1 for i, h in enumerate(hdrs_in) if "scheme" in h), 0)
-        col_mail = next((i + 1 for i, h in enumerate(hdrs_in) if "mail" in h), 8)
-        ops: list[tuple[int, str, str, str, str, str, str, str, str, str, str, str, str]] = []
-        for r in range(2, ws_in.max_row + 1):
-            action = _cell_text(ws_in, r, 1).strip().upper()
-            emp_id = _cell_text(ws_in, r, 2).strip()
-            if not action and not emp_id:
-                continue
-            mis_name = _cell_text(ws_in, r, 3).strip()
-            dept = _cell_text(ws_in, r, 4).strip()
-            essl_name = _cell_text(ws_in, r, 5).strip() or mis_name
-            comp = _cell_text(ws_in, r, 6).strip().upper()
-            emp_type = _cell_text(ws_in, r, 7).strip().upper() or "ESSL"
-            emp_region = _cell_text(ws_in, r, col_reg).strip() if col_reg else ""
-            emp_base = _cell_text(ws_in, r, col_base).strip() if col_base else ""
-            emp_co = _norm_co_flag(_cell_text(ws_in, r, col_co)) if col_co else ""
-            emp_scheme = _cell_text(ws_in, r, col_scheme).strip() if col_scheme else ""
-            emp_email = _cell_text(ws_in, r, col_mail).strip() if col_mail else ""
-            ops.append((r, action, emp_id, mis_name, dept, essl_name, comp, emp_type, emp_region, emp_base, emp_co, emp_scheme, emp_email))
+        if "Bulk_Employees" in wb_in.sheetnames:
+            target_sheets = [wb_in["Bulk_Employees"]]
+        else:
+            target_sheets = [
+                ws for ws in wb_in.worksheets
+                if ws.title.strip().lower() not in {"instructions", "summary", "emp count"}
+            ] or [wb_in.worksheets[0]]
+
+        for ws_in in target_sheets:
+            hdrs_in = [_cell_text(ws_in, 1, cc).strip().lower() for cc in range(1, 25)]
+            col_act = next((i + 1 for i, h in enumerate(hdrs_in) if h == "action" or h.startswith("action")), 0)
+            col_id = next((i + 1 for i, h in enumerate(hdrs_in) if "emp id" in h or "employee id" in h), 2)
+            col_mis = next((i + 1 for i, h in enumerate(hdrs_in) if "mis name" in h or h == "name" or "employee name" in h), 3)
+            col_dept = next((i + 1 for i, h in enumerate(hdrs_in) if "dept" in h or "department" in h), 4)
+            col_essl = next((i + 1 for i, h in enumerate(hdrs_in) if "essl" in h), 5)
+            col_comp = next((i + 1 for i, h in enumerate(hdrs_in) if "company" in h), 6)
+            col_type = next((i + 1 for i, h in enumerate(hdrs_in) if h == "type" or "emp type" in h), 7)
+            col_reg = next((i + 1 for i, h in enumerate(hdrs_in) if "region" in h), 0)
+            col_base = next((i + 1 for i, h in enumerate(hdrs_in) if "base" in h), 0)
+            col_co = next((i + 1 for i, h in enumerate(hdrs_in) if "co" in h and "comp" not in h), 0)
+            col_scheme = next((i + 1 for i, h in enumerate(hdrs_in) if "scheme" in h), 0)
+            col_mail = next((i + 1 for i, h in enumerate(hdrs_in) if "mail" in h), 0)
+            col_exit = next((i + 1 for i, h in enumerate(hdrs_in) if "exit" in h), 0)
+            is_left_sheet = "left" in ws_in.title.strip().lower()
+
+            for r in range(2, ws_in.max_row + 1):
+                raw_act = _cell_text(ws_in, r, col_act).strip().upper() if col_act else ""
+                emp_id = _cell_text(ws_in, r, col_id).strip()
+                if not raw_act and not emp_id:
+                    continue
+                if not emp_id:
+                    continue
+                mis_name = _cell_text(ws_in, r, col_mis).strip()
+                dept = normalize_department(_cell_text(ws_in, r, col_dept).strip())
+                essl_name = (_cell_text(ws_in, r, col_essl).strip() if col_essl else "") or mis_name
+                comp = _cell_text(ws_in, r, col_comp).strip().upper() if col_comp else ""
+                emp_type = (_cell_text(ws_in, r, col_type).strip().upper() if col_type else "") or "ESSL"
+                emp_region = _cell_text(ws_in, r, col_reg).strip() if col_reg else ""
+                emp_base = _cell_text(ws_in, r, col_base).strip() if col_base else ""
+                emp_co = _norm_co_flag(_cell_text(ws_in, r, col_co)) if col_co else ""
+                emp_scheme = _cell_text(ws_in, r, col_scheme).strip() if col_scheme else ""
+                emp_email = _cell_text(ws_in, r, col_mail).strip() if col_mail else ""
+                exit_dt = parse_dmy_to_iso(_cell_text(ws_in, r, col_exit).strip()) if col_exit else ""
+
+                if raw_act:
+                    action = "LEFT" if raw_act in ("LEFT", "EXIT") else raw_act
+                elif is_left_sheet:
+                    action = "LEFT"
+                else:
+                    action = "UPDATE" if norm_id(emp_id) in master_existing else "ADD"
+
+                ops.append((r, action, emp_id, mis_name, dept, essl_name, comp, emp_type, emp_region, emp_base, emp_co, emp_scheme, emp_email, exit_dt))
     finally:
         wb_in.close()
 
@@ -2741,14 +2775,20 @@ def process_bulk_employee_file(
     backup_path = ""
     if sheet_path and os.path.exists(sheet_path):
         p = Path(sheet_path)
-        if p.suffix.lower() not in (".xlsx", ".xlsm"):
-            raise ValueError("Attendance file must be .xlsx or .xlsm.")
-        backup_path = _create_backup_snapshot(sheet_path)
-        log(f"Backup saved: {backup_path}")
-        wb_sheet = openpyxl.load_workbook(sheet_path, keep_vba=(p.suffix.lower() == ".xlsm"))
-        att_sheets = _iter_attendance_sheets(wb_sheet)
-        if not att_sheets:
-            _get_attendance_sheet(wb_sheet)
+        if p.suffix.lower() in (".xlsx", ".xlsm"):
+            try:
+                wb_cand = openpyxl.load_workbook(sheet_path, keep_vba=(p.suffix.lower() == ".xlsm"))
+                cand_sheets = _iter_attendance_sheets(wb_cand)
+                if not cand_sheets:
+                    _get_attendance_sheet(wb_cand)
+                backup_path = _create_backup_snapshot(sheet_path)
+                log(f"Backup saved: {backup_path}")
+                wb_sheet = wb_cand
+                att_sheets = cand_sheets
+            except Exception as exc:
+                log(f"Warning: Skipping optional attendance sheet ({p.name}): {exc}")
+                wb_sheet = None
+                att_sheets = []
 
     added = 0
     updated = 0
@@ -2777,7 +2817,8 @@ def process_bulk_employee_file(
                 return s_ws, s_col_sum
         return att_sheets[0][0], att_sheets[0][2]
 
-    for r_num, action, emp_id, mis_name, dept, essl_name, comp, emp_type, emp_region, emp_base, emp_co, emp_scheme, emp_email in ops:
+    left_db_sync: list[tuple[str, str]] = []
+    for r_num, action, emp_id, mis_name, dept, essl_name, comp, emp_type, emp_region, emp_base, emp_co, emp_scheme, emp_email, exit_dt in ops:
         nid = norm_id(emp_id)
         eid_key = key_id(emp_id)
         if not nid:
@@ -2889,7 +2930,8 @@ def process_bulk_employee_file(
                     _log_sheet_change(wb_sheet, "EDIT_EMP", emp_id, essl_name, "Bulk UPDATE")
 
         elif action == "LEFT":
-            policy.custom_left_ids[nid] = mis_name or LEFT_DATA.get(nid, "")
+            policy.custom_left_ids[nid] = f"{mis_name} (Exit: {fmt_dmy(exit_dt)})" if (mis_name and exit_dt) else (mis_name or LEFT_DATA.get(nid, ""))
+            left_db_sync.append((nid, exit_dt))
             left_marked += 1
             if att_sheets and wb_sheet is not None:
                 hits = find_sheet_rows(eid_key)
@@ -2900,6 +2942,15 @@ def process_bulk_employee_file(
                     _log_sheet_change(wb_sheet, "LEFT", emp_id, mis_name, "Bulk LEFT")
         else:
             errors.append(f"Row {r_num} ({emp_id}): Invalid action '{action}'. Use ADD, UPDATE, or LEFT.")
+
+    invalidate_master_cache()
+    try:
+        sync_master_to_db(policy)
+        from attendance_db import mark_employee_left_db
+        for l_nid, l_exit in left_db_sync:
+            mark_employee_left_db(l_nid, exit_date=l_exit)
+    except Exception as exc:
+        log(f"Warning: DB sync skipped ({exc})")
 
     if att_sheets and wb_sheet is not None:
         for s_ws, _, _ in att_sheets:
