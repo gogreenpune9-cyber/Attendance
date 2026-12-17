@@ -8952,7 +8952,13 @@ class AttendanceApp(tk.Tk):
 
         uname = str((self.current_user or {}).get("username", "") or "")
         mst = merged_master(self.policy)
-        emp_choices = sorted(f"{rec[3]} - {rec[0] or rec[2]}" for rec in mst.values())
+        hr_rows = list_hr_master_details(include_left=True)
+        emp_map_disp: dict[str, str] = {nid: f"{rec[3]} - {rec[0] or rec[2]}" for nid, rec in mst.items()}
+        for hr in hr_rows:
+            nid_h = str(hr.get("emp_id") or "")
+            if nid_h and nid_h not in emp_map_disp:
+                emp_map_disp[nid_h] = f"{hr.get('raw_emp_id') or nid_h} - {hr.get('emp_name_aadhar') or nid_h}"
+        emp_choices = sorted(emp_map_disp.values())
 
         v_emp = tk.StringVar(value=preset_emp_id)
         v_type = tk.StringVar(value=HR_DOCUMENT_TYPES[0])
@@ -8960,11 +8966,22 @@ class AttendanceApp(tk.Tk):
         v_file = tk.StringVar()
         v_rem = tk.StringVar()
 
-        ttk.Label(frm, text="Employee (ID or ID - Name) *:", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Label(frm, text="Employee (Partial Name / ID) *:", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=4)
         cb_emp = ttk.Combobox(frm, textvariable=v_emp, values=emp_choices)
         cb_emp.grid(row=0, column=1, sticky="ew", padx=8, pady=4)
         if preset_emp_id:
             cb_emp.configure(state="readonly")
+        else:
+            def _filter_emp_cb(event=None) -> None:
+                if event is not None and event.keysym in ("Up", "Down", "Return", "Escape", "Tab", "Left", "Right"):
+                    return
+                q_words = v_emp.get().strip().lower().split()
+                if not q_words:
+                    cb_emp["values"] = emp_choices
+                else:
+                    cb_emp["values"] = [c for c in emp_choices if all(w in c.lower() for w in q_words)]
+            cb_emp.bind("<KeyRelease>", _filter_emp_cb)
+            cb_emp.bind("<FocusIn>", lambda _e: _filter_emp_cb())
 
         ttk.Label(frm, text="Document Type *:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
         ttk.Combobox(frm, textvariable=v_type, values=HR_DOCUMENT_TYPES, state="readonly").grid(row=1, column=1, sticky="ew", padx=8, pady=4)
@@ -8988,7 +9005,19 @@ class AttendanceApp(tk.Tk):
         ttk.Entry(frm, textvariable=v_rem).grid(row=4, column=1, sticky="ew", padx=8, pady=4)
 
         def _save() -> None:
-            raw_emp = v_emp.get().split(" - ", 1)[0].strip()
+            entered = v_emp.get().strip()
+            if " - " in entered:
+                raw_emp = entered.split(" - ", 1)[0].strip()
+            else:
+                q_words = entered.lower().split()
+                matches = [c for c in emp_choices if q_words and all(w in c.lower() for w in q_words)]
+                if len(matches) == 1:
+                    raw_emp = matches[0].split(" - ", 1)[0].strip()
+                elif len(matches) > 1 and not norm_id(entered):
+                    messagebox.showwarning("Select Employee", f"Found {len(matches)} matching employees. Please pick one from the dropdown list.", parent=dlg)
+                    return
+                else:
+                    raw_emp = entered
             eid = norm_id(raw_emp) or raw_emp
             fp = v_file.get().strip()
             if not eid or not fp:
