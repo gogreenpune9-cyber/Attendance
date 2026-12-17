@@ -7615,26 +7615,48 @@ class AttendanceApp(tk.Tk):
         try:
             if getattr(sys, "frozen", False):
                 target_exe = Path(sys.executable)
-                staging = target_exe.with_name(f"{target_exe.stem}_v{nv}.staging.exe")
+                staging = Path(tempfile.gettempdir()) / f"AttendanceGen_{nv}_update.exe"
                 extract_app_release_exe(nv, staging)
                 bat_p = Path(tempfile.gettempdir()) / "agy_self_update.cmd"
                 pid = os.getpid()
                 bat_src = (
                     "@echo off\r\n"
+                    "set /a w=0\r\n"
                     ":waitloop\r\n"
                     f"tasklist /FI \"PID eq {pid}\" 2>NUL | find /I \"{pid}\" >NUL\r\n"
                     "if %errorlevel%==0 (\r\n"
-                    "  timeout /t 1 /nobreak >NUL\r\n"
-                    "  goto waitloop\r\n"
+                    "  set /a w+=1\r\n"
+                    "  if %w% LSS 20 (\r\n"
+                    "    ping -n 2 127.0.0.1 >NUL\r\n"
+                    "    goto waitloop\r\n"
+                    "  )\r\n"
                     ")\r\n"
-                    f"move /Y \"{staging}\" \"{target_exe}\"\r\n"
-                    f"start \"\" \"{target_exe}\"\r\n"
-                    f"del \"%~f0\"\r\n"
+                    "set /a tries=0\r\n"
+                    ":copyloop\r\n"
+                    f"copy /Y \"{staging}\" \"{target_exe}\" >NUL 2>&1\r\n"
+                    "if %errorlevel%==0 (\r\n"
+                    f"  del /Q \"{staging}\" >NUL 2>&1\r\n"
+                    f"  start \"\" \"{target_exe}\"\r\n"
+                    "  goto done\r\n"
+                    ")\r\n"
+                    "set /a tries+=1\r\n"
+                    "if %tries% LSS 15 (\r\n"
+                    "  ping -n 2 127.0.0.1 >NUL\r\n"
+                    "  goto copyloop\r\n"
+                    ")\r\n"
+                    f"start \"\" \"{staging}\"\r\n"
+                    ":done\r\n"
+                    "del \"%~f0\" >NUL 2>&1\r\n"
                 )
                 bat_p.write_text(bat_src, encoding="utf-8")
-                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
                 subprocess.Popen(["cmd.exe", "/c", str(bat_p)], creationflags=flags, close_fds=True)
+                try:
+                    self.quit()
+                except Exception:
+                    pass
                 self.destroy()
+                return
             else:
                 out_p = filedialog.asksaveasfilename(
                     title=f"Save v{nv} Executable",
@@ -7653,9 +7675,21 @@ class AttendanceApp(tk.Tk):
             # 1. Check shared attendance.db app_releases first (works even without Nextcloud file copy)
             try:
                 meta = get_latest_app_release_meta()
-                if meta and version_tuple(str(meta["version"])) > version_tuple(APP_VERSION):
-                    self.after(0, lambda m=meta: self._apply_db_update(m))
-                    return
+                if meta:
+                    ver_newer = version_tuple(str(meta["version"])) > version_tuple(APP_VERSION)
+                    same_ver_new_hash = False
+                    if (
+                        not ver_newer
+                        and getattr(sys, "frozen", False)
+                        and version_tuple(str(meta["version"])) == version_tuple(APP_VERSION)
+                        and str(meta.get("sha256") or "")
+                    ):
+                        import hashlib as _hl
+                        cur_sha = _hl.sha256(Path(sys.executable).read_bytes()).hexdigest()
+                        same_ver_new_hash = (cur_sha != str(meta["sha256"]))
+                    if ver_newer or same_ver_new_hash:
+                        self.after(0, lambda m=meta: self._apply_db_update(m))
+                        return
             except Exception:
                 pass
 
