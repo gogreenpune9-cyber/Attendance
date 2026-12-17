@@ -538,6 +538,17 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS hr_lookup_values (
+            category TEXT NOT NULL,
+            value TEXT NOT NULL,
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (category, value)
+        )
+        """
+    )
     for idx_sql in (
         "CREATE INDEX IF NOT EXISTS idx_att_ym_comp ON attendance_records(year, month, company)",
         "CREATE INDEX IF NOT EXISTS idx_att_emp_ym ON attendance_records(emp_id, year, month)",
@@ -704,6 +715,78 @@ def delete_hr_employee_document(doc_id: int, db_file: Path | None = None) -> int
         return cur.rowcount
     finally:
         conn.close()
+
+
+def add_hr_lookup_value(
+    category: str,
+    value: str,
+    created_by: str = "",
+    db_file: Path | None = None,
+) -> bool:
+    """Persist a new Department / Designation / Scheme / Region / Base Location option in shared DB."""
+    cat = (category or "").strip().lower()
+    val = (value or "").strip()
+    if not cat or not val:
+        return False
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    conn = get_connection(db_file)
+    try:
+        conn.execute(
+            "INSERT OR IGNORE INTO hr_lookup_values (category, value, created_by, created_at) VALUES (?, ?, ?, ?)",
+            (cat, val, created_by, now_iso),
+        )
+        conn.commit()
+        return True
+    finally:
+        conn.close()
+
+
+def get_hr_lookup_options(
+    category: str,
+    extra_defaults: list[str] | None = None,
+    db_file: Path | None = None,
+) -> list[str]:
+    """Return sorted distinct lookup values from hr_lookup_values + master_employees + hr_master_details."""
+    cat = (category or "").strip().lower()
+    vals: set[str] = {str(x).strip() for x in (extra_defaults or []) if str(x).strip()}
+    conn = get_connection(db_file)
+    try:
+        for (v,) in conn.execute("SELECT value FROM hr_lookup_values WHERE category = ?", (cat,)).fetchall():
+            if v and str(v).strip():
+                vals.add(str(v).strip())
+        col_queries = {
+            "department": [
+                "SELECT DISTINCT dept FROM master_employees WHERE dept != ''",
+                "SELECT DISTINCT department FROM hr_master_details WHERE department != ''",
+            ],
+            "designation": [
+                "SELECT DISTINCT designation FROM hr_master_details WHERE designation != ''",
+            ],
+            "scheme": [
+                "SELECT DISTINCT scheme FROM master_employees WHERE scheme != ''",
+                "SELECT DISTINCT scheme_other_status FROM hr_master_details WHERE scheme_other_status != ''",
+            ],
+            "region": [
+                "SELECT DISTINCT region FROM master_employees WHERE region != ''",
+                "SELECT DISTINCT region FROM hr_master_details WHERE region != ''",
+            ],
+            "base_location": [
+                "SELECT DISTINCT base_location FROM master_employees WHERE base_location != ''",
+            ],
+            "location": [
+                "SELECT DISTINCT location FROM hr_master_details WHERE location != ''",
+            ],
+            "reporting_manager": [
+                "SELECT DISTINCT reporting_manager FROM hr_master_details WHERE reporting_manager != ''",
+            ],
+        }.get(cat, [])
+        for q in col_queries:
+            for (v,) in conn.execute(q).fetchall():
+                if v and str(v).strip():
+                    vals.add(str(v).strip())
+    finally:
+        conn.close()
+    return sorted(vals, key=lambda s: s.lower())
 
 
 def restore_comp_off_state(rows: list[dict], db_file: Path | None = None) -> int:
@@ -1752,6 +1835,78 @@ def delete_hr_employee_document(doc_id: int, db_file: Path | None = None) -> int
         conn.close()
 
 
+def add_hr_lookup_value(
+    category: str,
+    value: str,
+    created_by: str = "",
+    db_file: Path | None = None,
+) -> bool:
+    """Persist a new Department / Designation / Scheme / Region / Base Location option in shared DB."""
+    cat = (category or "").strip().lower()
+    val = (value or "").strip()
+    if not cat or not val:
+        return False
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    conn = get_connection(db_file)
+    try:
+        conn.execute(
+            "INSERT OR IGNORE INTO hr_lookup_values (category, value, created_by, created_at) VALUES (?, ?, ?, ?)",
+            (cat, val, created_by, now_iso),
+        )
+        conn.commit()
+        return True
+    finally:
+        conn.close()
+
+
+def get_hr_lookup_options(
+    category: str,
+    extra_defaults: list[str] | None = None,
+    db_file: Path | None = None,
+) -> list[str]:
+    """Return sorted distinct lookup values from hr_lookup_values + master_employees + hr_master_details."""
+    cat = (category or "").strip().lower()
+    vals: set[str] = {str(x).strip() for x in (extra_defaults or []) if str(x).strip()}
+    conn = get_connection(db_file)
+    try:
+        for (v,) in conn.execute("SELECT value FROM hr_lookup_values WHERE category = ?", (cat,)).fetchall():
+            if v and str(v).strip():
+                vals.add(str(v).strip())
+        col_queries = {
+            "department": [
+                "SELECT DISTINCT dept FROM master_employees WHERE dept != ''",
+                "SELECT DISTINCT department FROM hr_master_details WHERE department != ''",
+            ],
+            "designation": [
+                "SELECT DISTINCT designation FROM hr_master_details WHERE designation != ''",
+            ],
+            "scheme": [
+                "SELECT DISTINCT scheme FROM master_employees WHERE scheme != ''",
+                "SELECT DISTINCT scheme_other_status FROM hr_master_details WHERE scheme_other_status != ''",
+            ],
+            "region": [
+                "SELECT DISTINCT region FROM master_employees WHERE region != ''",
+                "SELECT DISTINCT region FROM hr_master_details WHERE region != ''",
+            ],
+            "base_location": [
+                "SELECT DISTINCT base_location FROM master_employees WHERE base_location != ''",
+            ],
+            "location": [
+                "SELECT DISTINCT location FROM hr_master_details WHERE location != ''",
+            ],
+            "reporting_manager": [
+                "SELECT DISTINCT reporting_manager FROM hr_master_details WHERE reporting_manager != ''",
+            ],
+        }.get(cat, [])
+        for q in col_queries:
+            for (v,) in conn.execute(q).fetchall():
+                if v and str(v).strip():
+                    vals.add(str(v).strip())
+    finally:
+        conn.close()
+    return sorted(vals, key=lambda s: s.lower())
+
+
 def log_sent_email(
     year: int,
     month: int,
@@ -1944,6 +2099,78 @@ def delete_hr_employee_document(doc_id: int, db_file: Path | None = None) -> int
         return cur.rowcount
     finally:
         conn.close()
+
+
+def add_hr_lookup_value(
+    category: str,
+    value: str,
+    created_by: str = "",
+    db_file: Path | None = None,
+) -> bool:
+    """Persist a new Department / Designation / Scheme / Region / Base Location option in shared DB."""
+    cat = (category or "").strip().lower()
+    val = (value or "").strip()
+    if not cat or not val:
+        return False
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    conn = get_connection(db_file)
+    try:
+        conn.execute(
+            "INSERT OR IGNORE INTO hr_lookup_values (category, value, created_by, created_at) VALUES (?, ?, ?, ?)",
+            (cat, val, created_by, now_iso),
+        )
+        conn.commit()
+        return True
+    finally:
+        conn.close()
+
+
+def get_hr_lookup_options(
+    category: str,
+    extra_defaults: list[str] | None = None,
+    db_file: Path | None = None,
+) -> list[str]:
+    """Return sorted distinct lookup values from hr_lookup_values + master_employees + hr_master_details."""
+    cat = (category or "").strip().lower()
+    vals: set[str] = {str(x).strip() for x in (extra_defaults or []) if str(x).strip()}
+    conn = get_connection(db_file)
+    try:
+        for (v,) in conn.execute("SELECT value FROM hr_lookup_values WHERE category = ?", (cat,)).fetchall():
+            if v and str(v).strip():
+                vals.add(str(v).strip())
+        col_queries = {
+            "department": [
+                "SELECT DISTINCT dept FROM master_employees WHERE dept != ''",
+                "SELECT DISTINCT department FROM hr_master_details WHERE department != ''",
+            ],
+            "designation": [
+                "SELECT DISTINCT designation FROM hr_master_details WHERE designation != ''",
+            ],
+            "scheme": [
+                "SELECT DISTINCT scheme FROM master_employees WHERE scheme != ''",
+                "SELECT DISTINCT scheme_other_status FROM hr_master_details WHERE scheme_other_status != ''",
+            ],
+            "region": [
+                "SELECT DISTINCT region FROM master_employees WHERE region != ''",
+                "SELECT DISTINCT region FROM hr_master_details WHERE region != ''",
+            ],
+            "base_location": [
+                "SELECT DISTINCT base_location FROM master_employees WHERE base_location != ''",
+            ],
+            "location": [
+                "SELECT DISTINCT location FROM hr_master_details WHERE location != ''",
+            ],
+            "reporting_manager": [
+                "SELECT DISTINCT reporting_manager FROM hr_master_details WHERE reporting_manager != ''",
+            ],
+        }.get(cat, [])
+        for q in col_queries:
+            for (v,) in conn.execute(q).fetchall():
+                if v and str(v).strip():
+                    vals.add(str(v).strip())
+    finally:
+        conn.close()
+    return sorted(vals, key=lambda s: s.lower())
 
 
 def auto_close_matching_deviations(
@@ -2481,6 +2708,78 @@ def delete_hr_employee_document(doc_id: int, db_file: Path | None = None) -> int
         return cur.rowcount
     finally:
         conn.close()
+
+
+def add_hr_lookup_value(
+    category: str,
+    value: str,
+    created_by: str = "",
+    db_file: Path | None = None,
+) -> bool:
+    """Persist a new Department / Designation / Scheme / Region / Base Location option in shared DB."""
+    cat = (category or "").strip().lower()
+    val = (value or "").strip()
+    if not cat or not val:
+        return False
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    conn = get_connection(db_file)
+    try:
+        conn.execute(
+            "INSERT OR IGNORE INTO hr_lookup_values (category, value, created_by, created_at) VALUES (?, ?, ?, ?)",
+            (cat, val, created_by, now_iso),
+        )
+        conn.commit()
+        return True
+    finally:
+        conn.close()
+
+
+def get_hr_lookup_options(
+    category: str,
+    extra_defaults: list[str] | None = None,
+    db_file: Path | None = None,
+) -> list[str]:
+    """Return sorted distinct lookup values from hr_lookup_values + master_employees + hr_master_details."""
+    cat = (category or "").strip().lower()
+    vals: set[str] = {str(x).strip() for x in (extra_defaults or []) if str(x).strip()}
+    conn = get_connection(db_file)
+    try:
+        for (v,) in conn.execute("SELECT value FROM hr_lookup_values WHERE category = ?", (cat,)).fetchall():
+            if v and str(v).strip():
+                vals.add(str(v).strip())
+        col_queries = {
+            "department": [
+                "SELECT DISTINCT dept FROM master_employees WHERE dept != ''",
+                "SELECT DISTINCT department FROM hr_master_details WHERE department != ''",
+            ],
+            "designation": [
+                "SELECT DISTINCT designation FROM hr_master_details WHERE designation != ''",
+            ],
+            "scheme": [
+                "SELECT DISTINCT scheme FROM master_employees WHERE scheme != ''",
+                "SELECT DISTINCT scheme_other_status FROM hr_master_details WHERE scheme_other_status != ''",
+            ],
+            "region": [
+                "SELECT DISTINCT region FROM master_employees WHERE region != ''",
+                "SELECT DISTINCT region FROM hr_master_details WHERE region != ''",
+            ],
+            "base_location": [
+                "SELECT DISTINCT base_location FROM master_employees WHERE base_location != ''",
+            ],
+            "location": [
+                "SELECT DISTINCT location FROM hr_master_details WHERE location != ''",
+            ],
+            "reporting_manager": [
+                "SELECT DISTINCT reporting_manager FROM hr_master_details WHERE reporting_manager != ''",
+            ],
+        }.get(cat, [])
+        for q in col_queries:
+            for (v,) in conn.execute(q).fetchall():
+                if v and str(v).strip():
+                    vals.add(str(v).strip())
+    finally:
+        conn.close()
+    return sorted(vals, key=lambda s: s.lower())
 
 
 def version_tuple(ver_str: str) -> tuple[int, ...]:
@@ -3317,6 +3616,78 @@ def delete_hr_employee_document(doc_id: int, db_file: Path | None = None) -> int
         conn.close()
 
 
+def add_hr_lookup_value(
+    category: str,
+    value: str,
+    created_by: str = "",
+    db_file: Path | None = None,
+) -> bool:
+    """Persist a new Department / Designation / Scheme / Region / Base Location option in shared DB."""
+    cat = (category or "").strip().lower()
+    val = (value or "").strip()
+    if not cat or not val:
+        return False
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    conn = get_connection(db_file)
+    try:
+        conn.execute(
+            "INSERT OR IGNORE INTO hr_lookup_values (category, value, created_by, created_at) VALUES (?, ?, ?, ?)",
+            (cat, val, created_by, now_iso),
+        )
+        conn.commit()
+        return True
+    finally:
+        conn.close()
+
+
+def get_hr_lookup_options(
+    category: str,
+    extra_defaults: list[str] | None = None,
+    db_file: Path | None = None,
+) -> list[str]:
+    """Return sorted distinct lookup values from hr_lookup_values + master_employees + hr_master_details."""
+    cat = (category or "").strip().lower()
+    vals: set[str] = {str(x).strip() for x in (extra_defaults or []) if str(x).strip()}
+    conn = get_connection(db_file)
+    try:
+        for (v,) in conn.execute("SELECT value FROM hr_lookup_values WHERE category = ?", (cat,)).fetchall():
+            if v and str(v).strip():
+                vals.add(str(v).strip())
+        col_queries = {
+            "department": [
+                "SELECT DISTINCT dept FROM master_employees WHERE dept != ''",
+                "SELECT DISTINCT department FROM hr_master_details WHERE department != ''",
+            ],
+            "designation": [
+                "SELECT DISTINCT designation FROM hr_master_details WHERE designation != ''",
+            ],
+            "scheme": [
+                "SELECT DISTINCT scheme FROM master_employees WHERE scheme != ''",
+                "SELECT DISTINCT scheme_other_status FROM hr_master_details WHERE scheme_other_status != ''",
+            ],
+            "region": [
+                "SELECT DISTINCT region FROM master_employees WHERE region != ''",
+                "SELECT DISTINCT region FROM hr_master_details WHERE region != ''",
+            ],
+            "base_location": [
+                "SELECT DISTINCT base_location FROM master_employees WHERE base_location != ''",
+            ],
+            "location": [
+                "SELECT DISTINCT location FROM hr_master_details WHERE location != ''",
+            ],
+            "reporting_manager": [
+                "SELECT DISTINCT reporting_manager FROM hr_master_details WHERE reporting_manager != ''",
+            ],
+        }.get(cat, [])
+        for q in col_queries:
+            for (v,) in conn.execute(q).fetchall():
+                if v and str(v).strip():
+                    vals.add(str(v).strip())
+    finally:
+        conn.close()
+    return sorted(vals, key=lambda s: s.lower())
+
+
 def get_hr_master_detail(emp_id: str, db_file: Path | None = None) -> dict | None:
     """Return a single employee's hr_master_details row."""
     eid = str(emp_id or "").strip()
@@ -3739,6 +4110,78 @@ def delete_hr_employee_document(doc_id: int, db_file: Path | None = None) -> int
         conn.close()
 
 
+def add_hr_lookup_value(
+    category: str,
+    value: str,
+    created_by: str = "",
+    db_file: Path | None = None,
+) -> bool:
+    """Persist a new Department / Designation / Scheme / Region / Base Location option in shared DB."""
+    cat = (category or "").strip().lower()
+    val = (value or "").strip()
+    if not cat or not val:
+        return False
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    conn = get_connection(db_file)
+    try:
+        conn.execute(
+            "INSERT OR IGNORE INTO hr_lookup_values (category, value, created_by, created_at) VALUES (?, ?, ?, ?)",
+            (cat, val, created_by, now_iso),
+        )
+        conn.commit()
+        return True
+    finally:
+        conn.close()
+
+
+def get_hr_lookup_options(
+    category: str,
+    extra_defaults: list[str] | None = None,
+    db_file: Path | None = None,
+) -> list[str]:
+    """Return sorted distinct lookup values from hr_lookup_values + master_employees + hr_master_details."""
+    cat = (category or "").strip().lower()
+    vals: set[str] = {str(x).strip() for x in (extra_defaults or []) if str(x).strip()}
+    conn = get_connection(db_file)
+    try:
+        for (v,) in conn.execute("SELECT value FROM hr_lookup_values WHERE category = ?", (cat,)).fetchall():
+            if v and str(v).strip():
+                vals.add(str(v).strip())
+        col_queries = {
+            "department": [
+                "SELECT DISTINCT dept FROM master_employees WHERE dept != ''",
+                "SELECT DISTINCT department FROM hr_master_details WHERE department != ''",
+            ],
+            "designation": [
+                "SELECT DISTINCT designation FROM hr_master_details WHERE designation != ''",
+            ],
+            "scheme": [
+                "SELECT DISTINCT scheme FROM master_employees WHERE scheme != ''",
+                "SELECT DISTINCT scheme_other_status FROM hr_master_details WHERE scheme_other_status != ''",
+            ],
+            "region": [
+                "SELECT DISTINCT region FROM master_employees WHERE region != ''",
+                "SELECT DISTINCT region FROM hr_master_details WHERE region != ''",
+            ],
+            "base_location": [
+                "SELECT DISTINCT base_location FROM master_employees WHERE base_location != ''",
+            ],
+            "location": [
+                "SELECT DISTINCT location FROM hr_master_details WHERE location != ''",
+            ],
+            "reporting_manager": [
+                "SELECT DISTINCT reporting_manager FROM hr_master_details WHERE reporting_manager != ''",
+            ],
+        }.get(cat, [])
+        for q in col_queries:
+            for (v,) in conn.execute(q).fetchall():
+                if v and str(v).strip():
+                    vals.add(str(v).strip())
+    finally:
+        conn.close()
+    return sorted(vals, key=lambda s: s.lower())
+
+
 def get_hr_review_form_blob(form_id: int, db_file: Path | None = None) -> dict | None:
     """Return full hr_review_forms row including file_blob for opening or saving."""
     conn = get_connection(db_file)
@@ -3984,3 +4427,75 @@ def delete_hr_employee_document(doc_id: int, db_file: Path | None = None) -> int
         return cur.rowcount
     finally:
         conn.close()
+
+
+def add_hr_lookup_value(
+    category: str,
+    value: str,
+    created_by: str = "",
+    db_file: Path | None = None,
+) -> bool:
+    """Persist a new Department / Designation / Scheme / Region / Base Location option in shared DB."""
+    cat = (category or "").strip().lower()
+    val = (value or "").strip()
+    if not cat or not val:
+        return False
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    conn = get_connection(db_file)
+    try:
+        conn.execute(
+            "INSERT OR IGNORE INTO hr_lookup_values (category, value, created_by, created_at) VALUES (?, ?, ?, ?)",
+            (cat, val, created_by, now_iso),
+        )
+        conn.commit()
+        return True
+    finally:
+        conn.close()
+
+
+def get_hr_lookup_options(
+    category: str,
+    extra_defaults: list[str] | None = None,
+    db_file: Path | None = None,
+) -> list[str]:
+    """Return sorted distinct lookup values from hr_lookup_values + master_employees + hr_master_details."""
+    cat = (category or "").strip().lower()
+    vals: set[str] = {str(x).strip() for x in (extra_defaults or []) if str(x).strip()}
+    conn = get_connection(db_file)
+    try:
+        for (v,) in conn.execute("SELECT value FROM hr_lookup_values WHERE category = ?", (cat,)).fetchall():
+            if v and str(v).strip():
+                vals.add(str(v).strip())
+        col_queries = {
+            "department": [
+                "SELECT DISTINCT dept FROM master_employees WHERE dept != ''",
+                "SELECT DISTINCT department FROM hr_master_details WHERE department != ''",
+            ],
+            "designation": [
+                "SELECT DISTINCT designation FROM hr_master_details WHERE designation != ''",
+            ],
+            "scheme": [
+                "SELECT DISTINCT scheme FROM master_employees WHERE scheme != ''",
+                "SELECT DISTINCT scheme_other_status FROM hr_master_details WHERE scheme_other_status != ''",
+            ],
+            "region": [
+                "SELECT DISTINCT region FROM master_employees WHERE region != ''",
+                "SELECT DISTINCT region FROM hr_master_details WHERE region != ''",
+            ],
+            "base_location": [
+                "SELECT DISTINCT base_location FROM master_employees WHERE base_location != ''",
+            ],
+            "location": [
+                "SELECT DISTINCT location FROM hr_master_details WHERE location != ''",
+            ],
+            "reporting_manager": [
+                "SELECT DISTINCT reporting_manager FROM hr_master_details WHERE reporting_manager != ''",
+            ],
+        }.get(cat, [])
+        for q in col_queries:
+            for (v,) in conn.execute(q).fetchall():
+                if v and str(v).strip():
+                    vals.add(str(v).strip())
+    finally:
+        conn.close()
+    return sorted(vals, key=lambda s: s.lower())

@@ -23,6 +23,7 @@ from attendance_db import (
     ALL_APP_PERMISSIONS,
     add_comp_off,
     add_deviation,
+    add_hr_lookup_value,
     assign_company_in_master_db,
     authenticate_app_user,
     create_app_user,
@@ -44,6 +45,7 @@ from attendance_db import (
     get_due_reviews_and_confirmations,
     get_final_attendance_snapshot_meta,
     get_hr_employee_document_blob,
+    get_hr_lookup_options,
     get_hr_mail_action_state,
     get_hr_master_detail,
     get_hr_review_form_blob,
@@ -3058,7 +3060,7 @@ class AttendanceApp(tk.Tk):
         for flt_lbl, flt_var, flt_vals, w in (
             ("Company:", self.mst_comp_flt, get_company_codes(include_all=True, include_none=True), 8),
             ("Type:", self.mst_type_flt, ["ALL", "ESSL", "EFSR", "ESSL+EFSR"], 10),
-            ("Scheme:", self.mst_scheme_flt, ["ALL"] + ACTIVE_SCHEMES, 9),
+            ("Scheme:", self.mst_scheme_flt, ["ALL"] + get_hr_lookup_options("scheme", ACTIVE_SCHEMES), 11),
         ):
             ttk.Label(flt_row, text=flt_lbl, style="Card.TLabel").pack(side="left", padx=(0, 4))
             cb_m = ttk.Combobox(flt_row, textvariable=flt_var, values=flt_vals, state="readonly", width=w)
@@ -3066,6 +3068,8 @@ class AttendanceApp(tk.Tk):
             cb_m.bind("<<ComboboxSelected>>", lambda _e: self._refresh_master_tree())
             if flt_lbl == "Company:":
                 self._register_company_cb(cb_m, include_all=True, include_none=True)
+            elif flt_lbl == "Scheme:":
+                self._mst_scheme_cb = cb_m
 
         bulk_frm = ttk.Frame(wrap, style="Card.TFrame")
         bulk_frm.pack(side="bottom", fill="x", pady=(8, 0))
@@ -3218,10 +3222,17 @@ class AttendanceApp(tk.Tk):
         ]
         for idx, (lbl, var) in enumerate(fields):
             ttk.Label(frm, text=lbl, style="Card.TLabel").grid(row=idx, column=0, sticky="w", pady=3)
-            ttk.Entry(frm, textvariable=var).grid(row=idx, column=1, sticky="ew", padx=8, pady=3)
+            if lbl == "Department:":
+                self._make_lookup_combo(frm, var, "department", allow_add=True).grid(row=idx, column=1, sticky="ew", padx=8, pady=3)
+            elif lbl == "Region:":
+                self._make_lookup_combo(frm, var, "region").grid(row=idx, column=1, sticky="ew", padx=8, pady=3)
+            elif lbl == "Base Location:":
+                self._make_lookup_combo(frm, var, "base_location").grid(row=idx, column=1, sticky="ew", padx=8, pady=3)
+            else:
+                ttk.Entry(frm, textvariable=var).grid(row=idx, column=1, sticky="ew", padx=8, pady=3)
 
         ttk.Label(frm, text="Scheme:", style="Card.TLabel").grid(row=7, column=0, sticky="w", pady=3)
-        ttk.Combobox(frm, textvariable=v_scheme, values=[""] + ACTIVE_SCHEMES).grid(
+        self._make_lookup_combo(frm, v_scheme, "scheme", extra_defaults=ACTIVE_SCHEMES, allow_add=True).grid(
             row=7, column=1, sticky="ew", padx=8, pady=3
         )
         ttk.Label(frm, text="Company:", style="Card.TLabel").grid(row=8, column=0, sticky="w", pady=3)
@@ -3246,6 +3257,22 @@ class AttendanceApp(tk.Tk):
         chk.grid(row=11, column=0, columnspan=2, sticky="w", pady=(6, 4))
 
         hr_vars: dict[str, tk.StringVar] = {}
+        _DATE_FLDS = {"doj", "dob", "review_3m_date", "review_6m_date", "confirmation_date"}
+        _STATIC_DD = {
+            "gender": ["Male", "Female", "Other"],
+            "marital_status": ["Single", "Married", "Widowed", "Divorced"],
+            "blood_group": ["A+", "A-", "B+", "B-", "O+", "O-", "AB+", "AB-"],
+            "pf_applicable": ["YES", "NO"],
+            "esic_applicable": ["YES", "NO"],
+            "review_3m_conducted": ["Pending", "Yes", "No"],
+            "review_6m_conducted": ["Pending", "Yes", "No"],
+        }
+        _LOOKUP_DD = {
+            "designation": ("designation", True),
+            "reporting_manager": ("reporting_manager", False),
+            "location": ("location", False),
+        }
+
         def _build_add_hr_grid(parent_tab: ttk.Frame, spec: list[tuple[str, str]]) -> None:
             parent_tab.columnconfigure(1, weight=1)
             parent_tab.columnconfigure(3, weight=1)
@@ -3254,7 +3281,15 @@ class AttendanceApp(tk.Tk):
                 sv = tk.StringVar()
                 hr_vars[fld_k] = sv
                 ttk.Label(parent_tab, text=lbl_txt, style="Card.TLabel").grid(row=r_i, column=c_i * 2, sticky="w", pady=3, padx=(4, 4))
-                ttk.Entry(parent_tab, textvariable=sv).grid(row=r_i, column=c_i * 2 + 1, sticky="ew", pady=3, padx=(0, 8))
+                if fld_k in _DATE_FLDS:
+                    self._make_date_entry(parent_tab, sv).grid(row=r_i, column=c_i * 2 + 1, sticky="ew", pady=3, padx=(0, 8))
+                elif fld_k in _LOOKUP_DD:
+                    cat, can_add = _LOOKUP_DD[fld_k]
+                    self._make_lookup_combo(parent_tab, sv, cat, allow_add=can_add).grid(row=r_i, column=c_i * 2 + 1, sticky="ew", pady=3, padx=(0, 8))
+                elif fld_k in _STATIC_DD:
+                    ttk.Combobox(parent_tab, textvariable=sv, values=_STATIC_DD[fld_k]).grid(row=r_i, column=c_i * 2 + 1, sticky="ew", pady=3, padx=(0, 8))
+                else:
+                    ttk.Entry(parent_tab, textvariable=sv).grid(row=r_i, column=c_i * 2 + 1, sticky="ew", pady=3, padx=(0, 8))
 
         t2 = ttk.Frame(nb, style="Card.TFrame", padding=12)
         nb.add(t2, text="2. HR Job & Contact")
@@ -3270,11 +3305,11 @@ class AttendanceApp(tk.Tk):
             ("emergency_contact_name", "Emergency Name:"), ("emergency_contact_relation", "Emergency Relation:"),
             ("emergency_contact_number", "Emergency No.:"), ("family_details", "Family Details:"),
         ])
-        r2_extra = len([1 for _ in range(10)])
+        r2_extra = 10
         ttk.Label(t2, text="Base Location:", style="Card.TLabel").grid(row=r2_extra, column=0, sticky="w", pady=3, padx=(4, 4))
-        ttk.Entry(t2, textvariable=v_base_loc).grid(row=r2_extra, column=1, sticky="ew", pady=3, padx=(0, 8))
+        self._make_lookup_combo(t2, v_base_loc, "base_location").grid(row=r2_extra, column=1, sticky="ew", pady=3, padx=(0, 8))
         ttk.Label(t2, text="Region:", style="Card.TLabel").grid(row=r2_extra, column=2, sticky="w", pady=3, padx=(4, 4))
-        ttk.Entry(t2, textvariable=v_region).grid(row=r2_extra, column=3, sticky="ew", pady=3, padx=(0, 8))
+        self._make_lookup_combo(t2, v_region, "region").grid(row=r2_extra, column=3, sticky="ew", pady=3, padx=(0, 8))
 
         t3 = ttk.Frame(nb, style="Card.TFrame", padding=12)
         nb.add(t3, text="3. KYC, Bank & Address")
@@ -3553,13 +3588,13 @@ class AttendanceApp(tk.Tk):
         ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
 
         ttk.Label(frm, text="Department:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
-        ttk.Entry(frm, textvariable=v_dept).grid(row=1, column=1, sticky="ew", padx=8, pady=4)
+        self._make_lookup_combo(frm, v_dept, "department", allow_add=True).grid(row=1, column=1, sticky="ew", padx=8, pady=4)
 
         ttk.Label(frm, text="Region:", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=4)
-        ttk.Entry(frm, textvariable=v_region).grid(row=2, column=1, sticky="ew", padx=8, pady=4)
+        self._make_lookup_combo(frm, v_region, "region").grid(row=2, column=1, sticky="ew", padx=8, pady=4)
 
         ttk.Label(frm, text="Base Location:", style="Card.TLabel").grid(row=3, column=0, sticky="w", pady=4)
-        ttk.Entry(frm, textvariable=v_base).grid(row=3, column=1, sticky="ew", padx=8, pady=4)
+        self._make_lookup_combo(frm, v_base, "base_location").grid(row=3, column=1, sticky="ew", padx=8, pady=4)
 
         ttk.Label(frm, text="Company:", style="Card.TLabel").grid(row=4, column=0, sticky="w", pady=4)
         ttk.Combobox(frm, textvariable=v_comp, values=["(Keep Existing)"] + get_company_codes(include_none=True), state="readonly").grid(
@@ -3572,8 +3607,8 @@ class AttendanceApp(tk.Tk):
         )
 
         ttk.Label(frm, text="Scheme:", style="Card.TLabel").grid(row=6, column=0, sticky="w", pady=4)
-        ttk.Combobox(frm, textvariable=v_scheme, values=["(Keep Existing)", ""] + ACTIVE_SCHEMES).grid(
-            row=6, column=1, sticky="w", padx=8, pady=4
+        self._make_lookup_combo(frm, v_scheme, "scheme", extra_defaults=["(Keep Existing)"] + ACTIVE_SCHEMES, allow_add=True).grid(
+            row=6, column=1, sticky="ew", padx=8, pady=4
         )
 
         ttk.Label(frm, text="CO Applicable:", style="Card.TLabel").grid(row=7, column=0, sticky="w", pady=4)
@@ -5080,6 +5115,137 @@ class AttendanceApp(tk.Tk):
                 self._active_modal = None
 
         dlg.bind("<Destroy>", on_destroy, add="+")
+
+    def _open_date_picker(self, parent, target_var: tk.StringVar) -> None:
+        """Open a clean Tkinter Calendar popup and set target_var in DD-MMM-YYYY format."""
+        import calendar as _cal
+        cur_iso = parse_dmy_to_iso(target_var.get().strip())
+        try:
+            init_dt = dt_mod.date.fromisoformat(cur_iso) if cur_iso else dt_mod.date.today()
+        except ValueError:
+            init_dt = dt_mod.date.today()
+
+        pop = tk.Toplevel(parent or self)
+        pop.title("Select Date")
+        pop.configure(bg=BG_CARD)
+        pop.resizable(False, False)
+        pop.transient(parent or self)
+        pop.grab_set()
+
+        state = {"y": init_dt.year, "m": init_dt.month}
+        months = [_cal.month_abbr[i] for i in range(1, 13)]
+        v_mo = tk.StringVar(value=months[state["m"] - 1])
+        v_yr = tk.StringVar(value=str(state["y"]))
+
+        hdr = ttk.Frame(pop, style="Card.TFrame", padding=(8, 8, 8, 4))
+        hdr.pack(fill="x")
+        grid_f = ttk.Frame(pop, style="Card.TFrame", padding=(8, 4, 8, 8))
+        grid_f.pack(fill="both", expand=True)
+
+        def _pick(d_val: dt_mod.date) -> None:
+            target_var.set(d_val.strftime("%d-%b-%Y"))
+            pop.destroy()
+
+        def _render() -> None:
+            for w in grid_f.winfo_children():
+                w.destroy()
+            v_mo.set(months[state["m"] - 1])
+            v_yr.set(str(state["y"]))
+            for ci, dn in enumerate(("Mo", "Tu", "We", "Th", "Fr", "Sa", "Su")):
+                ttk.Label(grid_f, text=dn, style="Muted.TLabel", anchor="center", width=4).grid(row=0, column=ci, padx=1, pady=2)
+            today_d = dt_mod.date.today()
+            for ri, wk in enumerate(_cal.monthcalendar(state["y"], state["m"]), start=1):
+                for ci, day_num in enumerate(wk):
+                    if day_num == 0:
+                        continue
+                    d_obj = dt_mod.date(state["y"], state["m"], day_num)
+                    is_sel = d_obj == init_dt
+                    is_tod = d_obj == today_d
+                    bg_c = ACCENT if is_sel else ("#DBEAFE" if is_tod else "#F8FAFC")
+                    fg_c = "#FFFFFF" if is_sel else ("#1E3A8A" if is_tod else "#0F172A")
+                    btn = tk.Button(
+                        grid_f, text=str(day_num), width=3, bd=0, relief="flat", cursor="hand2",
+                        font=("Segoe UI", 9, "bold" if (is_sel or is_tod) else "normal"),
+                        bg=bg_c, fg=fg_c, activebackground=ACCENT_HOVER, activeforeground="#FFFFFF",
+                        command=lambda dv=d_obj: _pick(dv),
+                    )
+                    btn.grid(row=ri, column=ci, padx=1, pady=1)
+
+        def _step_month(delta: int) -> None:
+            tot = (state["y"] * 12 + (state["m"] - 1)) + delta
+            state["y"], m0 = divmod(tot, 12)
+            state["m"] = m0 + 1
+            _render()
+
+        def _on_combo(_e=None) -> None:
+            try:
+                state["m"] = months.index(v_mo.get()) + 1
+                state["y"] = int(v_yr.get())
+                _render()
+            except ValueError:
+                pass
+
+        ttk.Button(hdr, text="<", width=3, style="Secondary.TButton", command=lambda: _step_month(-1)).pack(side="left")
+        cb_m = ttk.Combobox(hdr, textvariable=v_mo, values=months, state="readonly", width=5)
+        cb_m.pack(side="left", padx=4)
+        cb_m.bind("<<ComboboxSelected>>", _on_combo)
+        cb_y = ttk.Combobox(hdr, textvariable=v_yr, values=[str(y) for y in range(1950, 2036)], state="readonly", width=6)
+        cb_y.pack(side="left", padx=4)
+        cb_y.bind("<<ComboboxSelected>>", _on_combo)
+        ttk.Button(hdr, text=">", width=3, style="Secondary.TButton", command=lambda: _step_month(1)).pack(side="left")
+
+        bot = ttk.Frame(pop, style="Card.TFrame", padding=(8, 0, 8, 8))
+        bot.pack(fill="x")
+        ttk.Button(bot, text="Today", style="Secondary.TButton", command=lambda: _pick(dt_mod.date.today())).pack(side="left")
+        ttk.Button(bot, text="Clear", style="Secondary.TButton", command=lambda: (target_var.set(""), pop.destroy())).pack(side="left", padx=6)
+        ttk.Button(bot, text="Close", style="Secondary.TButton", command=pop.destroy).pack(side="right")
+        _render()
+
+    def _make_date_entry(self, parent: tk.Widget, var: tk.StringVar, width: int = 16) -> ttk.Frame:
+        """Create an Entry + Calendar button returning DD-MMM-YYYY."""
+        f = ttk.Frame(parent, style="Card.TFrame")
+        ttk.Entry(f, textvariable=var, width=width).pack(side="left", fill="x", expand=True)
+        ttk.Button(
+            f, text="\U0001F4C5", width=3, style="Secondary.TButton",
+            command=lambda: self._open_date_picker(f.winfo_toplevel(), var),
+        ).pack(side="left", padx=(4, 0))
+        return f
+
+    def _make_lookup_combo(
+        self,
+        parent: tk.Widget,
+        var: tk.StringVar,
+        category: str,
+        extra_defaults: list[str] | None = None,
+        allow_add: bool = False,
+        width: int = 18,
+    ) -> ttk.Frame:
+        """Create an editable Combobox populated from DB + Master, with optional '+' button to add new options."""
+        f = ttk.Frame(parent, style="Card.TFrame")
+        opts = get_hr_lookup_options(category, extra_defaults=extra_defaults)
+        cb = ttk.Combobox(f, textvariable=var, values=opts, width=width)
+        cb.pack(side="left", fill="x", expand=True)
+        if allow_add:
+            def _add_new() -> None:
+                from tkinter import simpledialog
+                cur_val = var.get().strip()
+                new_val = cur_val if (cur_val and cur_val not in opts and not cur_val.startswith("(")) else simpledialog.askstring(
+                    f"Add {category.replace('_', ' ').title()}",
+                    f"Enter new {category.replace('_', ' ')} name:",
+                    parent=f.winfo_toplevel(),
+                )
+                if not new_val or not str(new_val).strip():
+                    return
+                nv = str(new_val).strip()
+                uname = str((self.current_user or {}).get("username", "") or "")
+                add_hr_lookup_value(category, nv, created_by=uname)
+                new_opts = get_hr_lookup_options(category, extra_defaults=extra_defaults)
+                cb["values"] = new_opts
+                var.set(nv)
+                if category == "scheme" and hasattr(self, "_mst_scheme_cb"):
+                    self._mst_scheme_cb["values"] = ["ALL"] + get_hr_lookup_options("scheme", ACTIVE_SCHEMES)
+            ttk.Button(f, text="+", width=3, style="Secondary.TButton", command=_add_new).pack(side="left", padx=(4, 0))
+        return f
 
     def _on_root_unmap(self, _event=None) -> None:
         dlg = self._active_modal
@@ -6861,7 +7027,7 @@ class AttendanceApp(tk.Tk):
         )
         ttk.Label(frm, text="Date of Exit (DD-MMM-YYYY, optional):", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
         v_exit = tk.StringVar(value="")
-        ttk.Entry(frm, textvariable=v_exit, width=16).grid(row=1, column=1, sticky="ew", padx=8, pady=4)
+        self._make_date_entry(frm, v_exit, width=16).grid(row=1, column=1, sticky="ew", padx=8, pady=4)
 
         def _confirm() -> None:
             ex_dt = parse_dmy_to_iso(v_exit.get().strip())
@@ -6967,7 +7133,14 @@ class AttendanceApp(tk.Tk):
             ("E-mail:", v_em),
         ), start=1):
             ttk.Label(frm, text=lbl, style="Card.TLabel").grid(row=ri, column=0, sticky="w", pady=3)
-            ttk.Entry(frm, textvariable=var).grid(row=ri, column=1, sticky="ew", padx=8, pady=3)
+            if lbl == "Department:":
+                self._make_lookup_combo(frm, var, "department", allow_add=True).grid(row=ri, column=1, sticky="ew", padx=8, pady=3)
+            elif lbl == "Region:":
+                self._make_lookup_combo(frm, var, "region").grid(row=ri, column=1, sticky="ew", padx=8, pady=3)
+            elif lbl == "Base Location:":
+                self._make_lookup_combo(frm, var, "base_location").grid(row=ri, column=1, sticky="ew", padx=8, pady=3)
+            else:
+                ttk.Entry(frm, textvariable=var).grid(row=ri, column=1, sticky="ew", padx=8, pady=3)
 
         ttk.Label(frm, text="Company:", style="Card.TLabel").grid(row=7, column=0, sticky="w", pady=3)
         ttk.Combobox(frm, textvariable=v_cp, values=get_company_codes(include_none=True), state="readonly").grid(
@@ -6978,7 +7151,7 @@ class AttendanceApp(tk.Tk):
             row=8, column=1, sticky="ew", padx=8, pady=3,
         )
         ttk.Label(frm, text="Scheme:", style="Card.TLabel").grid(row=9, column=0, sticky="w", pady=3)
-        ttk.Combobox(frm, textvariable=v_sc, values=[""] + ACTIVE_SCHEMES).grid(
+        self._make_lookup_combo(frm, v_sc, "scheme", extra_defaults=ACTIVE_SCHEMES, allow_add=True).grid(
             row=9, column=1, sticky="ew", padx=8, pady=3,
         )
         ttk.Label(frm, text="CO Applicable:", style="Card.TLabel").grid(row=10, column=0, sticky="w", pady=3)
@@ -6993,26 +7166,50 @@ class AttendanceApp(tk.Tk):
             row=0, column=0, sticky="w", padx=(0, 10),
         )
         ttk.Label(left_box, text="Date of Exit (DD-MMM-YYYY):", style="Card.TLabel").grid(row=0, column=1, sticky="w")
-        ttk.Entry(left_box, textvariable=v_exit, width=14).grid(row=0, column=2, sticky="ew", padx=(6, 0))
+        self._make_date_entry(left_box, v_exit, width=14).grid(row=0, column=2, sticky="ew", padx=(6, 0))
 
         # Helper for HR Master extra tabs
         hr_vars: dict[str, tk.StringVar] = {}
+        _DATE_FLDS_E = {"doj", "dob", "review_3m_date", "review_6m_date", "confirmation_date"}
+        _STATIC_DD_E = {
+            "gender": ["Male", "Female", "Other"],
+            "marital_status": ["Single", "Married", "Widowed", "Divorced"],
+            "blood_group": ["A+", "A-", "B+", "B-", "O+", "O-", "AB+", "AB-"],
+            "pf_applicable": ["YES", "NO"],
+            "esic_applicable": ["YES", "NO"],
+            "review_3m_conducted": ["Pending", "Yes", "No"],
+            "review_6m_conducted": ["Pending", "Yes", "No"],
+        }
+        _LOOKUP_DD_E = {
+            "designation": ("designation", True),
+            "reporting_manager": ("reporting_manager", False),
+            "location": ("location", False),
+        }
+
         def _build_hr_grid(parent_tab: ttk.Frame, spec: list[tuple[str, str, bool]]) -> None:
             parent_tab.columnconfigure(1, weight=1)
             parent_tab.columnconfigure(3, weight=1)
             for idx_f, (fld_k, lbl_txt, pii_mask) in enumerate(spec):
                 r_i, c_i = divmod(idx_f, 2)
                 raw_v = str(hr_rec.get(fld_k, "") or "")
-                if fld_k in ("doj", "dob", "review_3m_date", "review_6m_date", "confirmation_date"):
+                if fld_k in _DATE_FLDS_E:
                     raw_v = fmt_dmy(raw_v)
                 disp_v = mask_pii_value(raw_v, pii_mask if isinstance(pii_mask, str) else "generic", allow_unmasked=is_admin) if pii_mask else raw_v
                 sv = tk.StringVar(value=disp_v)
                 hr_vars[fld_k] = sv
                 ttk.Label(parent_tab, text=lbl_txt, style="Card.TLabel").grid(row=r_i, column=c_i * 2, sticky="w", pady=3, padx=(4, 4))
-                ent = ttk.Entry(parent_tab, textvariable=sv)
-                if pii_mask and not is_admin:
-                    ent.configure(state="readonly")
-                ent.grid(row=r_i, column=c_i * 2 + 1, sticky="ew", pady=3, padx=(0, 8))
+                if fld_k in _DATE_FLDS_E:
+                    self._make_date_entry(parent_tab, sv).grid(row=r_i, column=c_i * 2 + 1, sticky="ew", pady=3, padx=(0, 8))
+                elif fld_k in _LOOKUP_DD_E:
+                    cat, can_add = _LOOKUP_DD_E[fld_k]
+                    self._make_lookup_combo(parent_tab, sv, cat, allow_add=can_add).grid(row=r_i, column=c_i * 2 + 1, sticky="ew", pady=3, padx=(0, 8))
+                elif fld_k in _STATIC_DD_E:
+                    ttk.Combobox(parent_tab, textvariable=sv, values=_STATIC_DD_E[fld_k]).grid(row=r_i, column=c_i * 2 + 1, sticky="ew", pady=3, padx=(0, 8))
+                else:
+                    ent = ttk.Entry(parent_tab, textvariable=sv)
+                    if pii_mask and not is_admin:
+                        ent.configure(state="readonly")
+                    ent.grid(row=r_i, column=c_i * 2 + 1, sticky="ew", pady=3, padx=(0, 8))
 
         t2 = ttk.Frame(nb, style="Card.TFrame", padding=12)
         nb.add(t2, text="2. HR Job & Contact")
@@ -7029,9 +7226,9 @@ class AttendanceApp(tk.Tk):
             ("emergency_contact_number", "Emergency No.:", False), ("family_details", "Family Details:", False),
         ])
         ttk.Label(t2, text="Base Location:", style="Card.TLabel").grid(row=10, column=0, sticky="w", pady=3, padx=(4, 4))
-        ttk.Entry(t2, textvariable=v_bl).grid(row=10, column=1, sticky="ew", pady=3, padx=(0, 8))
+        self._make_lookup_combo(t2, v_bl, "base_location").grid(row=10, column=1, sticky="ew", pady=3, padx=(0, 8))
         ttk.Label(t2, text="Region:", style="Card.TLabel").grid(row=10, column=2, sticky="w", pady=3, padx=(4, 4))
-        ttk.Entry(t2, textvariable=v_rg).grid(row=10, column=3, sticky="ew", pady=3, padx=(0, 8))
+        self._make_lookup_combo(t2, v_rg, "region").grid(row=10, column=3, sticky="ew", pady=3, padx=(0, 8))
 
         t3 = ttk.Frame(nb, style="Card.TFrame", padding=12)
         nb.add(t3, text="3. KYC, Bank & Address")
@@ -8446,7 +8643,7 @@ class AttendanceApp(tk.Tk):
             ttk.Label(af, text="Review Type:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
             ttk.Combobox(af, textvariable=v_rt, values=["3-Month Review", "6-Month Review", "Confirmation", "Other"], state="readonly").grid(row=1, column=1, sticky="ew", padx=6, pady=4)
             ttk.Label(af, text="Review Date:", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=4)
-            ttk.Entry(af, textvariable=v_rd).grid(row=2, column=1, sticky="ew", padx=6, pady=4)
+            self._make_date_entry(af, v_rd).grid(row=2, column=1, sticky="ew", padx=6, pady=4)
             ttk.Label(af, text="Form File *:", style="Card.TLabel").grid(row=3, column=0, sticky="w", pady=4)
             fp_row = ttk.Frame(af, style="Card.TFrame")
             fp_row.grid(row=3, column=1, sticky="ew", padx=6, pady=4)
@@ -8719,7 +8916,7 @@ class AttendanceApp(tk.Tk):
         v_rem = tk.StringVar()
 
         ttk.Label(t1, text="Effective Date (DD-MMM-YYYY):", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
-        ttk.Entry(t1, textvariable=v_eff).grid(row=1, column=1, sticky="ew", padx=8, pady=4)
+        self._make_date_entry(t1, v_eff).grid(row=1, column=1, sticky="ew", padx=8, pady=4)
         ttk.Label(t1, text="New Company:", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=4)
         ttk.Combobox(t1, textvariable=v_comp, values=["(Keep Existing)"] + get_company_codes(include_none=False), state="readonly").grid(row=2, column=1, sticky="ew", padx=8, pady=4)
         for ri, (lbl, var) in enumerate((
@@ -8732,7 +8929,20 @@ class AttendanceApp(tk.Tk):
             ("Transfer Remarks:", v_rem),
         ), start=3):
             ttk.Label(t1, text=lbl, style="Card.TLabel").grid(row=ri, column=0, sticky="w", pady=4)
-            ttk.Entry(t1, textvariable=var).grid(row=ri, column=1, sticky="ew", padx=8, pady=4)
+            if lbl == "New Department:":
+                self._make_lookup_combo(t1, var, "department", allow_add=True).grid(row=ri, column=1, sticky="ew", padx=8, pady=4)
+            elif lbl == "New Base Location:":
+                self._make_lookup_combo(t1, var, "base_location").grid(row=ri, column=1, sticky="ew", padx=8, pady=4)
+            elif lbl == "New Region:":
+                self._make_lookup_combo(t1, var, "region").grid(row=ri, column=1, sticky="ew", padx=8, pady=4)
+            elif lbl == "New Reporting Manager:":
+                self._make_lookup_combo(t1, var, "reporting_manager").grid(row=ri, column=1, sticky="ew", padx=8, pady=4)
+            elif lbl == "New Designation:":
+                self._make_lookup_combo(t1, var, "designation", allow_add=True).grid(row=ri, column=1, sticky="ew", padx=8, pady=4)
+            elif lbl == "New Location (HR):":
+                self._make_lookup_combo(t1, var, "location").grid(row=ri, column=1, sticky="ew", padx=8, pady=4)
+            else:
+                ttk.Entry(t1, textvariable=var).grid(row=ri, column=1, sticky="ew", padx=8, pady=4)
 
         # Tab 2: Transfer History
         t2 = ttk.Frame(nb, style="Card.TFrame", padding=10)
@@ -8992,7 +9202,7 @@ class AttendanceApp(tk.Tk):
         ttk.Combobox(frm, textvariable=v_type, values=HR_DOCUMENT_TYPES, state="readonly").grid(row=1, column=1, sticky="ew", padx=8, pady=4)
 
         ttk.Label(frm, text="Document Date (DD-MMM-YYYY):", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=4)
-        ttk.Entry(frm, textvariable=v_date).grid(row=2, column=1, sticky="ew", padx=8, pady=4)
+        self._make_date_entry(frm, v_date).grid(row=2, column=1, sticky="ew", padx=8, pady=4)
 
         ttk.Label(frm, text="File *:", style="Card.TLabel").grid(row=3, column=0, sticky="w", pady=4)
         frow = ttk.Frame(frm, style="Card.TFrame")
