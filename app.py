@@ -5043,12 +5043,16 @@ class AttendanceApp(tk.Tk):
         dlg: tk.Toplevel,
         width: int | None = None,
         height: int | None = None,
+        allow_minmax: bool = False,
     ) -> None:
-        """Attach transient + grab_set safely, set optional geometry, and apply active theme background."""
-        self._active_modal = dlg
+        """Attach transient + grab_set safely (unless allow_minmax=True), set geometry, and apply active theme."""
         dlg.configure(bg=self._cur_theme()["bg_card"])
         if width and height:
             dlg.geometry(f"{int(width)}x{int(height)}")
+        if allow_minmax:
+            dlg.resizable(True, True)
+            return
+        self._active_modal = dlg
         dlg.transient(self)
         dlg.grab_set()
 
@@ -8011,9 +8015,8 @@ class AttendanceApp(tk.Tk):
 
         dlg = tk.Toplevel(self)
         dlg.title("HR Reviews, Monthly Confirmations & Master Compliance")
-        dlg.geometry("1120x660")
-        dlg.configure(bg=BG_CARD)
-        self._setup_modal_dialog(dlg)
+        dlg.minsize(920, 560)
+        self._setup_modal_dialog(dlg, width=1160, height=680, allow_minmax=True)
 
         wrap = ttk.Frame(dlg, style="Card.TFrame", padding=12)
         wrap.pack(fill="both", expand=True)
@@ -8048,7 +8051,11 @@ class AttendanceApp(tk.Tk):
         t_rev = ttk.Frame(nb, style="Card.TFrame", padding=8)
         nb.add(t_rev, text="1. 3M & 6M Reviews Due")
         rev_cols = ("emp_id", "name", "comp", "dept", "desig", "mgr", "doj", "rtype", "due", "ovd", "cond", "form")
-        rev_tree = ttk.Treeview(t_rev, columns=rev_cols, show="headings", selectmode="extended", style="Modern.Treeview")
+        rev_tf = ttk.Frame(t_rev, style="Card.TFrame")
+        rev_tf.pack(side="top", fill="both", expand=True)
+        rev_tf.rowconfigure(0, weight=1)
+        rev_tf.columnconfigure(0, weight=1)
+        rev_tree = ttk.Treeview(rev_tf, columns=rev_cols, show="headings", selectmode="extended", style="Modern.Treeview")
         for c, h, w in (
             ("emp_id", "Emp ID", 68), ("name", "Employee Name", 160), ("comp", "Company", 68),
             ("dept", "Department", 100), ("desig", "Designation", 110), ("mgr", "Reporting Manager", 120),
@@ -8057,9 +8064,12 @@ class AttendanceApp(tk.Tk):
         ):
             rev_tree.heading(c, text=h)
             rev_tree.column(c, width=w, minwidth=w, anchor="center" if c in ("emp_id", "comp", "doj", "due", "ovd", "cond", "form") else "w")
-        sb_r = ttk.Scrollbar(t_rev, orient="vertical", command=rev_tree.yview)
-        rev_tree.configure(yscrollcommand=sb_r.set)
-        rev_tree.pack(side="top", fill="both", expand=True)
+        sb_r = ttk.Scrollbar(rev_tf, orient="vertical", command=rev_tree.yview)
+        sb_rx = ttk.Scrollbar(rev_tf, orient="horizontal", command=rev_tree.xview)
+        rev_tree.configure(yscrollcommand=sb_r.set, xscrollcommand=sb_rx.set)
+        rev_tree.grid(row=0, column=0, sticky="nsew")
+        sb_r.grid(row=0, column=1, sticky="ns")
+        sb_rx.grid(row=1, column=0, sticky="ew")
         rev_btn_f = ttk.Frame(t_rev, style="Card.TFrame")
         rev_btn_f.pack(fill="x", pady=(8, 0))
 
@@ -8067,7 +8077,11 @@ class AttendanceApp(tk.Tk):
         t_conf = ttk.Frame(nb, style="Card.TFrame", padding=8)
         nb.add(t_conf, text=f"2. Due Confirmations ({today.strftime('%b %Y')})")
         conf_cols = ("emp_id", "name", "comp", "dept", "desig", "mgr", "doj", "cdate", "r3", "r6", "form")
-        conf_tree = ttk.Treeview(t_conf, columns=conf_cols, show="headings", selectmode="extended", style="Modern.Treeview")
+        conf_tf = ttk.Frame(t_conf, style="Card.TFrame")
+        conf_tf.pack(side="top", fill="both", expand=True)
+        conf_tf.rowconfigure(0, weight=1)
+        conf_tf.columnconfigure(0, weight=1)
+        conf_tree = ttk.Treeview(conf_tf, columns=conf_cols, show="headings", selectmode="extended", style="Modern.Treeview")
         for c, h, w in (
             ("emp_id", "Emp ID", 68), ("name", "Employee Name", 165), ("comp", "Company", 68),
             ("dept", "Department", 105), ("desig", "Designation", 115), ("mgr", "Reporting Manager", 125),
@@ -8075,7 +8089,12 @@ class AttendanceApp(tk.Tk):
         ):
             conf_tree.heading(c, text=h)
             conf_tree.column(c, width=w, minwidth=w, anchor="center" if c in ("emp_id", "comp", "doj", "cdate", "r3", "r6", "form") else "w")
-        conf_tree.pack(side="top", fill="both", expand=True)
+        sb_c = ttk.Scrollbar(conf_tf, orient="vertical", command=conf_tree.yview)
+        sb_cx = ttk.Scrollbar(conf_tf, orient="horizontal", command=conf_tree.xview)
+        conf_tree.configure(yscrollcommand=sb_c.set, xscrollcommand=sb_cx.set)
+        conf_tree.grid(row=0, column=0, sticky="nsew")
+        sb_c.grid(row=0, column=1, sticky="ns")
+        sb_cx.grid(row=1, column=0, sticky="ew")
         conf_btn_f = ttk.Frame(t_conf, style="Card.TFrame")
         conf_btn_f.pack(fill="x", pady=(8, 0))
 
@@ -8212,6 +8231,10 @@ class AttendanceApp(tk.Tk):
                 ))
             _reload_hr_comp()
             _reload_forms()
+            self._autofit_tree_columns(rev_tree)
+            self._autofit_tree_columns(conf_tree)
+            self._autofit_tree_columns(hr_tree)
+            self._autofit_tree_columns(frm_tree)
 
         def _reload_hr_comp(*_a) -> None:
             for iid in hr_tree.get_children():
