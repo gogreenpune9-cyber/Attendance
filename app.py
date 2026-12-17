@@ -100,6 +100,7 @@ from attendance_engine import (
     export_company_mapping_excel,
     export_employee_statement,
     export_final_attendance_from_db,
+    export_hr_master_template,
     export_hr_master_workbook,
     export_master_and_left,
     fetch_efsr_from_portal,
@@ -7996,6 +7997,35 @@ class AttendanceApp(tk.Tk):
             hr_tree.heading(c, text=h)
             hr_tree.column(c, width=w, minwidth=w, anchor="w")
         hr_tree.pack(fill="both", expand=True)
+        hr_tree.bind("<Double-1>", lambda e: (
+            self._open_full_employee_editor(norm_id(str(hr_tree.item(hr_tree.identify_row(e.y), "values")[0])))
+            if hr_tree.identify_row(e.y) else None
+        ))
+        hr_btn_f = ttk.Frame(t_hr, style="Card.TFrame")
+        hr_btn_f.pack(fill="x", pady=(8, 0))
+
+        def _hr_dl_template() -> None:
+            out_p = filedialog.asksaveasfilename(
+                parent=dlg, title="Save HR Master Format / Template (.xlsx)",
+                defaultextension=".xlsx",
+                initialfile="HR_Master_Format_Template.xlsx",
+                filetypes=[("Excel files", "*.xlsx")],
+            )
+            if not out_p:
+                return
+            try:
+                export_hr_master_template(out_p)
+                messagebox.showinfo("Format Saved", f"Saved 54-column HR Master template to:\n{out_p}", parent=dlg)
+            except Exception as exc:
+                messagebox.showerror("Template Error", self._friendly_error(exc), parent=dlg)
+
+        def _hr_import_here() -> None:
+            self._import_hr_master_excel()
+            _reload_all()
+
+        ttk.Button(hr_btn_f, text="Download HR Format (.xlsx)", style="Secondary.TButton", command=_hr_dl_template).pack(side="left", padx=(0, 6))
+        ttk.Button(hr_btn_f, text="Export HR Master (.xlsx)", style="Secondary.TButton", command=self._export_hr_master_excel).pack(side="left", padx=(0, 6))
+        ttk.Button(hr_btn_f, text="Import HR Master (.xlsx)", style="Primary.TButton", command=_hr_import_here).pack(side="right")
 
         state_holder: dict[str, list[dict]] = {"reviews": [], "confirmations": [], "forms": []}
 

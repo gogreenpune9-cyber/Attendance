@@ -5041,7 +5041,13 @@ def _map_hr_header_to_field(norm_h: str) -> str:
         return "designation"
     if "reporting manager" in norm_h:
         return "reporting_manager"
-    if "aadhar" in norm_h:
+    if "permanent address" in norm_h:
+        return "permanent_address"
+    if "present address" in norm_h:
+        return "present_address"
+    if "address for communication" in norm_h:
+        return "comm_address"
+    if "aadhar no" in norm_h or ("aadhar" in norm_h and "address" not in norm_h and "name" not in norm_h):
         return "aadhar_no"
     if "pan no" in norm_h or norm_h == "pan":
         return "pan_no"
@@ -5462,6 +5468,35 @@ def export_hr_master_workbook(
 
     wb.save(out_path)
     return {"out_path": out_path, "sheets": len(ordered_names), "rows": len(rows)}
+
+
+def export_hr_master_template(out_path: str) -> str:
+    """Export a blank 54-column multi-sheet HR Master Excel format/template with dynamic formulas."""
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    hdr_fill = PatternFill("solid", fgColor="1E3A8A")
+    hdr_font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+    thin = Side(style="thin", color="CBD5E1")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    for sname in ("IAM", "IAM Left", "KIAM", "KIAM Left", "IESG", "IESG Left", "TAG ID", "TagID Left", "CMYKPY", "CMYKPY Left"):
+        ws = wb.create_sheet(title=sname)
+        ws.freeze_panes = "G2"
+        for c_idx, h_txt in enumerate(_HR_EXPORT_HEADERS, start=1):
+            c = ws.cell(row=1, column=c_idx, value=h_txt)
+            c.fill = hdr_fill
+            c.font = hdr_font
+            c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            c.border = border
+            ws.column_dimensions[get_column_letter(c_idx)].width = 18
+        ws.row_dimensions[1].height = 30
+        ws.cell(row=2, column=1, value=1)
+        ws.cell(row=2, column=11, value='=IF(J2="","",DATEDIF(J2,TODAY(),"Y"))')
+        ws.cell(row=2, column=39, value='=IF(M2="","",EDATE(M2,3))')
+        ws.cell(row=2, column=41, value='=IF(M2="","",EDATE(M2,6))')
+        ws.cell(row=2, column=43, value='=IF(M2="","",EDATE(M2,6)-1)')
+        ws.cell(row=2, column=54, value='=IF(M2="","",DATEDIF(M2,IF(N2="",TODAY(),N2),"Y")&"Y "&DATEDIF(M2,IF(N2="",TODAY(),N2),"YM")&"M")')
+    wb.save(out_path)
+    return out_path
 
 
 def build_review_due_email(
