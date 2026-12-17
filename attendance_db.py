@@ -393,6 +393,118 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS hr_master_details (
+            emp_id TEXT PRIMARY KEY,
+            raw_emp_id TEXT NOT NULL DEFAULT '',
+            sr_no INTEGER NOT NULL DEFAULT 0,
+            source_sheet TEXT NOT NULL DEFAULT '',
+            company TEXT NOT NULL DEFAULT '',
+            is_left INTEGER NOT NULL DEFAULT 0,
+            commitment TEXT NOT NULL DEFAULT '',
+            salary_type TEXT NOT NULL DEFAULT '',
+            gmc_gpa TEXT NOT NULL DEFAULT '',
+            scheme_other_status TEXT NOT NULL DEFAULT '',
+            emp_name_aadhar TEXT NOT NULL DEFAULT '',
+            father_husband_name TEXT NOT NULL DEFAULT '',
+            gender TEXT NOT NULL DEFAULT '',
+            dob TEXT NOT NULL DEFAULT '',
+            marital_status TEXT NOT NULL DEFAULT '',
+            doj TEXT NOT NULL DEFAULT '',
+            date_of_exit TEXT NOT NULL DEFAULT '',
+            location TEXT NOT NULL DEFAULT '',
+            region TEXT NOT NULL DEFAULT '',
+            department TEXT NOT NULL DEFAULT '',
+            designation TEXT NOT NULL DEFAULT '',
+            reporting_manager TEXT NOT NULL DEFAULT '',
+            aadhar_no TEXT NOT NULL DEFAULT '',
+            pan_no TEXT NOT NULL DEFAULT '',
+            blood_group TEXT NOT NULL DEFAULT '',
+            mobile_personal TEXT NOT NULL DEFAULT '',
+            mobile_official TEXT NOT NULL DEFAULT '',
+            email_personal TEXT NOT NULL DEFAULT '',
+            email_official TEXT NOT NULL DEFAULT '',
+            emergency_contact_name TEXT NOT NULL DEFAULT '',
+            emergency_contact_relation TEXT NOT NULL DEFAULT '',
+            emergency_contact_number TEXT NOT NULL DEFAULT '',
+            family_details TEXT NOT NULL DEFAULT '',
+            pf_applicable TEXT NOT NULL DEFAULT '',
+            esic_applicable TEXT NOT NULL DEFAULT '',
+            uan_no TEXT NOT NULL DEFAULT '',
+            esic_no TEXT NOT NULL DEFAULT '',
+            mlwf_lin_no TEXT NOT NULL DEFAULT '',
+            highest_qualification TEXT NOT NULL DEFAULT '',
+            educational_docs TEXT NOT NULL DEFAULT '',
+            original_doc_submitted TEXT NOT NULL DEFAULT '',
+            review_3m_date TEXT NOT NULL DEFAULT '',
+            review_3m_conducted TEXT NOT NULL DEFAULT '',
+            review_6m_date TEXT NOT NULL DEFAULT '',
+            review_6m_conducted TEXT NOT NULL DEFAULT '',
+            confirmation_date TEXT NOT NULL DEFAULT '',
+            bank_name TEXT NOT NULL DEFAULT '',
+            branch TEXT NOT NULL DEFAULT '',
+            account_no TEXT NOT NULL DEFAULT '',
+            ifsc_code TEXT NOT NULL DEFAULT '',
+            new_bank_ac TEXT NOT NULL DEFAULT '',
+            new_ifsc TEXT NOT NULL DEFAULT '',
+            permanent_address TEXT NOT NULL DEFAULT '',
+            present_address TEXT NOT NULL DEFAULT '',
+            comm_address TEXT NOT NULL DEFAULT '',
+            file_allocation TEXT NOT NULL DEFAULT '',
+            old_emp_id TEXT NOT NULL DEFAULT '',
+            validation_flags TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT '',
+            updated_by TEXT NOT NULL DEFAULT ''
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS hr_review_mail_actions (
+            action_key TEXT PRIMARY KEY,
+            mail_kind TEXT NOT NULL,
+            status TEXT NOT NULL,
+            hold_until TEXT NOT NULL DEFAULT '',
+            item_count INTEGER NOT NULL DEFAULT 0,
+            recipients TEXT NOT NULL DEFAULT '',
+            actioned_by TEXT NOT NULL DEFAULT '',
+            actioned_at TEXT NOT NULL,
+            note TEXT NOT NULL DEFAULT ''
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS hr_review_forms (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            emp_id TEXT NOT NULL,
+            review_type TEXT NOT NULL DEFAULT '',
+            review_date TEXT NOT NULL DEFAULT '',
+            file_name TEXT NOT NULL,
+            file_ext TEXT NOT NULL DEFAULT '',
+            file_size INTEGER NOT NULL DEFAULT 0,
+            sha256 TEXT NOT NULL DEFAULT '',
+            file_blob BLOB NOT NULL,
+            remarks TEXT NOT NULL DEFAULT '',
+            uploaded_by TEXT NOT NULL DEFAULT '',
+            uploaded_at TEXT NOT NULL
+        )
+        """
+    )
+    for idx_sql in (
+        "CREATE INDEX IF NOT EXISTS idx_att_ym_comp ON attendance_records(year, month, company)",
+        "CREATE INDEX IF NOT EXISTS idx_att_emp_ym ON attendance_records(emp_id, year, month)",
+        "CREATE INDEX IF NOT EXISTS idx_mst_comp_left ON master_employees(company, is_left)",
+        "CREATE INDEX IF NOT EXISTS idx_co_emp_status ON comp_off_register(emp_id, status)",
+        "CREATE INDEX IF NOT EXISTS idx_dev_ym_status ON deviations(year, month, status)",
+        "CREATE INDEX IF NOT EXISTS idx_hr_r3m ON hr_master_details(review_3m_date)",
+        "CREATE INDEX IF NOT EXISTS idx_hr_r6m ON hr_master_details(review_6m_date)",
+        "CREATE INDEX IF NOT EXISTS idx_hr_conf ON hr_master_details(confirmation_date)",
+        "CREATE INDEX IF NOT EXISTS idx_hr_left ON hr_master_details(is_left)",
+        "CREATE INDEX IF NOT EXISTS idx_hr_rev_forms_emp ON hr_review_forms(emp_id, review_type)",
+    ):
+        conn.execute(idx_sql)
     conn.commit()
     _INITIALIZED_DBS.add(cache_key)
     return conn
@@ -2302,13 +2414,458 @@ def mark_employee_left_db(
     if not eid:
         return 0
     now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    ex = (exit_date or "").strip()
     conn = get_connection(db_file)
     try:
         cur = conn.execute(
             "UPDATE master_employees SET is_left = 1, exit_date = ?, updated_at = ? WHERE emp_id = ?",
-            ((exit_date or "").strip(), now_iso, eid),
+            (ex, now_iso, eid),
+        )
+        conn.execute(
+            "UPDATE hr_master_details SET is_left = 1, date_of_exit = CASE WHEN ? != '' THEN ? ELSE date_of_exit END, updated_at = ? WHERE emp_id = ?",
+            (ex, ex, now_iso, eid),
         )
         conn.execute("DELETE FROM skipped_generation_employees WHERE emp_id = ?", (eid,))
+        conn.commit()
+        return cur.rowcount
+    finally:
+        conn.close()
+
+
+_HR_DETAIL_COLS = (
+    "emp_id", "raw_emp_id", "sr_no", "source_sheet", "company", "is_left",
+    "commitment", "salary_type", "gmc_gpa", "scheme_other_status",
+    "emp_name_aadhar", "father_husband_name", "gender", "dob", "marital_status",
+    "doj", "date_of_exit", "location", "region", "department", "designation",
+    "reporting_manager", "aadhar_no", "pan_no", "blood_group",
+    "mobile_personal", "mobile_official", "email_personal", "email_official",
+    "emergency_contact_name", "emergency_contact_relation", "emergency_contact_number",
+    "family_details", "pf_applicable", "esic_applicable", "uan_no", "esic_no",
+    "mlwf_lin_no", "highest_qualification", "educational_docs", "original_doc_submitted",
+    "review_3m_date", "review_3m_conducted", "review_6m_date", "review_6m_conducted",
+    "confirmation_date", "bank_name", "branch", "account_no", "ifsc_code",
+    "new_bank_ac", "new_ifsc", "permanent_address", "present_address", "comm_address",
+    "file_allocation", "old_emp_id", "validation_flags", "updated_at", "updated_by",
+)
+
+
+def backup_database_snapshot(reason: str = "manual", db_file: Path | None = None, keep: int = 15) -> Path | None:
+    """Create a timestamped SQLite .backup() snapshot in <db_dir>/backups."""
+    src = Path(db_file) if db_file is not None else db_path()
+    if not src.exists():
+        return None
+    bdir = src.parent / "backups"
+    bdir.mkdir(parents=True, exist_ok=True)
+    safe_reason = re.sub(r"[^A-Za-z0-9_-]+", "_", (reason or "backup").strip()) or "backup"
+    ts = dt_mod.datetime.now().strftime("%Y%m%d_%H%M%S")
+    dst = bdir / f"attendance_{safe_reason}_{ts}.db"
+    src_conn = sqlite3.connect(str(src), timeout=15.0)
+    dst_conn = sqlite3.connect(str(dst), timeout=15.0)
+    try:
+        src_conn.backup(dst_conn)
+    finally:
+        dst_conn.close()
+        src_conn.close()
+    try:
+        snaps = sorted(bdir.glob("attendance_*.db"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in snaps[keep:]:
+            old.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return dst
+
+
+def mask_pii_value(val: str, kind: str = "generic", allow_unmasked: bool = False) -> str:
+    """Mask sensitive PII (Aadhar, PAN, Bank A/C) for non-Admin/restricted roles."""
+    s = str(val or "").strip()
+    if not s or allow_unmasked:
+        return s
+    if kind == "aadhar":
+        digits = re.sub(r"\D+", "", s)
+        return f"XXXX-XXXX-{digits[-4:]}" if len(digits) >= 4 else "XXXX"
+    if kind == "pan":
+        return f"XXXXXX{s[-4:]}" if len(s) >= 4 else "XXXX"
+    if kind == "account":
+        return f"{'X' * max(4, len(s) - 4)}{s[-4:]}" if len(s) >= 4 else "XXXX"
+    return s
+
+
+def upsert_hr_master_details(
+    records: list[dict],
+    updated_by: str = "",
+    db_file: Path | None = None,
+) -> dict[str, int]:
+    """Upsert full HR Master records into hr_master_details while preserving existing master_employees columns."""
+    if not records:
+        return {"inserted": 0, "updated": 0}
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    conn = get_connection(db_file)
+    try:
+        existing_ids = {
+            r[0] for r in conn.execute("SELECT emp_id FROM hr_master_details").fetchall()
+        }
+        placeholders = ", ".join(["?"] * len(_HR_DETAIL_COLS))
+        cols_sql = ", ".join(_HR_DETAIL_COLS)
+        update_assigns = ", ".join(
+            f"{c} = excluded.{c}" for c in _HR_DETAIL_COLS if c != "emp_id"
+        )
+        sql = (
+            f"INSERT INTO hr_master_details ({cols_sql}) VALUES ({placeholders}) "
+            f"ON CONFLICT(emp_id) DO UPDATE SET {update_assigns}"
+        )
+        params: list[tuple] = []
+        ins, upd = 0, 0
+        for rec in records:
+            eid = str(rec.get("emp_id", "")).strip()
+            if not eid:
+                continue
+            if eid in existing_ids:
+                upd += 1
+            else:
+                ins += 1
+                existing_ids.add(eid)
+            row_vals = []
+            for c in _HR_DETAIL_COLS:
+                if c == "sr_no":
+                    try:
+                        row_vals.append(int(rec.get(c) or 0))
+                    except (TypeError, ValueError):
+                        row_vals.append(0)
+                elif c == "is_left":
+                    row_vals.append(1 if rec.get(c) else 0)
+                elif c == "updated_at":
+                    row_vals.append(str(rec.get(c) or now_iso))
+                elif c == "updated_by":
+                    row_vals.append(str(rec.get(c) or updated_by or ""))
+                else:
+                    row_vals.append(str(rec.get(c, "") or "").strip())
+            params.append(tuple(row_vals))
+        if params:
+            conn.executemany(sql, params)
+            conn.commit()
+        return {"inserted": ins, "updated": upd}
+    finally:
+        conn.close()
+
+
+def list_hr_master_details(
+    search: str = "",
+    company: str = "ALL",
+    include_left: bool = True,
+    db_file: Path | None = None,
+) -> list[dict]:
+    """Query hr_master_details with optional search/company/left filtering."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        wheres: list[str] = []
+        args: list[object] = []
+        if not include_left:
+            wheres.append("is_left = 0")
+        comp_u = (company or "ALL").strip().upper()
+        if comp_u and comp_u != "ALL":
+            wheres.append("UPPER(company) = ?")
+            args.append(comp_u)
+        q = (search or "").strip().lower()
+        if q:
+            like = f"%{q}%"
+            wheres.append(
+                "(LOWER(emp_id) LIKE ? OR LOWER(emp_name_aadhar) LIKE ? OR LOWER(department) LIKE ? "
+                "OR LOWER(designation) LIKE ? OR LOWER(reporting_manager) LIKE ? OR LOWER(location) LIKE ?)"
+            )
+            args.extend([like, like, like, like, like, like])
+        where_sql = f"WHERE {' AND '.join(wheres)}" if wheres else ""
+        rows = conn.execute(
+            f"SELECT * FROM hr_master_details {where_sql} ORDER BY is_left ASC, company ASC, sr_no ASC, emp_id ASC",
+            args,
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def get_hr_master_detail(emp_id: str, db_file: Path | None = None) -> dict | None:
+    """Return a single employee's hr_master_details row."""
+    eid = str(emp_id or "").strip()
+    if not eid:
+        return None
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute("SELECT * FROM hr_master_details WHERE emp_id = ?", (eid,)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def update_hr_review_status(
+    emp_id: str,
+    field_name: str,
+    value: str,
+    updated_by: str = "",
+    db_file: Path | None = None,
+) -> bool:
+    """Update review_3m_conducted, review_6m_conducted, or original_doc_submitted for an employee."""
+    allowed = {"review_3m_conducted", "review_6m_conducted", "original_doc_submitted"}
+    if field_name not in allowed:
+        raise ValueError(f"Unsupported HR review field: {field_name}")
+    eid = str(emp_id or "").strip()
+    if not eid:
+        return False
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    conn = get_connection(db_file)
+    try:
+        cur = conn.execute(
+            f"UPDATE hr_master_details SET {field_name} = ?, updated_at = ?, updated_by = ? WHERE emp_id = ?",
+            ((value or "").strip(), now_iso, updated_by, eid),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def _is_review_pending(conducted_val: str) -> bool:
+    v = str(conducted_val or "").strip().lower()
+    if not v:
+        return True
+    return v in {"no", "pending", "due", "n", "na", "not conducted", "not done"}
+
+
+def get_due_reviews_and_confirmations(
+    ref_date: dt_mod.date | None = None,
+    db_file: Path | None = None,
+) -> dict[str, list[dict]]:
+    """Return active employees with auto-falling due 3M/6M reviews (<= ref_date) and current-month confirmations."""
+    today = ref_date or dt_mod.date.today()
+    today_iso = today.isoformat()
+    ym_prefix = today.strftime("%Y-%m")
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute(
+            """
+            SELECT h.emp_id, h.raw_emp_id, h.emp_name_aadhar,
+                   COALESCE(NULLIF(m.company, ''), h.company) AS company,
+                   COALESCE(NULLIF(m.dept, ''), h.department) AS department,
+                   h.designation, h.reporting_manager, h.location,
+                   h.doj, h.review_3m_date, h.review_3m_conducted,
+                   h.review_6m_date, h.review_6m_conducted, h.confirmation_date,
+                   h.email_official, h.email_personal
+            FROM hr_master_details h
+            LEFT JOIN master_employees m ON m.emp_id = h.emp_id
+            WHERE h.is_left = 0 AND COALESCE(m.is_left, 0) = 0
+            ORDER BY company ASC, h.doj ASC, h.emp_name_aadhar ASC
+            """
+        ).fetchall()
+        reviews_due: list[dict] = []
+        confirmations_due: list[dict] = []
+        for r in rows:
+            d = dict(r)
+            for r_type, date_col, cond_col in (
+                ("3-Month Review", "review_3m_date", "review_3m_conducted"),
+                ("6-Month Review", "review_6m_date", "review_6m_conducted"),
+            ):
+                due_s = str(d.get(date_col, "") or "").strip()
+                if due_s and due_s <= today_iso and _is_review_pending(d.get(cond_col, "")):
+                    try:
+                        due_dt = dt_mod.date.fromisoformat(due_s)
+                        overdue_days = (today - due_dt).days
+                    except ValueError:
+                        overdue_days = 0
+                    reviews_due.append({
+                        **d,
+                        "review_type": r_type,
+                        "due_date": due_s,
+                        "days_overdue": overdue_days,
+                        "conducted_status": str(d.get(cond_col, "") or "Pending").strip() or "Pending",
+                    })
+            conf_s = str(d.get("confirmation_date", "") or "").strip()
+            if conf_s.startswith(ym_prefix):
+                confirmations_due.append({
+                    **d,
+                    "confirmation_month": today.strftime("%B %Y"),
+                })
+        reviews_due.sort(key=lambda x: (x.get("due_date", ""), x.get("company", ""), x.get("emp_name_aadhar", "")))
+        confirmations_due.sort(key=lambda x: (x.get("confirmation_date", ""), x.get("company", ""), x.get("emp_name_aadhar", "")))
+        return {"reviews_due": reviews_due, "confirmations_due": confirmations_due}
+    finally:
+        conn.close()
+
+
+def get_hr_mail_action_state(action_key: str, db_file: Path | None = None) -> dict | None:
+    """Return saved Sent/Held state for an HR review/confirmation mail prompt."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute("SELECT * FROM hr_review_mail_actions WHERE action_key = ?", (action_key,)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def set_hr_mail_action_state(
+    action_key: str,
+    mail_kind: str,
+    status: str,
+    hold_until: str = "",
+    item_count: int = 0,
+    recipients: str = "",
+    actioned_by: str = "",
+    note: str = "",
+    db_file: Path | None = None,
+) -> None:
+    """Persist Sent or Held status for an HR review/confirmation mail prompt."""
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    conn = get_connection(db_file)
+    try:
+        conn.execute(
+            """
+            INSERT INTO hr_review_mail_actions (
+                action_key, mail_kind, status, hold_until, item_count,
+                recipients, actioned_by, actioned_at, note
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(action_key) DO UPDATE SET
+                mail_kind = excluded.mail_kind,
+                status = excluded.status,
+                hold_until = excluded.hold_until,
+                item_count = excluded.item_count,
+                recipients = excluded.recipients,
+                actioned_by = excluded.actioned_by,
+                actioned_at = excluded.actioned_at,
+                note = excluded.note
+            """,
+            (action_key, mail_kind, status, hold_until, int(item_count), recipients, actioned_by, now_iso, note),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def save_hr_review_form(
+    emp_id: str,
+    review_type: str,
+    file_path: str | Path,
+    review_date: str = "",
+    remarks: str = "",
+    uploaded_by: str = "",
+    db_file: Path | None = None,
+) -> dict[str, object]:
+    """Store an attached review/confirmation form file in SQLite for shared record keeping."""
+    eid = str(emp_id or "").strip()
+    if not eid:
+        raise ValueError("Employee ID is required.")
+    src = Path(file_path)
+    if not src.exists() or not src.is_file():
+        raise FileNotFoundError(f"Review form file not found: {src}")
+    blob = src.read_bytes()
+    if not blob:
+        raise ValueError("Selected file is empty.")
+    digest = hashlib.sha256(blob).hexdigest()
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    conn = get_connection(db_file)
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO hr_review_forms (
+                emp_id, review_type, review_date, file_name, file_ext,
+                file_size, sha256, file_blob, remarks, uploaded_by, uploaded_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                eid,
+                (review_type or "Other").strip(),
+                (review_date or "").strip(),
+                src.name,
+                src.suffix.lower(),
+                len(blob),
+                digest,
+                sqlite3.Binary(blob),
+                (remarks or "").strip(),
+                (uploaded_by or "").strip(),
+                now_iso,
+            ),
+        )
+        conn.commit()
+        return {"id": int(cur.lastrowid), "emp_id": eid, "file_name": src.name, "file_size": len(blob)}
+    finally:
+        conn.close()
+
+
+def get_hr_review_form_counts(db_file: Path | None = None) -> dict[tuple[str, str], int]:
+    """Return {(emp_id, review_type): count} for quick badge display."""
+    conn = get_connection(db_file)
+    try:
+        rows = conn.execute(
+            "SELECT emp_id, review_type, COUNT(*) FROM hr_review_forms GROUP BY emp_id, review_type"
+        ).fetchall()
+        return {(str(r[0]), str(r[1])): int(r[2]) for r in rows}
+    finally:
+        conn.close()
+
+
+def list_hr_review_forms(
+    emp_id: str = "",
+    search: str = "",
+    review_type: str = "",
+    db_file: Path | None = None,
+) -> list[dict]:
+    """List attached review forms (metadata only, joined with employee name & company)."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        wheres: list[str] = []
+        args: list[object] = []
+        if (emp_id or "").strip():
+            wheres.append("f.emp_id = ?")
+            args.append(emp_id.strip())
+        if (review_type or "").strip() and review_type.strip().upper() != "ALL":
+            wheres.append("f.review_type = ?")
+            args.append(review_type.strip())
+        q = (search or "").strip().lower()
+        if q:
+            like = f"%{q}%"
+            wheres.append(
+                "(LOWER(f.emp_id) LIKE ? OR LOWER(COALESCE(h.emp_name_aadhar, m.mis_name, '')) LIKE ? "
+                "OR LOWER(f.file_name) LIKE ? OR LOWER(f.remarks) LIKE ?)"
+            )
+            args.extend([like, like, like, like])
+        where_sql = f"WHERE {' AND '.join(wheres)}" if wheres else ""
+        rows = conn.execute(
+            f"""
+            SELECT f.id, f.emp_id, f.review_type, f.review_date, f.file_name, f.file_ext,
+                   f.file_size, f.sha256, f.remarks, f.uploaded_by, f.uploaded_at,
+                   COALESCE(NULLIF(h.emp_name_aadhar, ''), m.mis_name, '') AS emp_name,
+                   COALESCE(NULLIF(m.company, ''), h.company, '') AS company
+            FROM hr_review_forms f
+            LEFT JOIN hr_master_details h ON h.emp_id = f.emp_id
+            LEFT JOIN master_employees m ON m.emp_id = f.emp_id
+            {where_sql}
+            ORDER BY f.uploaded_at DESC, f.id DESC
+            """,
+            args,
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def get_hr_review_form_blob(form_id: int, db_file: Path | None = None) -> dict | None:
+    """Return full hr_review_forms row including file_blob for opening or saving."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute("SELECT * FROM hr_review_forms WHERE id = ?", (int(form_id),)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def delete_hr_review_form(form_id: int, db_file: Path | None = None) -> int:
+    """Delete an attached review form record by id."""
+    conn = get_connection(db_file)
+    try:
+        cur = conn.execute("DELETE FROM hr_review_forms WHERE id = ?", (int(form_id),))
         conn.commit()
         return cur.rowcount
     finally:

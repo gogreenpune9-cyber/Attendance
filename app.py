@@ -33,13 +33,18 @@ from attendance_db import (
     delete_company,
     delete_comp_offs,
     delete_deviations,
+    delete_hr_review_form,
     export_db_bundle,
     extract_app_release_exe,
     get_comp_off_summary,
     get_company_codes,
     get_db_dir_setting,
     get_db_left_ids,
+    get_due_reviews_and_confirmations,
     get_final_attendance_snapshot_meta,
+    get_hr_mail_action_state,
+    get_hr_review_form_blob,
+    get_hr_review_form_counts,
     get_latest_app_release_meta,
     has_admin_user,
     has_app_users,
@@ -50,6 +55,8 @@ from attendance_db import (
     list_companies,
     list_comp_offs,
     list_deviations,
+    list_hr_master_details,
+    list_hr_review_forms,
     list_locked_months,
     list_sent_emails,
     list_skipped_generation_employees,
@@ -58,17 +65,21 @@ from attendance_db import (
     log_sent_email,
     mark_deviations_complete,
     mark_employee_left_db,
+    mask_pii_value,
     parse_permissions_str,
     publish_app_release_to_db,
     query_final_attendance_summary,
     remove_skipped_generation_employees,
     reset_app_user_password,
+    save_hr_review_form,
     set_app_user_active,
     set_db_dir_setting,
+    set_hr_mail_action_state,
     sync_deviations_from_attendance,
     unlock_month,
     update_app_user,
     update_deviation_note,
+    update_hr_review_status,
     version_tuple,
 )
 from attendance_engine import (
@@ -78,6 +89,8 @@ from attendance_engine import (
     add_employee_to_sheet,
     apply_leave_or_override,
     auto_utilise_comp_offs,
+    build_confirmation_list_email,
+    build_review_due_email,
     download_bulk_employee_template,
     download_bulk_leave_template,
     export_admin_audit_logs_excel,
@@ -85,6 +98,7 @@ from attendance_engine import (
     export_company_mapping_excel,
     export_employee_statement,
     export_final_attendance_from_db,
+    export_hr_master_workbook,
     export_master_and_left,
     fetch_efsr_from_portal,
     generate_attendance,
@@ -94,7 +108,9 @@ from attendance_engine import (
     hm,
     import_comp_off_excel,
     import_company_mapping_excel,
+    import_hr_master_workbook,
     import_register_to_db,
+    invalidate_master_cache,
     is_left_id,
     list_available_months,
     list_backup_snapshots,
@@ -641,6 +657,7 @@ class AttendanceApp(tk.Tk):
         self.nb.bind("<<NotebookTabChanged>>", _refresh_nav)
         _refresh_nav()
         self.after(1500, lambda: self._check_for_updates(silent_if_latest=True))
+        self.after(2300, self._check_hr_review_mail_prompts)
 
         # Status + Progress bar + Collapsible Log Toggle
         status_frm = ttk.Frame(main_area)
@@ -3036,7 +3053,7 @@ class AttendanceApp(tk.Tk):
 
         bulk_frm = ttk.Frame(wrap, style="Card.TFrame")
         bulk_frm.pack(side="bottom", fill="x", pady=(8, 0))
-        ttk.Label(bulk_frm, text="Bulk (Excel):", style="Muted.TLabel").pack(side="left")
+        ttk.Label(bulk_frm, text="Bulk & HR Master:", style="Muted.TLabel").pack(side="left")
         ttk.Button(
             bulk_frm, text="Bulk Upload (.xlsx)", style="Primary.TButton", command=self._run_bulk_upload,
         ).pack(side="right", padx=(6, 0))
@@ -3045,6 +3062,12 @@ class AttendanceApp(tk.Tk):
         ).pack(side="right")
         ttk.Button(
             bulk_frm, text="Download Master & LEFT (.xlsx)", style="Secondary.TButton", command=self._download_master_and_left,
+        ).pack(side="right", padx=(0, 6))
+        ttk.Button(
+            bulk_frm, text="Export HR Master (.xlsx)", style="Secondary.TButton", command=self._export_hr_master_excel,
+        ).pack(side="right", padx=(0, 6))
+        ttk.Button(
+            bulk_frm, text="Import HR Master (.xlsx)", style="Secondary.TButton", command=self._import_hr_master_excel,
         ).pack(side="right", padx=(0, 6))
 
         bot = ttk.Frame(wrap, style="Card.TFrame")
@@ -3064,6 +3087,10 @@ class AttendanceApp(tk.Tk):
         ttk.Button(
             bot_acts, text="Employee Statement (.xlsx)", style="Secondary.TButton",
             command=self._export_selected_emp_statement,
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            bot_acts, text="Reviews & Confirmations...", style="Primary.TButton",
+            command=self._open_hr_reviews_confirmations_dialog,
         ).pack(side="left")
 
         cols = ("sel", "id", "name", "dept", "comp", "type", "region", "scheme", "base_loc", "co_app", "email", "status")
@@ -7570,6 +7597,563 @@ class AttendanceApp(tk.Tk):
 
         ttk.Button(edit_f, text="Apply Status Change", style="Primary.TButton", command=_apply_change).pack(side="right")
         _populate()
+
+    # ── HR Master Import/Export & Review/Confirmation Mail Center ──
+    def _import_hr_master_excel(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Select Full HR Master Workbook (.xlsx)",
+            filetypes=[("Excel files", "*.xlsx"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        uname = str((self.current_user or {}).get("username", "") or "")
+        try:
+            self.status_var.set("Importing HR Master...")
+            self.update_idletasks()
+            res = import_hr_master_workbook(path, policy=self.policy, updated_by=uname)
+            save_config(self.policy)
+            invalidate_master_cache()
+            self._refresh_master_tree()
+            self._refresh_kpi_cards()
+            self._audit("IMPORTED", "HR Master", Path(path).name, f"rows={res['total_rows']}, ins={res['inserted']}, upd={res['updated']}")
+            messagebox.showinfo(
+                "HR Master Imported",
+                f"Imported {res['total_rows']} row(s) across {len(res['sheets'])} sheet(s).\n"
+                f"Inserted: {res['inserted']} | Updated: {res['updated']}\n"
+                f"Validation Flags: {res['validation_issues']} | Rehire/Transfer Links: {res['rehire_links']}\n\n"
+                "Existing DB Master columns & Location/Base Location were preserved.",
+            )
+            self._check_hr_review_mail_prompts(force=True)
+        except Exception as exc:
+            messagebox.showerror("Import Error", self._friendly_error(exc))
+        finally:
+            self.status_var.set("Ready")
+
+    def _export_hr_master_excel(self) -> None:
+        out_path = filedialog.asksaveasfilename(
+            title="Export Full HR Master (.xlsx)",
+            defaultextension=".xlsx",
+            initialfile=f"HR_Master_Export_{dt_mod.date.today().strftime('%Y%m%d')}.xlsx",
+            filetypes=[("Excel files", "*.xlsx")],
+        )
+        if not out_path:
+            return
+        try:
+            res = export_hr_master_workbook(out_path)
+            self._audit("EXPORTED", "HR Master", Path(out_path).name, f"sheets={res['sheets']}, rows={res['rows']}")
+            messagebox.showinfo(
+                "HR Master Exported",
+                f"Exported {res['rows']} row(s) across {res['sheets']} sheet(s) + EMP Count to:\n{out_path}",
+            )
+        except Exception as exc:
+            messagebox.showerror("Export Error", self._friendly_error(exc))
+
+    def _check_hr_review_mail_prompts(self, force: bool = False) -> None:
+        """Check for auto-falling due 3M/6M reviews & current-month confirmations; prompt in-app for Action or Hold."""
+        try:
+            today = dt_mod.date.today()
+            today_iso = today.isoformat()
+            ym_str = today.strftime("%Y-%m")
+            due_data = get_due_reviews_and_confirmations(today)
+            reviews_due = due_data["reviews_due"]
+            confirmations_due = due_data["confirmations_due"]
+            if not reviews_due and not confirmations_due:
+                return
+
+            rev_key = f"review_due:{today_iso}"
+            conf_key = f"confirm_month:{ym_str}"
+
+            def _needs_prompt(key: str, count: int) -> bool:
+                if count <= 0:
+                    return False
+                if force:
+                    return True
+                st = get_hr_mail_action_state(key)
+                if not st:
+                    return True
+                if st.get("status") == "sent":
+                    return False
+                if st.get("status") == "held" and str(st.get("hold_until", "")) >= today_iso:
+                    return False
+                return True
+
+            need_rev = _needs_prompt(rev_key, len(reviews_due))
+            need_conf = _needs_prompt(conf_key, len(confirmations_due))
+            if not need_rev and not need_conf:
+                return
+
+            dlg = tk.Toplevel(self)
+            dlg.title("Mail Due — 3M/6M Reviews & Monthly Confirmations")
+            dlg.configure(bg=BG_CARD)
+            self._setup_modal_dialog(dlg)
+            frm = ttk.Frame(dlg, style="Card.TFrame", padding=16)
+            frm.pack(fill="both", expand=True)
+
+            ttk.Label(frm, text="HR Internal Team Mail Due (Action or Hold)", style="Title.TLabel").pack(anchor="w")
+            msg_lines = []
+            if need_rev:
+                c3 = sum(1 for r in reviews_due if r.get("review_type") == "3-Month Review")
+                c6 = sum(1 for r in reviews_due if r.get("review_type") == "6-Month Review")
+                msg_lines.append(f"• 3-Month & 6-Month Reviews Auto-Falling Due: {len(reviews_due)} pending (3M: {c3}, 6M: {c6})")
+            if need_conf:
+                msg_lines.append(f"• Current Month ({today.strftime('%B %Y')}) Due Confirmations: {len(confirmations_due)} employee(s)")
+            ttk.Label(
+                frm,
+                text="\n".join(msg_lines) + "\n\nWould you like to review & send mail now, or hold this prompt?",
+                style="Card.TLabel",
+                justify="left",
+            ).pack(anchor="w", pady=(8, 12))
+
+            btn_row = ttk.Frame(frm, style="Card.TFrame")
+            btn_row.pack(fill="x")
+            uname = str((self.current_user or {}).get("username", "") or "")
+
+            def _take_action() -> None:
+                dlg.destroy()
+                self._open_hr_reviews_confirmations_dialog(initial_tab=0 if need_rev else 1)
+
+            def _hold(days: int) -> None:
+                until_s = (today + dt_mod.timedelta(days=days)).isoformat()
+                if need_rev:
+                    set_hr_mail_action_state(rev_key, "review_due", "held", hold_until=until_s, item_count=len(reviews_due), actioned_by=uname)
+                if need_conf:
+                    set_hr_mail_action_state(conf_key, "confirmation_monthly", "held", hold_until=until_s, item_count=len(confirmations_due), actioned_by=uname)
+                self._log(f"HR review/confirmation mail prompt held until {until_s}.")
+                dlg.destroy()
+
+            ttk.Button(btn_row, text="Review & Send Mail...", style="Primary.TButton", command=_take_action).pack(side="left", padx=(0, 6))
+            ttk.Button(btn_row, text="Hold 1 Day", style="Secondary.TButton", command=lambda: _hold(1)).pack(side="left", padx=(0, 6))
+            ttk.Button(btn_row, text="Hold 7 Days", style="Secondary.TButton", command=lambda: _hold(7)).pack(side="left", padx=(0, 6))
+            ttk.Button(btn_row, text="Dismiss", style="Secondary.TButton", command=dlg.destroy).pack(side="right")
+        except Exception:
+            pass
+
+    def _open_hr_reviews_confirmations_dialog(self, initial_tab: int = 0) -> None:
+        today = dt_mod.date.today()
+        today_iso = today.isoformat()
+        ym_str = today.strftime("%Y-%m")
+        rev_key = f"review_due:{today_iso}"
+        conf_key = f"confirm_month:{ym_str}"
+        uname = str((self.current_user or {}).get("username", "") or "")
+        is_admin = bool(self.current_user and str(self.current_user.get("role", "")) == "Admin")
+
+        dlg = tk.Toplevel(self)
+        dlg.title("HR Reviews, Monthly Confirmations & Master Compliance")
+        dlg.geometry("1120x660")
+        dlg.configure(bg=BG_CARD)
+        self._setup_modal_dialog(dlg)
+
+        wrap = ttk.Frame(dlg, style="Card.TFrame", padding=12)
+        wrap.pack(fill="both", expand=True)
+
+        # Internal Team Mail Bar (shared across Review & Confirmation tabs)
+        mail_bar = ttk.LabelFrame(wrap, text="Internal Team Mail Settings (Action or Hold)", style="Card.TLabelframe", padding=8)
+        mail_bar.pack(fill="x", pady=(0, 8))
+        ms = self.policy.mail_settings
+        v_to = tk.StringVar(value=str(ms.get("hr_internal_to", "")))
+        v_cc = tk.StringVar(value=str(ms.get("hr_internal_cc", "")))
+        v_mode = tk.StringVar(value=str(ms.get("hr_mail_mode", "outlook") or "outlook"))
+
+        ttk.Label(mail_bar, text="To (Internal Team):", style="Card.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 4))
+        ttk.Entry(mail_bar, textvariable=v_to, width=36).grid(row=0, column=1, sticky="ew", padx=(0, 10))
+        ttk.Label(mail_bar, text="CC:", style="Card.TLabel").grid(row=0, column=2, sticky="w", padx=(0, 4))
+        ttk.Entry(mail_bar, textvariable=v_cc, width=30).grid(row=0, column=3, sticky="ew", padx=(0, 10))
+        ttk.Radiobutton(mail_bar, text="Outlook", variable=v_mode, value="outlook").grid(row=0, column=4, padx=4)
+        ttk.Radiobutton(mail_bar, text="SMTP", variable=v_mode, value="smtp").grid(row=0, column=5, padx=4)
+        mail_bar.columnconfigure(1, weight=1)
+        mail_bar.columnconfigure(3, weight=1)
+
+        def _save_mail_prefs() -> None:
+            self.policy.mail_settings["hr_internal_to"] = v_to.get().strip()
+            self.policy.mail_settings["hr_internal_cc"] = v_cc.get().strip()
+            self.policy.mail_settings["hr_mail_mode"] = v_mode.get().strip()
+            save_config(self.policy)
+
+        nb = ttk.Notebook(wrap)
+        nb.pack(fill="both", expand=True)
+
+        # ── Tab 1: 3M & 6M Reviews Due ──
+        t_rev = ttk.Frame(nb, style="Card.TFrame", padding=8)
+        nb.add(t_rev, text="1. 3M & 6M Reviews Due")
+        rev_cols = ("emp_id", "name", "comp", "dept", "desig", "mgr", "doj", "rtype", "due", "ovd", "cond", "form")
+        rev_tree = ttk.Treeview(t_rev, columns=rev_cols, show="headings", selectmode="extended", style="Modern.Treeview")
+        for c, h, w in (
+            ("emp_id", "Emp ID", 68), ("name", "Employee Name", 160), ("comp", "Company", 68),
+            ("dept", "Department", 100), ("desig", "Designation", 110), ("mgr", "Reporting Manager", 120),
+            ("doj", "DOJ", 85), ("rtype", "Review Type", 105), ("due", "Due Date", 85),
+            ("ovd", "Overdue", 60), ("cond", "Conducted", 75), ("form", "Form Attached", 90),
+        ):
+            rev_tree.heading(c, text=h)
+            rev_tree.column(c, width=w, minwidth=w, anchor="center" if c in ("emp_id", "comp", "doj", "due", "ovd", "cond", "form") else "w")
+        sb_r = ttk.Scrollbar(t_rev, orient="vertical", command=rev_tree.yview)
+        rev_tree.configure(yscrollcommand=sb_r.set)
+        rev_tree.pack(side="top", fill="both", expand=True)
+        rev_btn_f = ttk.Frame(t_rev, style="Card.TFrame")
+        rev_btn_f.pack(fill="x", pady=(8, 0))
+
+        # ── Tab 2: Current-Month Due Confirmation List ──
+        t_conf = ttk.Frame(nb, style="Card.TFrame", padding=8)
+        nb.add(t_conf, text=f"2. Due Confirmations ({today.strftime('%b %Y')})")
+        conf_cols = ("emp_id", "name", "comp", "dept", "desig", "mgr", "doj", "cdate", "r3", "r6", "form")
+        conf_tree = ttk.Treeview(t_conf, columns=conf_cols, show="headings", selectmode="extended", style="Modern.Treeview")
+        for c, h, w in (
+            ("emp_id", "Emp ID", 68), ("name", "Employee Name", 165), ("comp", "Company", 68),
+            ("dept", "Department", 105), ("desig", "Designation", 115), ("mgr", "Reporting Manager", 125),
+            ("doj", "DOJ", 86), ("cdate", "Confirmation Date", 110), ("r3", "3M Review", 80), ("r6", "6M Review", 80), ("form", "Form Attached", 90),
+        ):
+            conf_tree.heading(c, text=h)
+            conf_tree.column(c, width=w, minwidth=w, anchor="center" if c in ("emp_id", "comp", "doj", "cdate", "r3", "r6", "form") else "w")
+        conf_tree.pack(side="top", fill="both", expand=True)
+        conf_btn_f = ttk.Frame(t_conf, style="Card.TFrame")
+        conf_btn_f.pack(fill="x", pady=(8, 0))
+
+        # ── Tab 3: HR Master & Compliance ──
+        t_hr = ttk.Frame(nb, style="Card.TFrame", padding=8)
+        nb.add(t_hr, text="3. HR Master & Compliance")
+        hr_top = ttk.Frame(t_hr, style="Card.TFrame")
+        hr_top.pack(fill="x", pady=(0, 6))
+        v_hr_flt = tk.StringVar(value="All")
+        v_hr_q = tk.StringVar()
+        ttk.Label(hr_top, text="Filter:", style="Card.TLabel").pack(side="left")
+        cb_hr = ttk.Combobox(
+            hr_top, textvariable=v_hr_flt,
+            values=["All", "Validation Issues", "Pending Original Docs", "Missing KYC (Aadhar/PAN/UAN)"],
+            state="readonly", width=26,
+        )
+        cb_hr.pack(side="left", padx=6)
+        ttk.Label(hr_top, text="Search:", style="Card.TLabel").pack(side="left", padx=(8, 4))
+        ttk.Entry(hr_top, textvariable=v_hr_q, width=24).pack(side="left")
+        hr_cols = ("emp_id", "name", "comp", "loc", "doj", "aadhar", "pan", "orig_doc", "flags")
+        hr_tree = ttk.Treeview(t_hr, columns=hr_cols, show="headings", style="Modern.Treeview")
+        for c, h, w in (
+            ("emp_id", "Emp ID", 70), ("name", "Employee Name", 170), ("comp", "Company", 70),
+            ("loc", "Location", 110), ("doj", "DOJ", 88), ("aadhar", "Aadhar No", 115),
+            ("pan", "PAN No", 95), ("orig_doc", "Original Doc / Return", 150), ("flags", "Validation / Transfer Flags", 230),
+        ):
+            hr_tree.heading(c, text=h)
+            hr_tree.column(c, width=w, minwidth=w, anchor="w")
+        hr_tree.pack(fill="both", expand=True)
+
+        state_holder: dict[str, list[dict]] = {"reviews": [], "confirmations": [], "forms": []}
+
+        # ── Tab 4: Review Forms (Record Keeping) ──
+        t_frms = ttk.Frame(nb, style="Card.TFrame", padding=8)
+        nb.add(t_frms, text="4. Review Forms (Record Keeping)")
+        frm_top = ttk.Frame(t_frms, style="Card.TFrame")
+        frm_top.pack(fill="x", pady=(0, 6))
+        v_frm_type = tk.StringVar(value="ALL")
+        v_frm_q = tk.StringVar()
+        ttk.Label(frm_top, text="Type:", style="Card.TLabel").pack(side="left")
+        cb_ft = ttk.Combobox(
+            frm_top, textvariable=v_frm_type,
+            values=["ALL", "3-Month Review", "6-Month Review", "Confirmation", "Other"],
+            state="readonly", width=18,
+        )
+        cb_ft.pack(side="left", padx=6)
+        ttk.Label(frm_top, text="Search:", style="Card.TLabel").pack(side="left", padx=(6, 4))
+        ttk.Entry(frm_top, textvariable=v_frm_q, width=26).pack(side="left")
+
+        frm_cols = ("fid", "emp_id", "name", "comp", "rtype", "rdate", "fname", "fsize", "by", "at", "rem")
+        frm_tree = ttk.Treeview(t_frms, columns=frm_cols, show="headings", selectmode="browse", style="Modern.Treeview")
+        for c, h, w in (
+            ("fid", "ID", 45), ("emp_id", "Emp ID", 70), ("name", "Employee Name", 160),
+            ("comp", "Company", 68), ("rtype", "Review Type", 110), ("rdate", "Review Date", 88),
+            ("fname", "Attached File", 190), ("fsize", "Size", 68), ("by", "Uploaded By", 88),
+            ("at", "Uploaded At", 128), ("rem", "Remarks", 160),
+        ):
+            frm_tree.heading(c, text=h)
+            frm_tree.column(c, width=w, minwidth=w, anchor="center" if c in ("fid", "emp_id", "comp", "rdate", "fsize") else "w")
+        frm_tree.pack(side="top", fill="both", expand=True)
+        frm_btn_f = ttk.Frame(t_frms, style="Card.TFrame")
+        frm_btn_f.pack(fill="x", pady=(8, 0))
+
+        def _reload_forms(*_a) -> None:
+            for iid in frm_tree.get_children():
+                frm_tree.delete(iid)
+            frows = list_hr_review_forms(search=v_frm_q.get().strip(), review_type=v_frm_type.get())
+            state_holder["forms"] = frows
+            for r in frows:
+                kb = max(1, int(r.get("file_size") or 0) // 1024)
+                frm_tree.insert("", "end", iid=f"frm_{r['id']}", values=(
+                    r["id"], r["emp_id"], r.get("emp_name", ""), r.get("company", ""),
+                    r.get("review_type", ""), r.get("review_date", ""), r.get("file_name", ""),
+                    f"{kb} KB", r.get("uploaded_by", ""), str(r.get("uploaded_at", ""))[:16], r.get("remarks", ""),
+                ))
+
+        cb_ft.bind("<<ComboboxSelected>>", _reload_forms)
+        v_frm_q.trace_add("write", lambda *_: _reload_forms())
+
+        def _reload_all() -> None:
+            due = get_due_reviews_and_confirmations(today)
+            fcounts = get_hr_review_form_counts()
+            state_holder["reviews"] = due["reviews_due"]
+            state_holder["confirmations"] = due["confirmations_due"]
+            for iid in rev_tree.get_children():
+                rev_tree.delete(iid)
+            for idx, r in enumerate(due["reviews_due"]):
+                fc = fcounts.get((str(r.get("emp_id", "")), str(r.get("review_type", ""))), 0)
+                rev_tree.insert("", "end", iid=f"rev_{idx}", values=(
+                    r.get("raw_emp_id") or r.get("emp_id"), r.get("emp_name_aadhar"), r.get("company"),
+                    r.get("department"), r.get("designation"), r.get("reporting_manager"),
+                    r.get("doj"), r.get("review_type"), r.get("due_date"), f"{r.get('days_overdue', 0)}d",
+                    r.get("conducted_status"), f"Yes ({fc})" if fc else "No",
+                ))
+            for iid in conf_tree.get_children():
+                conf_tree.delete(iid)
+            for idx, r in enumerate(due["confirmations_due"]):
+                fc = fcounts.get((str(r.get("emp_id", "")), "Confirmation"), 0)
+                conf_tree.insert("", "end", iid=f"conf_{idx}", values=(
+                    r.get("raw_emp_id") or r.get("emp_id"), r.get("emp_name_aadhar"), r.get("company"),
+                    r.get("department"), r.get("designation"), r.get("reporting_manager"),
+                    r.get("doj"), r.get("confirmation_date"),
+                    r.get("review_3m_conducted") or "Pending", r.get("review_6m_conducted") or "Pending",
+                    f"Yes ({fc})" if fc else "No",
+                ))
+            _reload_hr_comp()
+            _reload_forms()
+
+        def _reload_hr_comp(*_a) -> None:
+            for iid in hr_tree.get_children():
+                hr_tree.delete(iid)
+            flt = v_hr_flt.get()
+            rows = list_hr_master_details(search=v_hr_q.get().strip(), include_left=False)
+            for r in rows:
+                flags = str(r.get("validation_flags") or "")
+                odoc = str(r.get("original_doc_submitted") or "")
+                aad = str(r.get("aadhar_no") or "")
+                pan = str(r.get("pan_no") or "")
+                uan = str(r.get("uan_no") or "")
+                if flt == "Validation Issues" and not flags:
+                    continue
+                if flt == "Pending Original Docs" and (not odoc or "return" in odoc.lower()):
+                    continue
+                if flt == "Missing KYC (Aadhar/PAN/UAN)" and (aad and pan and uan):
+                    continue
+                hr_tree.insert("", "end", values=(
+                    r.get("raw_emp_id") or r.get("emp_id"),
+                    r.get("emp_name_aadhar"),
+                    r.get("company"),
+                    r.get("location"),
+                    r.get("doj"),
+                    mask_pii_value(aad, "aadhar", allow_unmasked=is_admin),
+                    mask_pii_value(pan, "pan", allow_unmasked=is_admin),
+                    odoc,
+                    flags,
+                ))
+
+        cb_hr.bind("<<ComboboxSelected>>", _reload_hr_comp)
+        v_hr_q.trace_add("write", lambda *_: _reload_hr_comp())
+
+        def _mark_rev_conducted() -> None:
+            sel = rev_tree.selection()
+            if not sel:
+                messagebox.showwarning("Select Rows", "Select one or more due review rows first.", parent=dlg)
+                return
+            cnt = 0
+            for iid in sel:
+                idx = int(iid.split("_")[1])
+                rec = state_holder["reviews"][idx]
+                fld = "review_3m_conducted" if rec.get("review_type") == "3-Month Review" else "review_6m_conducted"
+                if update_hr_review_status(str(rec["emp_id"]), fld, f"Yes ({today_iso})", updated_by=uname):
+                    cnt += 1
+            self._audit("UPDATED", "HR Review Status", f"{cnt} employee(s)", "Marked Conducted")
+            _reload_all()
+
+        def _preview_mail(kind: str) -> None:
+            if kind == "review_due":
+                rows_d = state_holder["reviews"]
+                if not rows_d:
+                    messagebox.showinfo("No Due Reviews", "No 3-Month or 6-Month reviews are currently due.", parent=dlg)
+                    return
+                subj, plain, _html = build_review_due_email(rows_d, today)
+            else:
+                rows_d = state_holder["confirmations"]
+                if not rows_d:
+                    messagebox.showinfo("No Due Confirmations", "No confirmations are due in the current month.", parent=dlg)
+                    return
+                subj, plain, _html = build_confirmation_list_email(rows_d, today)
+            pv = tk.Toplevel(dlg)
+            pv.title("Email Preview")
+            pv.geometry("760x480")
+            self._setup_modal_dialog(pv)
+            ttk.Label(pv, text=f"Subject: {subj}", font=("Segoe UI", 10, "bold")).pack(anchor="w", padx=12, pady=(10, 6))
+            txt = scrolledtext.ScrolledText(pv, font=("Consolas", 9))
+            txt.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+            txt.insert("1.0", plain)
+            txt.configure(state="disabled")
+
+        def _send_mail(kind: str) -> None:
+            _save_mail_prefs()
+            to_s = v_to.get().strip()
+            cc_s = v_cc.get().strip()
+            if not to_s:
+                messagebox.showwarning("Recipient Required", "Enter Internal Team 'To' email address(es).", parent=dlg)
+                return
+            if kind == "review_due":
+                rows_d = state_holder["reviews"]
+                if not rows_d:
+                    messagebox.showinfo("No Due Reviews", "No 3M/6M reviews due.", parent=dlg)
+                    return
+                subj, plain, html = build_review_due_email(rows_d, today)
+                a_key = rev_key
+                fname = f"Reviews_Due_{today_iso}.xlsx"
+            else:
+                rows_d = state_holder["confirmations"]
+                if not rows_d:
+                    messagebox.showinfo("No Confirmations", "No confirmations due for current month.", parent=dlg)
+                    return
+                subj, plain, html = build_confirmation_list_email(rows_d, today)
+                a_key = conf_key
+                fname = f"Due_Confirmations_{ym_str}.xlsx"
+            if not messagebox.askyesno("Confirm Send", f"Send email to: {to_s}\nSubject: {subj}", parent=dlg):
+                return
+            try:
+                send_hr_digest_email(
+                    to_emails=to_s, cc_emails=cc_s, subject=subj, plain_body=plain, html_body=html,
+                    rows_for_excel=rows_d, excel_filename=fname, mode=v_mode.get(),
+                    smtp_cfg=self.policy.mail_settings, action_key=a_key, mail_kind=kind, actioned_by=uname,
+                )
+                self._audit("SENT", "HR Digest Mail", kind, f"to={to_s}, count={len(rows_d)}")
+                messagebox.showinfo("Sent", "Email sent to internal team successfully!", parent=dlg)
+            except Exception as exc:
+                messagebox.showerror("Mail Error", self._friendly_error(exc), parent=dlg)
+
+        def _hold_mail(kind: str, days: int) -> None:
+            until_s = (today + dt_mod.timedelta(days=days)).isoformat()
+            a_key = rev_key if kind == "review_due" else conf_key
+            cnt = len(state_holder["reviews"] if kind == "review_due" else state_holder["confirmations"])
+            set_hr_mail_action_state(a_key, kind, "held", hold_until=until_s, item_count=cnt, actioned_by=uname)
+            messagebox.showinfo("Held", f"Mail prompt held until {until_s}.", parent=dlg)
+
+        def _attach_form_dialog(default_emp_id: str = "", default_type: str = "3-Month Review", default_date: str = "") -> None:
+            ad = tk.Toplevel(dlg)
+            ad.title("Attach Review / Confirmation Form (Record Keeping)")
+            ad.configure(bg=BG_CARD)
+            self._setup_modal_dialog(ad)
+            af = ttk.Frame(ad, style="Card.TFrame", padding=14)
+            af.pack(fill="both", expand=True)
+            v_eid = tk.StringVar(value=default_emp_id)
+            v_rt = tk.StringVar(value=default_type or "3-Month Review")
+            v_rd = tk.StringVar(value=default_date or today_iso)
+            v_fp = tk.StringVar()
+            v_rm = tk.StringVar()
+            v_mark_cond = tk.BooleanVar(value=default_type in ("3-Month Review", "6-Month Review"))
+
+            ttk.Label(af, text="Emp ID *:", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=4)
+            ttk.Entry(af, textvariable=v_eid, width=28).grid(row=0, column=1, sticky="ew", padx=6, pady=4)
+            ttk.Label(af, text="Review Type:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
+            ttk.Combobox(af, textvariable=v_rt, values=["3-Month Review", "6-Month Review", "Confirmation", "Other"], state="readonly").grid(row=1, column=1, sticky="ew", padx=6, pady=4)
+            ttk.Label(af, text="Review Date:", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=4)
+            ttk.Entry(af, textvariable=v_rd).grid(row=2, column=1, sticky="ew", padx=6, pady=4)
+            ttk.Label(af, text="Form File *:", style="Card.TLabel").grid(row=3, column=0, sticky="w", pady=4)
+            fp_row = ttk.Frame(af, style="Card.TFrame")
+            fp_row.grid(row=3, column=1, sticky="ew", padx=6, pady=4)
+            ttk.Entry(fp_row, textvariable=v_fp, width=28).pack(side="left", fill="x", expand=True)
+            ttk.Button(
+                fp_row, text="Browse...", style="Secondary.TButton",
+                command=lambda: v_fp.set(filedialog.askopenfilename(
+                    parent=ad, title="Select Review Form",
+                    filetypes=[("Documents & Images", "*.pdf;*.docx;*.doc;*.xlsx;*.xls;*.png;*.jpg;*.jpeg"), ("All files", "*.*")],
+                ) or v_fp.get()),
+            ).pack(side="left", padx=(6, 0))
+            ttk.Label(af, text="Remarks:", style="Card.TLabel").grid(row=4, column=0, sticky="w", pady=4)
+            ttk.Entry(af, textvariable=v_rm).grid(row=4, column=1, sticky="ew", padx=6, pady=4)
+            ttk.Checkbutton(af, text="Also mark this review as Conducted (Yes)", variable=v_mark_cond, style="Card.TCheckbutton").grid(row=5, column=1, sticky="w", padx=6, pady=4)
+            af.columnconfigure(1, weight=1)
+
+            def _save_form() -> None:
+                eid_s = norm_id(v_eid.get().strip()) or v_eid.get().strip()
+                fp_s = v_fp.get().strip()
+                if not eid_s or not fp_s:
+                    messagebox.showwarning("Required", "Employee ID and Form File are required.", parent=ad)
+                    return
+                try:
+                    res = save_hr_review_form(
+                        emp_id=eid_s, review_type=v_rt.get(), file_path=fp_s,
+                        review_date=v_rd.get().strip(), remarks=v_rm.get().strip(), uploaded_by=uname,
+                    )
+                    if v_mark_cond.get():
+                        if v_rt.get() == "3-Month Review":
+                            update_hr_review_status(eid_s, "review_3m_conducted", f"Yes ({today_iso})", updated_by=uname)
+                        elif v_rt.get() == "6-Month Review":
+                            update_hr_review_status(eid_s, "review_6m_conducted", f"Yes ({today_iso})", updated_by=uname)
+                    self._audit("ATTACHED", "HR Review Form", res["file_name"], f"emp={eid_s}, type={v_rt.get()}")
+                    ad.destroy()
+                    _reload_all()
+                    messagebox.showinfo("Saved", f"Attached '{res['file_name']}' for Emp {eid_s}.", parent=dlg)
+                except Exception as exc:
+                    messagebox.showerror("Attach Error", self._friendly_error(exc), parent=ad)
+
+            bf = ttk.Frame(af, style="Card.TFrame")
+            bf.grid(row=6, column=0, columnspan=2, sticky="e", pady=(10, 0))
+            ttk.Button(bf, text="Cancel", style="Secondary.TButton", command=ad.destroy).pack(side="right", padx=(6, 0))
+            ttk.Button(bf, text="Save Form to DB", style="Primary.TButton", command=_save_form).pack(side="right")
+
+        def _attach_from_rev_sel() -> None:
+            sel = rev_tree.selection()
+            if not sel:
+                _attach_form_dialog()
+                return
+            rec = state_holder["reviews"][int(sel[0].split("_")[1])]
+            _attach_form_dialog(str(rec["emp_id"]), str(rec.get("review_type", "3-Month Review")), str(rec.get("due_date", today_iso)))
+
+        def _attach_from_conf_sel() -> None:
+            sel = conf_tree.selection()
+            if not sel:
+                _attach_form_dialog(default_type="Confirmation")
+                return
+            rec = state_holder["confirmations"][int(sel[0].split("_")[1])]
+            _attach_form_dialog(str(rec["emp_id"]), "Confirmation", str(rec.get("confirmation_date", today_iso)))
+
+        def _open_selected_form() -> None:
+            sel = frm_tree.selection()
+            if not sel:
+                messagebox.showwarning("Select Form", "Select an attached review form row first.", parent=dlg)
+                return
+            fid = int(sel[0].split("_")[1])
+            row = get_hr_review_form_blob(fid)
+            if not row:
+                messagebox.showerror("Not Found", "Attached form not found in database.", parent=dlg)
+                return
+            out_p = filedialog.asksaveasfilename(
+                parent=dlg, title="Save / Download Review Form",
+                initialfile=str(row["file_name"]),
+            )
+            if not out_p:
+                return
+            Path(out_p).write_bytes(bytes(row["file_blob"]))
+            if messagebox.askyesno("Downloaded", f"Saved to:\n{out_p}\n\nOpen file now?", parent=dlg):
+                os.startfile(out_p)
+
+        def _delete_selected_form() -> None:
+            sel = frm_tree.selection()
+            if not sel:
+                return
+            fid = int(sel[0].split("_")[1])
+            if not messagebox.askyesno("Confirm Delete", "Delete this attached review form from record keeping?", parent=dlg):
+                return
+            delete_hr_review_form(fid)
+            self._audit("DELETED", "HR Review Form", f"id={fid}", "Deleted review form")
+            _reload_all()
+
+        ttk.Button(rev_btn_f, text="Mark Selected Conducted (Yes)", style="Secondary.TButton", command=_mark_rev_conducted).pack(side="left", padx=(0, 6))
+        ttk.Button(rev_btn_f, text="Attach Review Form...", style="Secondary.TButton", command=_attach_from_rev_sel).pack(side="left", padx=(0, 6))
+        ttk.Button(rev_btn_f, text="Preview Mail", style="Secondary.TButton", command=lambda: _preview_mail("review_due")).pack(side="left", padx=(0, 6))
+        ttk.Button(rev_btn_f, text="Hold 1 Day", style="Secondary.TButton", command=lambda: _hold_mail("review_due", 1)).pack(side="left", padx=(0, 6))
+        ttk.Button(rev_btn_f, text="Send 3M/6M Review Mail", style="Primary.TButton", command=lambda: _send_mail("review_due")).pack(side="right")
+
+        ttk.Button(conf_btn_f, text="Attach Confirmation Form...", style="Secondary.TButton", command=_attach_from_conf_sel).pack(side="left", padx=(0, 6))
+        ttk.Button(conf_btn_f, text="Preview Mail", style="Secondary.TButton", command=lambda: _preview_mail("confirmation_monthly")).pack(side="left", padx=(0, 6))
+        ttk.Button(conf_btn_f, text="Hold 7 Days", style="Secondary.TButton", command=lambda: _hold_mail("confirmation_monthly", 7)).pack(side="left", padx=(0, 6))
+        ttk.Button(conf_btn_f, text="Publish Confirmation List via Mail", style="Primary.TButton", command=lambda: _send_mail("confirmation_monthly")).pack(side="right")
+
+        ttk.Button(frm_btn_f, text="+ Attach Form...", style="Primary.TButton", command=lambda: _attach_form_dialog()).pack(side="left", padx=(0, 6))
+        ttk.Button(frm_btn_f, text="Download / Open Selected...", style="Secondary.TButton", command=_open_selected_form).pack(side="left", padx=(0, 6))
+        ttk.Button(frm_btn_f, text="Delete Selected", style="Danger.TButton", command=_delete_selected_form).pack(side="left")
+
+        _reload_all()
+        if 0 <= initial_tab < 4:
+            nb.select(initial_tab)
 
 
 def main() -> None:

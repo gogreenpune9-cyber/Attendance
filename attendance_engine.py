@@ -28,26 +28,32 @@ from attendance_db import (
     add_comp_off,
     assign_company_in_master_db,
     auto_close_matching_deviations,
+    backup_database_snapshot,
     consume_comp_off_row,
     create_company,
     extract_final_attendance_snapshot,
     get_comp_off_summary,
     get_company_codes,
     get_connection,
+    get_due_reviews_and_confirmations,
     get_final_attendance_snapshot_meta,
     is_month_locked,
     save_skipped_generation_employees,
     list_admin_audit_logs,
     list_available_months,
     list_comp_offs,
+    list_hr_master_details,
     load_master_extra_from_db,
+    log_sent_email,
     parse_months_input,
     query_proofs_for_months,
     remove_skipped_generation_employees,
     restore_comp_off_state,
     save_final_attendance_snapshot,
+    set_hr_mail_action_state,
     snapshot_comp_off_state,
     upsert_attendance_rows,
+    upsert_hr_master_details,
     upsert_master_employees,
 )
 from config_store import PolicyConfig
@@ -194,15 +200,35 @@ def _norm_master_rec(rec: tuple[str, ...]) -> tuple[str, str, str, str, str, str
     )
 
 
+_MASTER_CACHE_SIG: tuple[int, int, int] | None = None
+_MASTER_CACHE_DATA: dict[str, tuple[str, str, str, str, str, str, str, str, str, str]] | None = None
+
+
+def invalidate_master_cache() -> None:
+    """Clear the cached merged_master dictionary."""
+    global _MASTER_CACHE_SIG, _MASTER_CACHE_DATA
+    _MASTER_CACHE_SIG = None
+    _MASTER_CACHE_DATA = None
+
+
 def merged_master(policy: PolicyConfig | None = None) -> dict[str, tuple[str, str, str, str, str, str, str, str, str, str]]:
     """Return built-in MASTER_DATA merged with any custom employees (10-tuples including Scheme)."""
+    global _MASTER_CACHE_SIG, _MASTER_CACHE_DATA
+    if policy is not None and policy.custom_master:
+        sig = (id(policy), len(policy.custom_master), hash(frozenset(policy.custom_master.items())))
+    else:
+        sig = (0, 0, 0)
+    if _MASTER_CACHE_SIG == sig and _MASTER_CACHE_DATA is not None:
+        return dict(_MASTER_CACHE_DATA)
     combined: dict[str, tuple[str, str, str, str, str, str, str, str, str, str]] = {
         k: _norm_master_rec(v) for k, v in MASTER_DATA.items()
     }
     if policy is not None and policy.custom_master:
         for k, v in policy.custom_master.items():
             combined[k] = _norm_master_rec(v)
-    return combined
+    _MASTER_CACHE_SIG = sig
+    _MASTER_CACHE_DATA = combined
+    return dict(combined)
 
 
 def sync_master_to_db(policy: PolicyConfig | None = None, db_file: Path | None = None) -> int:
@@ -1384,7 +1410,7 @@ def generate_attendance(
         wb_out.save(out_path)
         try:
             sync_master_to_db(policy)
-            import_register_to_db(out_path)
+            import_register_to_db(out_path, wb=wb_out)
             if skipped_for_db:
                 save_skipped_generation_employees(skipped_for_db)
         except Exception as exc:
@@ -3292,9 +3318,12 @@ def import_register_to_db(
     sheet_path: str,
     db_file: Path | None = None,
     log_cb: Callable[[str], None] | None = None,
+    wb=None,
 ) -> dict[str, object]:
     """Import all daily statuses and proof comments from an attendance register into SQLite."""
-    wb = openpyxl.load_workbook(sheet_path, data_only=True)
+    owns_wb = wb is None
+    if owns_wb:
+        wb = openpyxl.load_workbook(sheet_path, data_only=True)
     try:
         sheets = _iter_attendance_sheets(wb)
         if not sheets:
@@ -4912,4 +4941,785 @@ def import_company_mapping_excel(
         for comp, ids in by_comp.items():
             assign_company_in_master_db(ids, comp, db_file=db_file)
         remove_skipped_generation_employees(updated_ids, db_file=db_file)
+        invalidate_master_cache()
     return {"updated": len(updated_ids), "skipped": skipped}
+
+
+def _add_months_date(d: dt_mod.date, months: int) -> dt_mod.date:
+    """Add calendar months like Excel EDATE(d, months)."""
+    total_m = (d.year * 12 + (d.month - 1)) + months
+    ny, nm = divmod(total_m, 12)
+    nm += 1
+    max_day = calendar.monthrange(ny, nm)[1]
+    return dt_mod.date(ny, nm, min(d.day, max_day))
+
+
+def _parse_excel_date_str(val: object) -> str:
+    """Parse Excel date/datetime/string into YYYY-MM-DD, or '' if blank/invalid."""
+    if val is None:
+        return ""
+    if isinstance(val, dt_mod.datetime):
+        if val.year <= 1901:
+            return ""
+        return val.date().isoformat()
+    if isinstance(val, dt_mod.date):
+        if val.year <= 1901:
+            return ""
+        return val.isoformat()
+    s = str(val).strip()
+    if not s or s.startswith("=") or s.startswith("#") or s.lower() in {"na", "n/a", "nil", "-"}:
+        return ""
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%d.%m.%Y", "%m/%d/%Y", "%Y/%m/%d", "%d-%b-%Y", "%d %b %Y"):
+        try:
+            dt_v = dt_mod.datetime.strptime(s[:10] if fmt == "%Y-%m-%d" and len(s) >= 10 and s[4] == "-" else s, fmt).date()
+            if dt_v.year > 1901:
+                return dt_v.isoformat()
+        except ValueError:
+            continue
+    return ""
+
+
+def _clean_hr_cell_str(val: object, strip_na: bool = False) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, float) and val.is_integer():
+        s = str(int(val))
+    else:
+        s = str(val).strip()
+    s = re.sub(r"[\r\n]+", " ", s).strip()
+    if s.startswith("="):
+        return ""
+    if strip_na and s.upper() in {"#N/A", "#REF!", "#NAME?", "#VALUE!", "N/A", "NA"}:
+        return ""
+    return s
+
+
+def _norm_hr_header(h: object) -> str:
+    s = re.sub(r"\s+", " ", str(h or "")).strip().lower()
+    return s
+
+
+def _map_hr_header_to_field(norm_h: str) -> str:
+    """Map any HR Master Excel column header variation to a canonical hr_master_details field."""
+    if not norm_h:
+        return ""
+    if norm_h.startswith("sr. no") or norm_h.startswith("sr no"):
+        return "sr_no"
+    if norm_h == "company":
+        return "excel_company"
+    if norm_h == "commitment":
+        return "commitment"
+    if "salary type" in norm_h:
+        return "salary_type"
+    if "gmc" in norm_h:
+        return "gmc_gpa"
+    if "scheme" in norm_h or norm_h == "other status":
+        return "scheme_other_status"
+    if "employee id" in norm_h or norm_h == "emp id":
+        return "raw_emp_id"
+    if "employee name" in norm_h:
+        return "emp_name_aadhar"
+    if "father" in norm_h or "husband" in norm_h:
+        return "father_husband_name"
+    if norm_h == "gender":
+        return "gender"
+    if "date of birth" in norm_h or norm_h == "dob":
+        return "dob"
+    if norm_h == "marital status":
+        return "marital_status"
+    if "date of joining" in norm_h or norm_h == "doj":
+        return "doj"
+    if "date of exit" in norm_h:
+        return "date_of_exit"
+    if norm_h == "location":
+        return "location"
+    if "region" in norm_h:
+        return "region"
+    if norm_h == "department":
+        return "department"
+    if norm_h == "designation":
+        return "designation"
+    if "reporting manager" in norm_h:
+        return "reporting_manager"
+    if "aadhar" in norm_h:
+        return "aadhar_no"
+    if "pan no" in norm_h or norm_h == "pan":
+        return "pan_no"
+    if "blood group" in norm_h:
+        return "blood_group"
+    if "mobile" in norm_h and "personal" in norm_h:
+        return "mobile_personal"
+    if "mobile" in norm_h and "official" in norm_h:
+        return "mobile_official"
+    if "e-mail" in norm_h and "personal" in norm_h:
+        return "email_personal"
+    if "e-mail" in norm_h and "official" in norm_h:
+        return "email_official"
+    if "emergency contact name" in norm_h:
+        return "emergency_contact_name"
+    if "emergency contact relation" in norm_h:
+        return "emergency_contact_relation"
+    if "emergency contact number" in norm_h:
+        return "emergency_contact_number"
+    if "family details" in norm_h:
+        return "family_details"
+    if "pf applicable" in norm_h:
+        return "pf_applicable"
+    if "esic applicable" in norm_h:
+        return "esic_applicable"
+    if "uan" in norm_h:
+        return "uan_no"
+    if "esic no" in norm_h:
+        return "esic_no"
+    if "mlwf" in norm_h:
+        return "mlwf_lin_no"
+    if "highest qualification" in norm_h:
+        return "highest_qualification"
+    if "educational submitted" in norm_h:
+        return "educational_docs"
+    if "origional doc" in norm_h or "original doc" in norm_h:
+        return "original_doc_submitted"
+    if "3 months review" in norm_h:
+        return "review_3m_date"
+    if "6 months review" in norm_h:
+        return "review_6m_date"
+    if "confirmation date" in norm_h:
+        return "confirmation_date"
+    if "bank name" in norm_h:
+        return "bank_name"
+    if norm_h == "branch":
+        return "branch"
+    if norm_h == "account no." or norm_h == "account no":
+        return "account_no"
+    if norm_h == "ifsc code":
+        return "ifsc_code"
+    if "new bank" in norm_h:
+        return "new_bank_ac"
+    if "new ifsc" in norm_h:
+        return "new_ifsc"
+    if "permanent address" in norm_h:
+        return "permanent_address"
+    if "present address" in norm_h:
+        return "present_address"
+    if "address for communication" in norm_h:
+        return "comm_address"
+    if "file allocation" in norm_h:
+        return "file_allocation"
+    return ""
+
+
+def _validate_hr_record(rec: dict) -> list[str]:
+    flags: list[str] = []
+    aadhar = re.sub(r"\s+", "", str(rec.get("aadhar_no", "") or ""))
+    if aadhar and not re.fullmatch(r"\d{12}", aadhar):
+        flags.append("Invalid Aadhar (need 12 digits)")
+    pan = re.sub(r"\s+", "", str(rec.get("pan_no", "") or "")).upper()
+    if pan and not re.fullmatch(r"[A-Z]{5}\d{4}[A-Z]", pan):
+        flags.append("Invalid PAN format")
+    for ifsc_k, lbl in (("ifsc_code", "IFSC"), ("new_ifsc", "New IFSC")):
+        iv = re.sub(r"\s+", "", str(rec.get(ifsc_k, "") or "")).upper()
+        if iv and not re.fullmatch(r"[A-Z]{4}0[A-Z0-9]{6}", iv):
+            flags.append(f"Invalid {lbl} ({iv})")
+    if not str(rec.get("dob", "") or "").strip():
+        flags.append("Missing DOB")
+    return flags
+
+
+def import_hr_master_workbook(
+    excel_path: str,
+    policy: PolicyConfig | None = None,
+    updated_by: str = "",
+    db_file: Path | None = None,
+) -> dict[str, object]:
+    """Import full multi-sheet HR Master workbook into hr_master_details while preserving existing DB columns."""
+    backup_database_snapshot("pre_hr_import", db_file=db_file)
+    wb = openpyxl.load_workbook(excel_path, data_only=True, read_only=True)
+    sheet_company_map = {
+        "IAM": ("IAM", 0),
+        "IAM LEFT": ("IAM", 1),
+        "KIAM": ("KIAM", 0),
+        "KIAM LEFT": ("KIAM", 1),
+        "IESG": ("IESG", 0),
+        "IESG LEFT": ("IESG", 1),
+        "TAG ID": ("TAG ID", 0),
+        "TAGID LEFT": ("TAG ID", 1),
+        "CMYKPY": ("CMYKPY", 0),
+        "CMYKPY LEFT": ("CMYKPY", 1),
+    }
+
+    records: list[dict] = []
+    seen_aadhar: dict[str, str] = {}
+    validation_issues = 0
+    rehire_links = 0
+    sheets_read: list[str] = []
+
+    try:
+        for sname in wb.sheetnames:
+            su = sname.strip().upper()
+            if su == "EMP COUNT" or su not in sheet_company_map:
+                continue
+            comp_default, is_left_flag = sheet_company_map[su]
+            ws = wb[sname]
+            rows_iter = ws.iter_rows(values_only=True)
+            header_row = next(rows_iter, None)
+            if not header_row:
+                continue
+            sheets_read.append(sname)
+
+            col_map: dict[int, str] = {}
+            cond3_col = -1
+            cond6_col = -1
+            for idx, hval in enumerate(header_row):
+                nh = _norm_hr_header(hval)
+                if nh == "conducted":
+                    if cond3_col < 0:
+                        cond3_col = idx
+                    elif cond6_col < 0:
+                        cond6_col = idx
+                    continue
+                mapped = _map_hr_header_to_field(nh)
+                if mapped:
+                    col_map[idx] = mapped
+
+            seq = 0
+            for row_vals in rows_iter:
+                if not row_vals:
+                    continue
+                raw_id = ""
+                emp_name = ""
+                row_dict: dict[str, object] = {
+                    "source_sheet": sname,
+                    "is_left": is_left_flag,
+                    "company": comp_default,
+                }
+                for idx, fld in col_map.items():
+                    if idx >= len(row_vals):
+                        continue
+                    v = row_vals[idx]
+                    if fld in ("dob", "doj", "date_of_exit", "review_3m_date", "review_6m_date", "confirmation_date"):
+                        row_dict[fld] = _parse_excel_date_str(v)
+                    elif fld in ("account_no", "ifsc_code", "new_bank_ac", "new_ifsc", "aadhar_no", "pan_no", "uan_no", "esic_no"):
+                        row_dict[fld] = _clean_hr_cell_str(v, strip_na=True)
+                    elif fld == "sr_no":
+                        continue
+                    else:
+                        row_dict[fld] = _clean_hr_cell_str(v, strip_na=False)
+                if 0 <= cond3_col < len(row_vals):
+                    row_dict["review_3m_conducted"] = _clean_hr_cell_str(row_vals[cond3_col], strip_na=True)
+                if 0 <= cond6_col < len(row_vals):
+                    row_dict["review_6m_conducted"] = _clean_hr_cell_str(row_vals[cond6_col], strip_na=True)
+
+                raw_id = str(row_dict.get("raw_emp_id", "") or "").strip()
+                emp_name = str(row_dict.get("emp_name_aadhar", "") or "").strip()
+                if not raw_id and not emp_name:
+                    continue
+                nid = norm_id(raw_id) or re.sub(r"\s+", "_", emp_name.upper())
+                if not nid or nid.lower() in {"employee_id", "emp_id"}:
+                    continue
+                seq += 1
+                row_dict["sr_no"] = seq
+                row_dict["emp_id"] = nid
+                row_dict["raw_emp_id"] = raw_id or nid
+
+                ex_comp = str(row_dict.pop("excel_company", "") or "").strip().upper()
+                if ex_comp:
+                    row_dict["company"] = ex_comp
+
+                # Auto-calculate 3M, 6M, and Confirmation dates from DOJ if missing
+                doj_s = str(row_dict.get("doj", "") or "").strip()
+                if doj_s:
+                    try:
+                        doj_dt = dt_mod.date.fromisoformat(doj_s)
+                        if not row_dict.get("review_3m_date"):
+                            row_dict["review_3m_date"] = _add_months_date(doj_dt, 3).isoformat()
+                        if not row_dict.get("review_6m_date"):
+                            row_dict["review_6m_date"] = _add_months_date(doj_dt, 6).isoformat()
+                        if not row_dict.get("confirmation_date"):
+                            row_dict["confirmation_date"] = (_add_months_date(doj_dt, 6) - dt_mod.timedelta(days=1)).isoformat()
+                    except ValueError:
+                        pass
+
+                # Detect Old Emp Id / Transfer note in commitment/status/name
+                old_id_hit = ""
+                for chk_fld in ("commitment", "scheme_other_status", "emp_name_aadhar"):
+                    m_old = re.search(r"(?:old\s*emp\s*id[-:\s]*|transfer[-:\s]*)(\d+)", str(row_dict.get(chk_fld, "") or ""), re.I)
+                    if m_old:
+                        old_id_hit = m_old.group(1)
+                        break
+
+                flags = _validate_hr_record(row_dict)
+                aadhar_clean = re.sub(r"\D+", "", str(row_dict.get("aadhar_no", "") or ""))
+                if len(aadhar_clean) == 12:
+                    if aadhar_clean in seen_aadhar and seen_aadhar[aadhar_clean] != nid:
+                        prev_id = seen_aadhar[aadhar_clean]
+                        if not old_id_hit:
+                            old_id_hit = prev_id
+                        flags.append(f"Duplicate Aadhar (prev ID: {prev_id})")
+                        rehire_links += 1
+                    else:
+                        seen_aadhar[aadhar_clean] = nid
+                row_dict["old_emp_id"] = old_id_hit
+                row_dict["validation_flags"] = "; ".join(flags)
+                if flags:
+                    validation_issues += 1
+                records.append(row_dict)
+    finally:
+        wb.close()
+
+    # Preserve overlapping columns in master_employees / policy.custom_master
+    if policy is not None and records:
+        master_map = merged_master(policy)
+        added_to_master = 0
+        for rec in records:
+            nid = str(rec["emp_id"])
+            comp = str(rec.get("company") or "IAM").upper()
+            dept = str(rec.get("department") or "")
+            reg = str(rec.get("region") or "")
+            sch = str(rec.get("scheme_other_status") or "")
+            loc = str(rec.get("location") or "")  # Preserved untouched!
+            email = str(rec.get("email_official") or rec.get("email_personal") or "")
+            nm = str(rec.get("emp_name_aadhar") or nid)
+            if nid not in master_map:
+                policy.custom_master[nid] = (
+                    nm, dept, nm, str(rec.get("raw_emp_id") or nid), "ESSL", comp, reg, loc, "No", sch,
+                )
+                added_to_master += 1
+            if email and nid not in policy.emp_emails:
+                policy.emp_emails[nid] = email
+            if rec.get("is_left") and nid not in policy.custom_left_ids:
+                policy.custom_left_ids[nid] = nm
+        if added_to_master:
+            invalidate_master_cache()
+        sync_master_to_db(policy, db_file=db_file)
+
+    db_res = upsert_hr_master_details(records, updated_by=updated_by, db_file=db_file)
+    return {
+        "sheets": sheets_read,
+        "total_rows": len(records),
+        "inserted": db_res["inserted"],
+        "updated": db_res["updated"],
+        "validation_issues": validation_issues,
+        "rehire_links": rehire_links,
+    }
+
+
+_HR_EXPORT_HEADERS = [
+    "Sr. No.", "Commitment", "Salary Type", "GMC GPA Applicability", "Scheme/\nOther Status",
+    "Employee ID", "Employee Name As per Aadhar", "Father's Name/Husband Name", "Gender",
+    "Date Of Birth", "Age", "Marital Status", "Date Of Joining", "Date Of Exit", "Location",
+    "Region As per Reporting Manager", "Department", "Designation", "Reporting Manager",
+    "Aadhar No(12 Digits)", "PAN No(10 Digits)", "Blood Group", "Mobile No.\n(Personal)",
+    "Mobile No.\n(Official)", "E-Mail(Personal)", "E-Mail(Official)", "Emergency Contact Name",
+    "Emergency Contact Relation", "Emergency Contact Number",
+    "Family Details \n(Name-Mobile Number-DOB-Relation)", "PF Applicable", "ESIC Applicable",
+    "UAN No", "ESIC No", "MLWF LIN No", "Highest Qualification", "Educational Submitted Documents",
+    "Origional doc submitted and (Return Date)", "3 Months Review", "Conducted",
+    "6 Months Review", "Conducted", "Confirmation Date", "Bank Name", "Branch",
+    "Account No.", "IFSC Code", "New bank A/C no. (Mar 26)", "New IFSC (Mar.26)",
+    "Permanent Address As per Aadhar(Pin Code Mandatory)", "Present Address\n(Pin Code Mandatory)",
+    "Address for Communication\n(Pin Code Mandatory)", "File Allocation", "Age in Organisation",
+]
+
+
+def export_hr_master_workbook(
+    out_path: str,
+    db_file: Path | None = None,
+) -> dict[str, object]:
+    """Export full 54-column multi-sheet HR Master workbook with dynamic Excel formulas and EMP Count."""
+    rows = list_hr_master_details(include_left=True, db_file=db_file)
+    if not rows:
+        raise ValueError("No HR Master records found in database. Import the HR Master workbook first.")
+
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+
+    hdr_fill = PatternFill("solid", fgColor="1E3A8A")
+    hdr_font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+    body_font = Font(name="Calibri", size=10)
+    thin = Side(style="thin", color="CBD5E1")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    grouped: dict[str, list[dict]] = {}
+    for r in rows:
+        sname = str(r.get("source_sheet") or "").strip()
+        if not sname:
+            comp = str(r.get("company") or "IAM").strip().upper()
+            sname = f"{comp} Left" if r.get("is_left") else comp
+        grouped.setdefault(sname, []).append(r)
+
+    def _dt_or_blank(s: str):
+        s = (s or "").strip()
+        if not s:
+            return ""
+        try:
+            return dt_mod.date.fromisoformat(s)
+        except ValueError:
+            return s
+
+    sheet_order = ["IAM", "IAM Left", "KIAM", "KIAM Left", "IESG", "IESG Left", "TAG ID", "TagID Left", "CMYKPY", "CMYKPY Left"]
+    ordered_names = [s for s in sheet_order if s in grouped] + [s for s in sorted(grouped) if s not in sheet_order]
+
+    for sname in ordered_names:
+        ws = wb.create_sheet(title=sname[:31])
+        ws.freeze_panes = "G2"
+        for c_idx, h_txt in enumerate(_HR_EXPORT_HEADERS, start=1):
+            cell = ws.cell(row=1, column=c_idx, value=h_txt)
+            cell.fill = hdr_fill
+            cell.font = hdr_font
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            cell.border = border
+        ws.row_dimensions[1].height = 30
+
+        for idx, rec in enumerate(grouped[sname], start=2):
+            dob_v = _dt_or_blank(str(rec.get("dob") or ""))
+            doj_v = _dt_or_blank(str(rec.get("doj") or ""))
+            doe_v = _dt_or_blank(str(rec.get("date_of_exit") or ""))
+            vals = [
+                idx - 1,
+                rec.get("commitment", ""),
+                rec.get("salary_type", ""),
+                rec.get("gmc_gpa", ""),
+                rec.get("scheme_other_status", ""),
+                rec.get("raw_emp_id") or rec.get("emp_id", ""),
+                rec.get("emp_name_aadhar", ""),
+                rec.get("father_husband_name", ""),
+                rec.get("gender", ""),
+                dob_v,
+                f'=IF(J{idx}="","",DATEDIF(J{idx},TODAY(),"Y"))',
+                rec.get("marital_status", ""),
+                doj_v,
+                doe_v,
+                rec.get("location", ""),
+                rec.get("region", ""),
+                rec.get("department", ""),
+                rec.get("designation", ""),
+                rec.get("reporting_manager", ""),
+                rec.get("aadhar_no", ""),
+                rec.get("pan_no", ""),
+                rec.get("blood_group", ""),
+                rec.get("mobile_personal", ""),
+                rec.get("mobile_official", ""),
+                rec.get("email_personal", ""),
+                rec.get("email_official", ""),
+                rec.get("emergency_contact_name", ""),
+                rec.get("emergency_contact_relation", ""),
+                rec.get("emergency_contact_number", ""),
+                rec.get("family_details", ""),
+                rec.get("pf_applicable", ""),
+                rec.get("esic_applicable", ""),
+                rec.get("uan_no", ""),
+                rec.get("esic_no", ""),
+                rec.get("mlwf_lin_no", ""),
+                rec.get("highest_qualification", ""),
+                rec.get("educational_docs", ""),
+                rec.get("original_doc_submitted", ""),
+                f'=IF(M{idx}="","",EDATE(M{idx},3))',
+                rec.get("review_3m_conducted", ""),
+                f'=IF(M{idx}="","",EDATE(M{idx},6))',
+                rec.get("review_6m_conducted", ""),
+                f'=IF(M{idx}="","",EDATE(M{idx},6)-1)',
+                rec.get("bank_name", ""),
+                rec.get("branch", ""),
+                rec.get("account_no", ""),
+                rec.get("ifsc_code", ""),
+                rec.get("new_bank_ac", ""),
+                rec.get("new_ifsc", ""),
+                rec.get("permanent_address", ""),
+                rec.get("present_address", ""),
+                rec.get("comm_address", ""),
+                rec.get("file_allocation", ""),
+                f'=IF(M{idx}="","",DATEDIF(M{idx},IF(N{idx}="",TODAY(),N{idx}),"Y")&"Y "&DATEDIF(M{idx},IF(N{idx}="",TODAY(),N{idx}),"YM")&"M")',
+            ]
+            for c_idx, val in enumerate(vals, start=1):
+                c = ws.cell(row=idx, column=c_idx, value=val)
+                c.font = body_font
+                c.border = border
+                if c_idx in (10, 13, 14, 39, 41, 43) and val != "":
+                    c.number_format = "dd-mmm-yyyy"
+
+        for c_idx in range(1, len(_HR_EXPORT_HEADERS) + 1):
+            ws.column_dimensions[get_column_letter(c_idx)].width = 18
+
+    # EMP Count summary sheet with dynamic COUNTA formulas
+    ws_cnt = wb.create_sheet(title="EMP Count")
+    for c_idx, h_txt in enumerate(("Sheet / Entity", "Active / Left", "Headcount (Formula)"), start=1):
+        c = ws_cnt.cell(row=1, column=c_idx, value=h_txt)
+        c.fill = hdr_fill
+        c.font = hdr_font
+        c.border = border
+    r_i = 2
+    for sname in ordered_names:
+        is_l = "Left" if "left" in sname.lower() else "Active"
+        ws_cnt.cell(row=r_i, column=1, value=sname).border = border
+        ws_cnt.cell(row=r_i, column=2, value=is_l).border = border
+        f_cell = ws_cnt.cell(row=r_i, column=3, value=f"=COUNTA('{sname}'!F2:F5000)")
+        f_cell.border = border
+        r_i += 1
+    ws_cnt.cell(row=r_i, column=1, value="Total").font = Font(bold=True)
+    ws_cnt.cell(row=r_i, column=3, value=f"=SUM(C2:C{r_i - 1})").font = Font(bold=True)
+    for col_l, w in (("A", 22), ("B", 16), ("C", 22)):
+        ws_cnt.column_dimensions[col_l].width = w
+
+    wb.save(out_path)
+    return {"out_path": out_path, "sheets": len(ordered_names), "rows": len(rows)}
+
+
+def build_review_due_email(
+    reviews_due: list[dict],
+    ref_date: dt_mod.date | None = None,
+) -> tuple[str, str, str]:
+    """Return (subject, plain_body, html_body) for 3-Month & 6-Month Probation Reviews auto-falling due."""
+    today = ref_date or dt_mod.date.today()
+    today_s = today.strftime("%d-%b-%Y")
+    c3 = sum(1 for r in reviews_due if r.get("review_type") == "3-Month Review")
+    c6 = sum(1 for r in reviews_due if r.get("review_type") == "6-Month Review")
+    subject = f"Action Required: 3-Month & 6-Month Reviews Due ({len(reviews_due)} Pending) — {today_s}"
+
+    lines = [
+        f"Dear Internal HR & Reporting Team,",
+        "",
+        f"As of {today_s}, the following {len(reviews_due)} employee probation/performance review(s) have fallen due and are pending completion:",
+        f"  - 3-Month Reviews Due: {c3}",
+        f"  - 6-Month Reviews Due: {c6}",
+        "",
+        "Emp ID | Name | Company | Department | Designation | Reporting Manager | DOJ | Review Type | Due Date | Overdue (Days)",
+        "-" * 110,
+    ]
+    rows_html = []
+    for i, r in enumerate(reviews_due, start=1):
+        eid = r.get("raw_emp_id") or r.get("emp_id", "")
+        nm = r.get("emp_name_aadhar", "")
+        comp = r.get("company", "")
+        dept = r.get("department", "")
+        desig = r.get("designation", "")
+        mgr = r.get("reporting_manager", "")
+        doj = r.get("doj", "")
+        rtype = r.get("review_type", "")
+        due_d = r.get("due_date", "")
+        ovd = r.get("days_overdue", 0)
+        lines.append(f"{eid} | {nm} | {comp} | {dept} | {desig} | {mgr} | {doj} | {rtype} | {due_d} | {ovd}")
+        bg = "#F8FAFC" if i % 2 else "#FFFFFF"
+        ovd_clr = "#B91C1C" if int(ovd or 0) > 0 else "#0F766E"
+        rows_html.append(
+            f"<tr style='background:{bg};'>"
+            f"<td>{i}</td><td>{eid}</td><td><b>{nm}</b></td><td>{comp}</td><td>{dept}</td>"
+            f"<td>{desig}</td><td>{mgr}</td><td>{doj}</td><td><b>{rtype}</b></td>"
+            f"<td>{due_d}</td><td style='color:{ovd_clr};font-weight:bold;'>{ovd}d</td></tr>"
+        )
+    lines.extend(["", "Kindly complete the reviews and share the conducted status with HR.", "", "Regards,", "HR Operations"])
+
+    html = (
+        "<html><body style='font-family:Segoe UI,Arial,sans-serif;color:#1E293B;font-size:13px;'>"
+        f"<h3 style='color:#1E3A8A;margin-bottom:6px;'>3-Month &amp; 6-Month Probation Reviews Due ({today_s})</h3>"
+        f"<p>Dear Internal Team,</p>"
+        f"<p>The following <b>{len(reviews_due)}</b> review(s) have fallen due (<b>3-Month:</b> {c3} | <b>6-Month:</b> {c6}). "
+        "Please coordinate with the respective Reporting Managers and update the Conducted status.</p>"
+        "<table border='1' cellspacing='0' cellpadding='6' style='border-collapse:collapse;border-color:#CBD5E1;font-size:12px;'>"
+        "<tr style='background:#1E3A8A;color:#FFFFFF;'>"
+        "<th>Sr</th><th>Emp ID</th><th>Employee Name</th><th>Company</th><th>Department</th>"
+        "<th>Designation</th><th>Reporting Manager</th><th>DOJ</th><th>Review Type</th><th>Due Date</th><th>Overdue</th></tr>"
+        + "".join(rows_html)
+        + "</table>"
+        "<p style='margin-top:12px;'>Regards,<br><b>HR Operations</b></p></body></html>"
+    )
+    return subject, "\n".join(lines), html
+
+
+def build_confirmation_list_email(
+    confirmations_due: list[dict],
+    ref_date: dt_mod.date | None = None,
+) -> tuple[str, str, str]:
+    """Return (subject, plain_body, html_body) for the Current Month Due Confirmation List."""
+    today = ref_date or dt_mod.date.today()
+    mo_lbl = today.strftime("%B %Y")
+    subject = f"Monthly Due Confirmation List — {mo_lbl} ({len(confirmations_due)} Employees)"
+
+    lines = [
+        f"Dear Internal Team,",
+        "",
+        f"Please find below the Due Confirmation List for {mo_lbl} ({len(confirmations_due)} active employees):",
+        "",
+        "Emp ID | Name | Company | Department | Designation | Reporting Manager | DOJ | Confirmation Date | 3M Status | 6M Status",
+        "-" * 115,
+    ]
+    rows_html = []
+    for i, r in enumerate(confirmations_due, start=1):
+        eid = r.get("raw_emp_id") or r.get("emp_id", "")
+        nm = r.get("emp_name_aadhar", "")
+        comp = r.get("company", "")
+        dept = r.get("department", "")
+        desig = r.get("designation", "")
+        mgr = r.get("reporting_manager", "")
+        doj = r.get("doj", "")
+        cdate = r.get("confirmation_date", "")
+        r3 = str(r.get("review_3m_conducted", "") or "Pending").strip() or "Pending"
+        r6 = str(r.get("review_6m_conducted", "") or "Pending").strip() or "Pending"
+        lines.append(f"{eid} | {nm} | {comp} | {dept} | {desig} | {mgr} | {doj} | {cdate} | {r3} | {r6}")
+        bg = "#F8FAFC" if i % 2 else "#FFFFFF"
+        rows_html.append(
+            f"<tr style='background:{bg};'>"
+            f"<td>{i}</td><td>{eid}</td><td><b>{nm}</b></td><td>{comp}</td><td>{dept}</td>"
+            f"<td>{desig}</td><td>{mgr}</td><td>{doj}</td><td><b>{cdate}</b></td>"
+            f"<td>{r3}</td><td>{r6}</td></tr>"
+        )
+    lines.extend(["", "Kindly review and confirm suitability for confirmation.", "", "Regards,", "HR Operations"])
+
+    html = (
+        "<html><body style='font-family:Segoe UI,Arial,sans-serif;color:#1E293B;font-size:13px;'>"
+        f"<h3 style='color:#0F766E;margin-bottom:6px;'>Due Confirmation List — {mo_lbl}</h3>"
+        f"<p>Dear Internal Team,</p>"
+        f"<p>Please find below the list of <b>{len(confirmations_due)}</b> employee(s) due for confirmation in <b>{mo_lbl}</b>:</p>"
+        "<table border='1' cellspacing='0' cellpadding='6' style='border-collapse:collapse;border-color:#CBD5E1;font-size:12px;'>"
+        "<tr style='background:#0F766E;color:#FFFFFF;'>"
+        "<th>Sr</th><th>Emp ID</th><th>Employee Name</th><th>Company</th><th>Department</th>"
+        "<th>Designation</th><th>Reporting Manager</th><th>DOJ</th><th>Confirmation Date</th><th>3M Review</th><th>6M Review</th></tr>"
+        + "".join(rows_html)
+        + "</table>"
+        "<p style='margin-top:12px;'>Regards,<br><b>HR Operations</b></p></body></html>"
+    )
+    return subject, "\n".join(lines), html
+
+
+def send_hr_digest_email(
+    to_emails: str,
+    cc_emails: str,
+    subject: str,
+    plain_body: str,
+    html_body: str,
+    rows_for_excel: list[dict] | None = None,
+    excel_filename: str = "HR_Due_List.xlsx",
+    mode: str = "outlook",
+    smtp_cfg: dict[str, object] | None = None,
+    action_key: str = "",
+    mail_kind: str = "",
+    actioned_by: str = "",
+    db_file: Path | None = None,
+) -> dict[str, object]:
+    """Send a 3M/6M Review or Monthly Confirmation digest email via Outlook or SMTP and log action."""
+    to_list = [x.strip() for x in re.split(r"[;,]", to_emails or "") if x.strip()]
+    if not to_list:
+        raise ValueError("Please enter at least one internal team recipient email (To).")
+    cc_list = [x.strip() for x in re.split(r"[;,]", cc_emails or "") if x.strip()]
+
+    tmp_dir = tempfile.mkdtemp(prefix="hr_mail_")
+    att_path = ""
+    try:
+        if rows_for_excel:
+            att_path = os.path.join(tmp_dir, excel_filename)
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = "Due List"
+            cols = [
+                ("Emp ID", "raw_emp_id"), ("Employee Name", "emp_name_aadhar"),
+                ("Company", "company"), ("Department", "department"),
+                ("Designation", "designation"), ("Reporting Manager", "reporting_manager"),
+                ("Location", "location"), ("DOJ", "doj"),
+                ("Review / Type", "review_type"), ("Due Date", "due_date"),
+                ("Confirmation Date", "confirmation_date"),
+                ("3M Conducted", "review_3m_conducted"), ("6M Conducted", "review_6m_conducted"),
+            ]
+            for ci, (hdr, _) in enumerate(cols, start=1):
+                c = ws.cell(row=1, column=ci, value=hdr)
+                c.font = Font(bold=True, color="FFFFFF")
+                c.fill = PatternFill("solid", fgColor="1E3A8A")
+            for ri, rec in enumerate(rows_for_excel, start=2):
+                for ci, (_, key) in enumerate(cols, start=1):
+                    v = rec.get(key, "")
+                    if key == "raw_emp_id" and not v:
+                        v = rec.get("emp_id", "")
+                    ws.cell(row=ri, column=ci, value=v)
+            for ci in range(1, len(cols) + 1):
+                ws.column_dimensions[get_column_letter(ci)].width = 18
+            wb.save(att_path)
+
+        mode_norm = (mode or "outlook").strip().lower()
+        if mode_norm == "outlook":
+            try:
+                import pythoncom
+                import win32com.client as win32
+            except ImportError as exc:
+                raise RuntimeError("pywin32 is required for Outlook sending. Use SMTP mode or install pywin32.") from exc
+            pythoncom.CoInitialize()
+            try:
+                outlook = win32.Dispatch("Outlook.Application")
+                mail = outlook.CreateItem(0)
+                mail.To = "; ".join(to_list)
+                if cc_list:
+                    mail.CC = "; ".join(cc_list)
+                mail.Subject = subject
+                mail.HTMLBody = html_body
+                if att_path:
+                    mail.Attachments.Add(att_path)
+                mail.Send()
+            finally:
+                pythoncom.CoUninitialize()
+        elif mode_norm == "smtp":
+            cfg = smtp_cfg or {}
+            host = str(cfg.get("host", "")).strip()
+            port = int(cfg.get("port", 587) or 587)
+            user = str(cfg.get("user", "")).strip()
+            password = str(cfg.get("password", ""))
+            from_addr = str(cfg.get("from_email", "")).strip() or user
+            use_tls = bool(cfg.get("use_tls", True))
+            if not host or not from_addr:
+                raise ValueError("SMTP Host and From/User Email are required.")
+            msg = EmailMessage()
+            msg["From"] = from_addr
+            msg["To"] = ", ".join(to_list)
+            if cc_list:
+                msg["Cc"] = ", ".join(cc_list)
+            msg["Subject"] = subject
+            msg.set_content(plain_body)
+            msg.add_alternative(html_body, subtype="html")
+            if att_path:
+                with open(att_path, "rb") as f:
+                    msg.add_attachment(
+                        f.read(),
+                        maintype="application",
+                        subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        filename=os.path.basename(att_path),
+                    )
+            ctx_ssl = ssl.create_default_context()
+            if port == 465 and not use_tls:
+                server = smtplib.SMTP_SSL(host, port, context=ctx_ssl, timeout=20)
+            else:
+                server = smtplib.SMTP(host, port, timeout=20)
+                if use_tls:
+                    server.starttls(context=ctx_ssl)
+            try:
+                if user and password:
+                    server.login(user, password)
+                server.send_message(msg)
+            finally:
+                try:
+                    server.quit()
+                except Exception:
+                    pass
+        else:
+            raise ValueError(f"Unknown mail mode: {mode}")
+
+        now_dt = dt_mod.date.today()
+        log_sent_email(
+            year=now_dt.year,
+            month=now_dt.month,
+            emp_id="INTERNAL_TEAM",
+            emp_name=mail_kind or "HR Digest",
+            to_email=", ".join(to_list),
+            cc_email=", ".join(cc_list),
+            subject=subject,
+            status="sent",
+            db_file=db_file,
+        )
+        if action_key:
+            set_hr_mail_action_state(
+                action_key=action_key,
+                mail_kind=mail_kind or "review_due",
+                status="sent",
+                item_count=len(rows_for_excel or []),
+                recipients=", ".join(to_list),
+                actioned_by=actioned_by,
+                db_file=db_file,
+            )
+        return {"sent": 1, "to": to_list}
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
