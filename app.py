@@ -557,12 +557,14 @@ class AttendanceApp(tk.Tk):
         self._themed_shells.append(kpi_strip)
         self._kpi_vars: dict[str, tk.StringVar] = {
             "active": tk.StringVar(value="0"),
+            "left": tk.StringVar(value="0"),
             "efsr": tk.StringVar(value="0"),
             "devs": tk.StringVar(value="0"),
             "co": tk.StringVar(value="0"),
         }
         kpi_specs = [
             ("active", "Active Employees", "#4F46E5", 4),
+            ("left", "LEFT Employees", "#DC2626", 4),
             ("efsr", "EFSR / Hybrid Staff", "#06B6D4", 0),
             ("devs", "Pending Deviations", "#F59E0B", 6),
             ("co", "Active Comp-OFFs", "#10B981", 7),
@@ -588,8 +590,14 @@ class AttendanceApp(tk.Tk):
             )
             ttl_l.pack(anchor="w")
             self._kpi_widgets.append((card_f, inner_f, val_l, ttl_l))
+            def _on_kpi_click(_e, ti=target_tab, kk=k_key) -> None:
+                self.nb.select(self.nb.tabs()[ti])
+                if kk == "active" and hasattr(self, "_set_mst_status_filter"):
+                    self._set_mst_status_filter("ACTIVE")
+                elif kk == "left" and hasattr(self, "_set_mst_status_filter"):
+                    self._set_mst_status_filter("LEFT")
             for w_clk in (card_f, inner_f, val_l, ttl_l):
-                w_clk.bind("<Button-1>", lambda _e, ti=target_tab: self.nb.select(self.nb.tabs()[ti]))
+                w_clk.bind("<Button-1>", _on_kpi_click)
 
         # Notebook (tab strip hidden; driven by sidebar)
         self.nb = ttk.Notebook(main_area, style="Hidden.TNotebook")
@@ -776,13 +784,20 @@ class AttendanceApp(tk.Tk):
     def _refresh_kpi_cards(self) -> None:
         try:
             mst = merged_master(self.policy)
-            active_cnt = sum(1 for nid in mst if not is_left_id(nid, self.policy) and nid not in self.policy.exclude_ids)
+            db_left = get_db_left_ids()
+            hr_rows = list_hr_master_details(include_left=True)
+            all_ids: set[str] = set(mst.keys()) | set(LEFT_DATA.keys()) | set(self.policy.custom_left_ids.keys()) | {str(r["emp_id"]) for r in hr_rows}
+            hr_left = {str(r["emp_id"]) for r in hr_rows if r.get("is_left")}
+            left_set = set(LEFT_DATA.keys()) | set(self.policy.custom_left_ids.keys()) | db_left | hr_left
+            left_cnt = len(all_ids & left_set)
+            active_cnt = len(all_ids - left_set - set(self.policy.exclude_ids))
             efsr_cnt = sum(
                 1 for nid, rec in mst.items()
-                if not is_left_id(nid, self.policy) and nid not in self.policy.exclude_ids
+                if nid not in left_set and nid not in self.policy.exclude_ids
                 and (rec[4] or "").strip().upper() in ("EFSR", "ESSL+EFSR")
             )
             self._kpi_vars["active"].set(str(active_cnt))
+            self._kpi_vars["left"].set(str(left_cnt))
             self._kpi_vars["efsr"].set(str(efsr_cnt))
         except Exception:
             pass
@@ -3034,6 +3049,9 @@ class AttendanceApp(tk.Tk):
         self.mst_comp_flt = tk.StringVar(value="ALL")
         self.mst_type_flt = tk.StringVar(value="ALL")
         self.mst_scheme_flt = tk.StringVar(value="ALL")
+        self.mst_status_flt = tk.StringVar(value="ALL")
+        self._mst_sort_col: str = ""
+        self._mst_sort_rev: bool = False
 
         top = ttk.Frame(wrap, style="Card.TFrame")
         top.pack(fill="x", pady=(0, 4))
@@ -3048,6 +3066,7 @@ class AttendanceApp(tk.Tk):
             self.mst_comp_flt.set("ALL")
             self.mst_type_flt.set("ALL")
             self.mst_scheme_flt.set("ALL")
+            self.mst_status_flt.set("ALL")
             self._toggle_all_mst(False)
             self._refresh_master_tree()
 
@@ -3070,6 +3089,17 @@ class AttendanceApp(tk.Tk):
                 self._register_company_cb(cb_m, include_all=True, include_none=True)
             elif flt_lbl == "Scheme:":
                 self._mst_scheme_cb = cb_m
+
+        self._mst_st_btns: dict[str, ttk.Button] = {}
+        ttk.Label(flt_row, text="Status:", style="Card.TLabel").pack(side="left", padx=(6, 4))
+        for st_key, st_lbl in (("ALL", "All"), ("ACTIVE", "Active"), ("LEFT", "LEFT")):
+            b_st = ttk.Button(
+                flt_row, text=st_lbl,
+                style="Primary.TButton" if st_key == "ALL" else "Secondary.TButton",
+                command=lambda k=st_key: self._set_mst_status_filter(k),
+            )
+            b_st.pack(side="left", padx=(0, 4))
+            self._mst_st_btns[st_key] = b_st
 
         bulk_frm = ttk.Frame(wrap, style="Card.TFrame")
         bulk_frm.pack(side="bottom", fill="x", pady=(8, 0))
@@ -3160,7 +3190,7 @@ class AttendanceApp(tk.Tk):
             ("exit_dt", "Exit Date", 88, "center", False),
             ("status", "Status", 105, "w", False),
         ):
-            self.mst_tree.heading(col, text=title)
+            self.mst_tree.heading(col, text=title, command=(lambda c=col: self._sort_mst_by_col(c)) if col != "sel" else None)
             self.mst_tree.column(col, width=w, minwidth=w, anchor=anc, stretch=stc)
 
         self.mst_tree.tag_configure("odd", background="#F8FAFC")
@@ -3708,6 +3738,20 @@ class AttendanceApp(tk.Tk):
             self.after_cancel(self._mst_search_after)
         self._mst_search_after = self.after(120, self._refresh_master_tree)
 
+    def _set_mst_status_filter(self, mode: str) -> None:
+        self.mst_status_flt.set(mode)
+        for k, btn in getattr(self, "_mst_st_btns", {}).items():
+            btn.configure(style="Primary.TButton" if k == mode else "Secondary.TButton")
+        self._refresh_master_tree()
+
+    def _sort_mst_by_col(self, col: str) -> None:
+        if self._mst_sort_col == col:
+            self._mst_sort_rev = not self._mst_sort_rev
+        else:
+            self._mst_sort_col = col
+            self._mst_sort_rev = False
+        self._refresh_master_tree()
+
     def _refresh_master_tree(self) -> None:
         self._mst_search_after = None
         for item in self.mst_tree.get_children():
@@ -3767,12 +3811,29 @@ class AttendanceApp(tk.Tk):
         c_flt = self.mst_comp_flt.get().strip().upper() if hasattr(self, "mst_comp_flt") else "ALL"
         t_flt = self.mst_type_flt.get().strip().upper() if hasattr(self, "mst_type_flt") else "ALL"
         s_flt = self.mst_scheme_flt.get().strip().upper() if hasattr(self, "mst_scheme_flt") else "ALL"
+        st_flt = self.mst_status_flt.get().strip().upper() if hasattr(self, "mst_status_flt") else "ALL"
+        cnt_all = 0
+        cnt_act = 0
+        cnt_left = 0
+        prepared_rows: list[tuple[tuple, tuple]] = []
         for eid, name, dept, comp, typ, reg, scheme, base_loc, co_app, st, essl_nm in rows:
             if c_flt != "ALL" and (comp.strip().upper() or "NONE") != c_flt:
                 continue
             if t_flt != "ALL" and typ.strip().upper() != t_flt:
                 continue
             if s_flt != "ALL" and scheme.strip().upper() != s_flt:
+                continue
+            is_left_row = ("LEFT" in st) or bool(hr_map.get(norm_id(eid), {}).get("is_left"))
+            if is_left_row and "LEFT" not in st:
+                st = "LEFT (DB)"
+            cnt_all += 1
+            if is_left_row:
+                cnt_left += 1
+            else:
+                cnt_act += 1
+            if st_flt == "ACTIVE" and is_left_row:
+                continue
+            if st_flt == "LEFT" and not is_left_row:
                 continue
             nid_row = norm_id(eid)
             hr = hr_map.get(nid_row, {})
@@ -3802,20 +3863,34 @@ class AttendanceApp(tk.Tk):
                 f"{desig} {mgr} {doj} {loc_hr} {mob} {hr.get('aadhar_no', '')} {hr.get('pan_no', '')} {uan} {ifsc}"
             ).lower()
             if all(w in hay for w in term):
-                tags = ["odd" if row_idx % 2 else "even"]
-                if "LEFT" in st:
-                    tags.append("left_row")
                 chk = CHECK_ON if nid_row in self.mst_checked_ids else CHECK_OFF
-                self.mst_tree.insert(
-                    "", "end",
-                    values=(
-                        chk, eid, name, dept, comp, typ, reg, scheme, base_loc, co_app, em,
-                        desig, mgr, doj, loc_hr, mob, aad, pan, uan, bac, ifsc,
-                        r3m, r6m, conf_dt, orig_doc, exit_dt, st,
-                    ),
-                    tags=tuple(tags),
+                vals_t = (
+                    chk, eid, name, dept, comp, typ, reg, scheme, base_loc, co_app, em,
+                    desig, mgr, doj, loc_hr, mob, aad, pan, uan, bac, ifsc,
+                    r3m, r6m, conf_dt, orig_doc, exit_dt, st,
                 )
-                row_idx += 1
+                prepared_rows.append((vals_t, ("left_row",) if is_left_row else ()))
+
+        if getattr(self, "_mst_sort_col", ""):
+            cols_list = list(self.mst_tree["columns"])
+            if self._mst_sort_col in cols_list:
+                c_idx = cols_list.index(self._mst_sort_col)
+                def _sort_k(item):
+                    v = str(item[0][c_idx] or "")
+                    if self._mst_sort_col == "id":
+                        return (0, int(v)) if v.isdigit() else (1, v.lower())
+                    return (0, v.lower())
+                prepared_rows.sort(key=_sort_k, reverse=self._mst_sort_rev)
+
+        for vals_t, extra_tags in prepared_rows:
+            tags = ("odd" if row_idx % 2 else "even",) + extra_tags
+            self.mst_tree.insert("", "end", values=vals_t, tags=tags)
+            row_idx += 1
+
+        if hasattr(self, "_mst_st_btns"):
+            self._mst_st_btns["ALL"].configure(text=f"All ({cnt_all})")
+            self._mst_st_btns["ACTIVE"].configure(text=f"Active ({cnt_act})")
+            self._mst_st_btns["LEFT"].configure(text=f"LEFT ({cnt_left})")
         self._update_mst_sel_label()
         self._autofit_tree_columns(self.mst_tree)
 
