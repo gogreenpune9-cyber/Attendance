@@ -4436,7 +4436,8 @@ def export_employee_statement(
         sheets = [_get_attendance_sheet(wb)]
 
     found = None
-    for ws, fdc, col_sum in sheets:
+    for ws, _, col_sum in sheets:
+        fdc = _first_day_col(ws)
         mo, yr = _sheet_month_year(ws)
         days_in_mo = calendar.monthrange(yr, mo)[1]
         for r in range(4, ws.max_row + 1):
@@ -4690,7 +4691,8 @@ def read_register_records_for_review(
     rows: list[dict[str, object]] = []
     sheet_names: list[str] = []
     mo_out, yr_out = 0, 0
-    for ws, fdc, col_sum in sheets:
+    for ws, _, col_sum in sheets:
+        fdc = _first_day_col(ws)
         mo, yr = _sheet_month_year(ws)
         if not mo_out:
             mo_out, yr_out = mo, yr
