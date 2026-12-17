@@ -3160,7 +3160,8 @@ class AttendanceApp(tk.Tk):
         dlg = tk.Toplevel(self)
         dlg.title("Add New Employee")
         dlg.configure(bg=BG_CARD)
-        self._setup_modal_dialog(dlg)
+        self._setup_modal_dialog(dlg, width=680, height=580)
+        uname = str((self.current_user or {}).get("username", "") or "")
 
         v_id = tk.StringVar()
         v_mis = tk.StringVar()
@@ -3170,14 +3171,19 @@ class AttendanceApp(tk.Tk):
         v_scheme = tk.StringVar()
         v_base_loc = tk.StringVar()
         v_email = tk.StringVar()
-        v_comp = tk.StringVar(value="KIAM")
+        v_comp = tk.StringVar(value=(get_company_codes() or ["KIAM"])[0])
         v_type = tk.StringVar(value="ESSL")
         v_co_app = tk.BooleanVar(value=False)
         sheet_path = self.mst_sheet_var.get().strip()
         v_add_sheet = tk.BooleanVar(value=bool(sheet_path))
 
-        frm = ttk.Frame(dlg, style="Card.TFrame", padding=16)
-        frm.pack(fill="both", expand=True)
+        outer = ttk.Frame(dlg, style="Card.TFrame", padding=10)
+        outer.pack(fill="both", expand=True)
+        nb = ttk.Notebook(outer)
+        nb.pack(fill="both", expand=True)
+
+        frm = ttk.Frame(nb, style="Card.TFrame", padding=12)
+        nb.add(frm, text="1. Attendance & Master")
         frm.columnconfigure(1, weight=1)
 
         fields = [
@@ -3190,24 +3196,24 @@ class AttendanceApp(tk.Tk):
             ("E-mail (optional):", v_email),
         ]
         for idx, (lbl, var) in enumerate(fields):
-            ttk.Label(frm, text=lbl, style="Card.TLabel").grid(row=idx, column=0, sticky="w", pady=4)
-            ttk.Entry(frm, textvariable=var).grid(row=idx, column=1, sticky="ew", padx=8, pady=4)
+            ttk.Label(frm, text=lbl, style="Card.TLabel").grid(row=idx, column=0, sticky="w", pady=3)
+            ttk.Entry(frm, textvariable=var).grid(row=idx, column=1, sticky="ew", padx=8, pady=3)
 
-        ttk.Label(frm, text="Scheme:", style="Card.TLabel").grid(row=7, column=0, sticky="w", pady=4)
+        ttk.Label(frm, text="Scheme:", style="Card.TLabel").grid(row=7, column=0, sticky="w", pady=3)
         ttk.Combobox(frm, textvariable=v_scheme, values=[""] + ACTIVE_SCHEMES).grid(
-            row=7, column=1, sticky="w", padx=8, pady=4
+            row=7, column=1, sticky="ew", padx=8, pady=3
         )
-        ttk.Label(frm, text="Company:", style="Card.TLabel").grid(row=8, column=0, sticky="w", pady=4)
+        ttk.Label(frm, text="Company:", style="Card.TLabel").grid(row=8, column=0, sticky="w", pady=3)
         ttk.Combobox(frm, textvariable=v_comp, values=get_company_codes(include_none=True), state="readonly").grid(
-            row=8, column=1, sticky="w", padx=8, pady=4
+            row=8, column=1, sticky="ew", padx=8, pady=3
         )
-        ttk.Label(frm, text="Type:", style="Card.TLabel").grid(row=9, column=0, sticky="w", pady=4)
+        ttk.Label(frm, text="Type:", style="Card.TLabel").grid(row=9, column=0, sticky="w", pady=3)
         ttk.Combobox(frm, textvariable=v_type, values=["ESSL", "EFSR", "ESSL+EFSR"], state="readonly").grid(
-            row=9, column=1, sticky="w", padx=8, pady=4
+            row=9, column=1, sticky="ew", padx=8, pady=3
         )
         ttk.Checkbutton(
             frm, text="CO Applicable", variable=v_co_app, style="Card.TCheckbutton",
-        ).grid(row=10, column=0, columnspan=2, sticky="w", pady=4)
+        ).grid(row=10, column=0, columnspan=2, sticky="w", pady=3)
 
         chk = ttk.Checkbutton(
             frm,
@@ -3216,7 +3222,56 @@ class AttendanceApp(tk.Tk):
             style="Card.TCheckbutton",
             state="normal" if sheet_path else "disabled",
         )
-        chk.grid(row=11, column=0, columnspan=2, sticky="w", pady=(8, 6))
+        chk.grid(row=11, column=0, columnspan=2, sticky="w", pady=(6, 4))
+
+        hr_vars: dict[str, tk.StringVar] = {}
+        def _build_add_hr_grid(parent_tab: ttk.Frame, spec: list[tuple[str, str]]) -> None:
+            parent_tab.columnconfigure(1, weight=1)
+            parent_tab.columnconfigure(3, weight=1)
+            for idx_f, (fld_k, lbl_txt) in enumerate(spec):
+                r_i, c_i = divmod(idx_f, 2)
+                sv = tk.StringVar()
+                hr_vars[fld_k] = sv
+                ttk.Label(parent_tab, text=lbl_txt, style="Card.TLabel").grid(row=r_i, column=c_i * 2, sticky="w", pady=3, padx=(4, 4))
+                ttk.Entry(parent_tab, textvariable=sv).grid(row=r_i, column=c_i * 2 + 1, sticky="ew", pady=3, padx=(0, 8))
+
+        t2 = ttk.Frame(nb, style="Card.TFrame", padding=12)
+        nb.add(t2, text="2. HR Job & Contact")
+        _build_add_hr_grid(t2, [
+            ("designation", "Designation:"), ("reporting_manager", "Reporting Manager:"),
+            ("location", "Location (HR):"), ("doj", "DOJ (YYYY-MM-DD):"),
+            ("dob", "DOB (YYYY-MM-DD):"), ("gender", "Gender:"),
+            ("marital_status", "Marital Status:"), ("blood_group", "Blood Group:"),
+            ("father_husband_name", "Father/Husband:"), ("commitment", "Commitment:"),
+            ("salary_type", "Salary Type:"), ("gmc_gpa", "GMC/GPA:"),
+            ("mobile_personal", "Mobile (Personal):"), ("mobile_official", "Mobile (Official):"),
+            ("email_personal", "E-mail (Personal):"), ("email_official", "E-mail (Official):"),
+            ("emergency_contact_name", "Emergency Name:"), ("emergency_contact_relation", "Emergency Relation:"),
+            ("emergency_contact_number", "Emergency No.:"), ("family_details", "Family Details:"),
+        ])
+
+        t3 = ttk.Frame(nb, style="Card.TFrame", padding=12)
+        nb.add(t3, text="3. KYC, Bank & Address")
+        _build_add_hr_grid(t3, [
+            ("aadhar_no", "Aadhar (12 Digits):"), ("pan_no", "PAN (10 Chars):"),
+            ("pf_applicable", "PF Applicable:"), ("esic_applicable", "ESIC Applicable:"),
+            ("uan_no", "UAN No:"), ("esic_no", "ESIC No:"),
+            ("mlwf_lin_no", "MLWF LIN No:"), ("bank_name", "Bank Name:"),
+            ("branch", "Branch:"), ("account_no", "Account No.:"),
+            ("ifsc_code", "IFSC Code:"), ("new_bank_ac", "New Bank A/C (Mar 26):"),
+            ("new_ifsc", "New IFSC (Mar 26):"), ("permanent_address", "Permanent Address:"),
+            ("present_address", "Present Address:"), ("comm_address", "Comm. Address:"),
+        ])
+
+        t4 = ttk.Frame(nb, style="Card.TFrame", padding=12)
+        nb.add(t4, text="4. Reviews, Docs & Exit")
+        _build_add_hr_grid(t4, [
+            ("review_3m_date", "3 Months Review:"), ("review_3m_conducted", "3M Conducted:"),
+            ("review_6m_date", "6 Months Review:"), ("review_6m_conducted", "6M Conducted:"),
+            ("confirmation_date", "Confirmation Date:"), ("highest_qualification", "Qualification:"),
+            ("educational_docs", "Educational Docs:"), ("original_doc_submitted", "Original Doc / Return:"),
+            ("file_allocation", "File Allocation:"), ("old_emp_id", "Old Emp ID:"),
+        ])
 
         def on_save() -> None:
             eid = v_id.get().strip()
@@ -3238,13 +3293,47 @@ class AttendanceApp(tk.Tk):
                     co_applicable="Yes" if v_co_app.get() else "No",
                     scheme=v_scheme.get(),
                 )
-                em = v_email.get().strip()
+                invalidate_master_cache()
+                nid = norm_id(eid)
+                em = v_email.get().strip() or hr_vars["email_official"].get().strip() or hr_vars["email_personal"].get().strip()
                 if em:
-                    self.policy.emp_emails[norm_id(eid)] = em
+                    self.policy.emp_emails[nid] = em
+
+                hr_rec: dict[str, object] = {
+                    "emp_id": nid,
+                    "raw_emp_id": eid,
+                    "company": (v_comp.get() or "").strip().upper(),
+                    "is_left": 0,
+                    "emp_name_aadhar": mis,
+                    "department": v_dept.get().strip(),
+                    "region": v_region.get().strip(),
+                    "scheme_other_status": v_scheme.get().strip(),
+                }
+                for fk, sv in hr_vars.items():
+                    hr_rec[fk] = sv.get().strip()
+                if em and not hr_rec.get("email_official"):
+                    hr_rec["email_official"] = em
+                doj_s = str(hr_rec.get("doj") or "").strip()
+                if doj_s:
+                    try:
+                        from attendance_engine import _add_months_date
+                        doj_dt = dt_mod.date.fromisoformat(doj_s)
+                        if not hr_rec.get("review_3m_date"):
+                            hr_rec["review_3m_date"] = _add_months_date(doj_dt, 3).isoformat()
+                        if not hr_rec.get("review_6m_date"):
+                            hr_rec["review_6m_date"] = _add_months_date(doj_dt, 6).isoformat()
+                        if not hr_rec.get("confirmation_date"):
+                            hr_rec["confirmation_date"] = (_add_months_date(doj_dt, 6) - dt_mod.timedelta(days=1)).isoformat()
+                    except ValueError:
+                        pass
+                upsert_hr_master_details([hr_rec], updated_by=uname)
+
                 save_config(self.policy)
+                sync_master_to_db(self.policy)
                 self._refresh_master_tree()
-                self.stats_lbl.configure(text=self._stats_text())
-                msg = f"Saved {res['emp_id']} - {res['name']} to Master."
+                self._refresh_kpi_cards()
+                self._audit("ADD_EMPLOYEE", "master_employees", target_record=eid, details=f"Name={mis}, Company={v_comp.get()}")
+                msg = f"Saved {res['emp_id']} - {res['name']} to Master & HR Details."
                 if res["new_row"]:
                     msg += f"\nAdded at row {res['new_row']} on sheet."
                 messagebox.showinfo("Employee Added", msg, parent=dlg)
@@ -3253,10 +3342,10 @@ class AttendanceApp(tk.Tk):
                 self._log(f"ERROR: {exc}")
                 messagebox.showerror("Error", str(exc), parent=dlg)
 
-        btns = ttk.Frame(frm, style="Card.TFrame")
-        btns.grid(row=12, column=0, columnspan=2, pady=(14, 4))
-        ttk.Button(btns, text="Add Employee", style="Primary.TButton", command=on_save).pack(side="left", padx=6)
-        ttk.Button(btns, text="Cancel", style="Secondary.TButton", command=dlg.destroy).pack(side="left", padx=6)
+        btns = ttk.Frame(outer, style="Card.TFrame")
+        btns.pack(fill="x", pady=(8, 0))
+        ttk.Button(btns, text="Cancel", style="Secondary.TButton", command=dlg.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(btns, text="Add Employee", style="Primary.TButton", command=on_save).pack(side="right")
 
         dlg.update_idletasks()
         w = max(480, dlg.winfo_reqwidth() + 20)
