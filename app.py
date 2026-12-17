@@ -33,6 +33,7 @@ from attendance_db import (
     delete_company,
     delete_comp_offs,
     delete_deviations,
+    delete_hr_employee_document,
     delete_hr_review_form,
     export_db_bundle,
     extract_app_release_exe,
@@ -42,11 +43,13 @@ from attendance_db import (
     get_db_left_ids,
     get_due_reviews_and_confirmations,
     get_final_attendance_snapshot_meta,
+    get_hr_employee_document_blob,
     get_hr_mail_action_state,
     get_hr_master_detail,
     get_hr_review_form_blob,
     get_hr_review_form_counts,
     get_latest_app_release_meta,
+    HR_DOCUMENT_TYPES,
     has_admin_user,
     has_app_users,
     import_db_bundle,
@@ -57,6 +60,7 @@ from attendance_db import (
     list_comp_offs,
     list_deviations,
     list_employee_transfers,
+    list_hr_employee_documents,
     list_hr_master_details,
     list_hr_review_forms,
     list_locked_months,
@@ -74,6 +78,7 @@ from attendance_db import (
     record_employee_transfer,
     remove_skipped_generation_employees,
     reset_app_user_password,
+    save_hr_employee_document,
     save_hr_review_form,
     set_app_user_active,
     set_db_dir_setting,
@@ -599,6 +604,7 @@ class AttendanceApp(tk.Tk):
         self._build_comp_off_tab()
         self._build_final_attendance_tab()
         self._build_companies_tab()
+        self._build_employee_documents_tab()
 
         nav_meta = [
             ("\u26A1  1. Generate", "1. Generate", "Create new monthly attendance register from Form J / EFSR"),
@@ -611,10 +617,11 @@ class AttendanceApp(tk.Tk):
             ("\U0001F381  8. Comp-OFF Register", "8. Comp-OFF Register", "Track 90-day Comp-OFF grants, dashboard & auto-utilisation"),
             ("\U0001F4CB  9. Final Attendance", "9. Final Attendance", "Review DB final attendance, upload final sheet, download & lock month"),
             ("\U0001F3E2  10. Companies", "10. Companies", "Create companies, assign NONE in Master & partial-search add to DB"),
+            ("\U0001F4C1  11. Employee Documents", "11. Employee Documents", "Store & download Offer, Appointment, Confirmation, Experience & Relieving Letters"),
         ]
         self._nav_buttons: list[tuple[tk.Button, str, str]] = []
         tab_ids = self.nb.tabs()
-        tab_perm_keys = ["generate", "update", "rules", "leave", "employees", "mail", "deviations", "comp_off", "final_att", "companies"]
+        tab_perm_keys = ["generate", "update", "rules", "leave", "employees", "mail", "deviations", "comp_off", "final_att", "companies", "employees"]
 
         def _select_tab(idx: int) -> None:
             if 0 <= idx < len(tab_ids):
@@ -7050,6 +7057,61 @@ class AttendanceApp(tk.Tk):
             ("validation_flags", "Validation Flags:", False), ("source_sheet", "HR Sheet:", False),
         ])
 
+        t5_docs = ttk.Frame(nb, style="Card.TFrame", padding=10)
+        nb.add(t5_docs, text="5. Documents")
+        d_cols = ("did", "dtype", "ddate", "fname", "fsize", "by", "rem")
+        d_tf = ttk.Frame(t5_docs, style="Card.TFrame")
+        d_tf.pack(fill="both", expand=True)
+        d_tf.rowconfigure(0, weight=1)
+        d_tf.columnconfigure(0, weight=1)
+        d_tree = ttk.Treeview(d_tf, columns=d_cols, show="headings", style="Modern.Treeview", height=8)
+        for c, h, w in (
+            ("did", "ID", 42), ("dtype", "Document Type", 160), ("ddate", "Date", 88),
+            ("fname", "File Name", 170), ("fsize", "Size", 65), ("by", "By", 75), ("rem", "Remarks", 130),
+        ):
+            d_tree.heading(c, text=h)
+            d_tree.column(c, width=w, minwidth=w, anchor="w")
+        sb_dy = ttk.Scrollbar(d_tf, orient="vertical", command=d_tree.yview)
+        sb_dx = ttk.Scrollbar(d_tf, orient="horizontal", command=d_tree.xview)
+        d_tree.configure(yscrollcommand=sb_dy.set, xscrollcommand=sb_dx.set)
+        d_tree.grid(row=0, column=0, sticky="nsew")
+        sb_dy.grid(row=0, column=1, sticky="ns")
+        sb_dx.grid(row=1, column=0, sticky="ew")
+
+        def _reload_emp_docs_dlg() -> None:
+            for iid in d_tree.get_children():
+                d_tree.delete(iid)
+            for dr in list_hr_employee_documents(emp_id=nid):
+                kb = max(1, int(dr.get("file_size") or 0) // 1024)
+                d_tree.insert("", "end", iid=f"doc_{dr['id']}", values=(
+                    dr["id"], dr.get("doc_type", ""), fmt_dmy(dr.get("doc_date", "")),
+                    dr.get("file_name", ""), f"{kb} KB", dr.get("uploaded_by", ""), dr.get("remarks", ""),
+                ))
+            self._autofit_tree_columns(d_tree)
+
+        d_tree.bind("<Double-1>", lambda _e: self._download_emp_doc_by_id(
+            int(d_tree.selection()[0].split("_")[1]), parent=dlg,
+        ) if d_tree.selection() else None)
+        d_bf = ttk.Frame(t5_docs, style="Card.TFrame")
+        d_bf.pack(fill="x", pady=(8, 0))
+        ttk.Button(
+            d_bf, text="+ Upload Document...", style="Primary.TButton",
+            command=lambda: self._open_upload_emp_doc_dialog(preset_emp_id=nid, on_saved=_reload_emp_docs_dlg, parent=dlg),
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            d_bf, text="Download / Open...", style="Secondary.TButton",
+            command=lambda: self._download_emp_doc_by_id(int(d_tree.selection()[0].split("_")[1]), parent=dlg) if d_tree.selection() else None,
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            d_bf, text="Download All (.zip)...", style="Secondary.TButton",
+            command=lambda: self._download_emp_docs_zip(nid, parent=dlg),
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            d_bf, text="Delete", style="Danger.TButton",
+            command=lambda: (self._delete_emp_doc_by_id(int(d_tree.selection()[0].split("_")[1]), parent=dlg), _reload_emp_docs_dlg()) if d_tree.selection() else None,
+        ).pack(side="left")
+        _reload_emp_docs_dlg()
+
         def _save() -> None:
             comp_val = (v_cp.get() or "").strip().upper() or "NONE"
             nm_val = v_nm.get().strip() or cur_raw
@@ -8790,6 +8852,233 @@ class AttendanceApp(tk.Tk):
         bf.pack(fill="x", pady=(8, 0))
         ttk.Button(bf, text="Close", style="Secondary.TButton", command=dlg.destroy).pack(side="right", padx=(6, 0))
         ttk.Button(bf, text="Apply Transfer & Save History", style="Primary.TButton", command=_apply_transfer).pack(side="right")
+
+    # ── Tab 11: Employee Documents (Offer, Appointment, Confirmation, Experience & Relieving Letters) ──
+    def _build_employee_documents_tab(self) -> None:
+        tab = ttk.Frame(self.nb, style="Card.TFrame")
+        self.nb.add(tab, text="11. Employee Documents")
+
+        wrap = ttk.Frame(tab, style="Card.TFrame", padding=14)
+        wrap.pack(fill="both", expand=True)
+
+        self.emp_doc_search_var = tk.StringVar()
+        self.emp_doc_comp_var = tk.StringVar(value="ALL")
+        self.emp_doc_type_var = tk.StringVar(value="ALL")
+
+        top = ttk.Frame(wrap, style="Card.TFrame")
+        top.pack(fill="x", pady=(0, 8))
+        ttk.Label(top, text="Search (ID / Name / File):", style="Card.TLabel").pack(side="left")
+        ttk.Entry(top, textvariable=self.emp_doc_search_var, width=24).pack(side="left", padx=(6, 10))
+        self.emp_doc_search_var.trace_add("write", lambda *_: self._refresh_emp_docs_tree())
+
+        ttk.Label(top, text="Company:", style="Card.TLabel").pack(side="left")
+        cb_dc = ttk.Combobox(top, textvariable=self.emp_doc_comp_var, values=get_company_codes(include_all=True, include_none=True), state="readonly", width=9)
+        cb_dc.pack(side="left", padx=(4, 10))
+        cb_dc.bind("<<ComboboxSelected>>", lambda _e: self._refresh_emp_docs_tree())
+        self._register_company_cb(cb_dc, include_all=True, include_none=True)
+
+        ttk.Label(top, text="Document Type:", style="Card.TLabel").pack(side="left")
+        cb_dt = ttk.Combobox(top, textvariable=self.emp_doc_type_var, values=["ALL"] + HR_DOCUMENT_TYPES, state="readonly", width=26)
+        cb_dt.pack(side="left", padx=(4, 10))
+        cb_dt.bind("<<ComboboxSelected>>", lambda _e: self._refresh_emp_docs_tree())
+
+        def _clear_doc_flt() -> None:
+            self.emp_doc_search_var.set("")
+            self.emp_doc_comp_var.set("ALL")
+            self.emp_doc_type_var.set("ALL")
+            self._refresh_emp_docs_tree()
+
+        ttk.Button(top, text="Clear", style="Secondary.TButton", command=_clear_doc_flt).pack(side="left", padx=(0, 6))
+        ttk.Button(top, text="+ Upload Document...", style="Primary.TButton", command=self._open_upload_emp_doc_dialog).pack(side="right")
+
+        tf = ttk.Frame(wrap, style="Card.TFrame")
+        tf.pack(fill="both", expand=True, pady=4)
+        tf.rowconfigure(0, weight=1)
+        tf.columnconfigure(0, weight=1)
+
+        cols = ("id", "emp_id", "emp_name", "company", "dept", "doc_type", "doc_date", "file_name", "size", "by", "at", "remarks")
+        self.emp_docs_tree = ttk.Treeview(tf, columns=cols, show="headings", selectmode="browse", style="Modern.Treeview")
+        for c, h, w in (
+            ("id", "ID", 46), ("emp_id", "Emp ID", 72), ("emp_name", "Employee Name", 170),
+            ("company", "Company", 72), ("dept", "Department", 110), ("doc_type", "Document Type", 185),
+            ("doc_date", "Doc Date", 92), ("file_name", "File Name", 190), ("size", "Size", 70),
+            ("by", "Uploaded By", 90), ("at", "Uploaded At", 130), ("remarks", "Remarks", 160),
+        ):
+            self.emp_docs_tree.heading(c, text=h)
+            self.emp_docs_tree.column(c, width=w, minwidth=w, anchor="center" if c in ("id", "emp_id", "company", "doc_date", "size") else "w")
+        sb_y = ttk.Scrollbar(tf, orient="vertical", command=self.emp_docs_tree.yview)
+        sb_x = ttk.Scrollbar(tf, orient="horizontal", command=self.emp_docs_tree.xview)
+        self.emp_docs_tree.configure(yscrollcommand=sb_y.set, xscrollcommand=sb_x.set)
+        self.emp_docs_tree.grid(row=0, column=0, sticky="nsew")
+        sb_y.grid(row=0, column=1, sticky="ns")
+        sb_x.grid(row=1, column=0, sticky="ew")
+        self.emp_docs_tree.bind("<Double-1>", lambda _e: self._download_selected_emp_doc())
+
+        bot = ttk.Frame(wrap, style="Card.TFrame")
+        bot.pack(fill="x", pady=(8, 0))
+        ttk.Button(bot, text="Download / Open Selected...", style="Primary.TButton", command=self._download_selected_emp_doc).pack(side="left", padx=(0, 6))
+        ttk.Button(bot, text="Download All for Employee (.zip)...", style="Secondary.TButton", command=self._download_selected_emp_zip).pack(side="left", padx=(0, 6))
+        ttk.Button(bot, text="Delete Selected", style="Danger.TButton", command=self._delete_selected_emp_doc).pack(side="left", padx=(0, 6))
+        ttk.Button(bot, text="Refresh", style="Secondary.TButton", command=self._refresh_emp_docs_tree).pack(side="right")
+
+        self._refresh_emp_docs_tree()
+
+    def _refresh_emp_docs_tree(self) -> None:
+        if not hasattr(self, "emp_docs_tree"):
+            return
+        for iid in self.emp_docs_tree.get_children():
+            self.emp_docs_tree.delete(iid)
+        rows = list_hr_employee_documents(
+            search=self.emp_doc_search_var.get().strip(),
+            doc_type=self.emp_doc_type_var.get().strip(),
+            company=self.emp_doc_comp_var.get().strip(),
+        )
+        for r in rows:
+            kb = max(1, int(r.get("file_size") or 0) // 1024)
+            self.emp_docs_tree.insert("", "end", iid=f"ed_{r['id']}", values=(
+                r["id"], r["emp_id"], r.get("emp_name", ""), r.get("company", ""), r.get("department", ""),
+                r.get("doc_type", ""), fmt_dmy(r.get("doc_date", "")), r.get("file_name", ""),
+                f"{kb} KB", r.get("uploaded_by", ""), str(r.get("uploaded_at", ""))[:16], r.get("remarks", ""),
+            ))
+        self._autofit_tree_columns(self.emp_docs_tree)
+
+    def _open_upload_emp_doc_dialog(self, preset_emp_id: str = "", on_saved=None, parent=None) -> None:
+        dlg = tk.Toplevel(parent or self)
+        dlg.title("Upload Employee Document")
+        self._setup_modal_dialog(dlg, width=500, height=310)
+        frm = ttk.Frame(dlg, style="Card.TFrame", padding=14)
+        frm.pack(fill="both", expand=True)
+        frm.columnconfigure(1, weight=1)
+
+        uname = str((self.current_user or {}).get("username", "") or "")
+        mst = merged_master(self.policy)
+        emp_choices = sorted(f"{rec[3]} - {rec[0] or rec[2]}" for rec in mst.values())
+
+        v_emp = tk.StringVar(value=preset_emp_id)
+        v_type = tk.StringVar(value=HR_DOCUMENT_TYPES[0])
+        v_date = tk.StringVar(value=dt_mod.date.today().strftime("%d-%b-%Y"))
+        v_file = tk.StringVar()
+        v_rem = tk.StringVar()
+
+        ttk.Label(frm, text="Employee (ID or ID - Name) *:", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=4)
+        cb_emp = ttk.Combobox(frm, textvariable=v_emp, values=emp_choices)
+        cb_emp.grid(row=0, column=1, sticky="ew", padx=8, pady=4)
+        if preset_emp_id:
+            cb_emp.configure(state="readonly")
+
+        ttk.Label(frm, text="Document Type *:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Combobox(frm, textvariable=v_type, values=HR_DOCUMENT_TYPES, state="readonly").grid(row=1, column=1, sticky="ew", padx=8, pady=4)
+
+        ttk.Label(frm, text="Document Date (DD-MMM-YYYY):", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=v_date).grid(row=2, column=1, sticky="ew", padx=8, pady=4)
+
+        ttk.Label(frm, text="File *:", style="Card.TLabel").grid(row=3, column=0, sticky="w", pady=4)
+        frow = ttk.Frame(frm, style="Card.TFrame")
+        frow.grid(row=3, column=1, sticky="ew", padx=8, pady=4)
+        ttk.Entry(frow, textvariable=v_file).pack(side="left", fill="x", expand=True)
+        ttk.Button(
+            frow, text="Browse...", style="Secondary.TButton",
+            command=lambda: v_file.set(filedialog.askopenfilename(
+                parent=dlg, title="Select Employee Document",
+                filetypes=[("Documents & Images", "*.pdf;*.docx;*.doc;*.xlsx;*.xls;*.png;*.jpg;*.jpeg"), ("All files", "*.*")],
+            ) or v_file.get()),
+        ).pack(side="left", padx=(6, 0))
+
+        ttk.Label(frm, text="Remarks:", style="Card.TLabel").grid(row=4, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=v_rem).grid(row=4, column=1, sticky="ew", padx=8, pady=4)
+
+        def _save() -> None:
+            raw_emp = v_emp.get().split(" - ", 1)[0].strip()
+            eid = norm_id(raw_emp) or raw_emp
+            fp = v_file.get().strip()
+            if not eid or not fp:
+                messagebox.showwarning("Required", "Employee ID and File are required.", parent=dlg)
+                return
+            try:
+                res = save_hr_employee_document(
+                    emp_id=eid, doc_type=v_type.get(), file_path=fp,
+                    doc_date=parse_dmy_to_iso(v_date.get().strip()),
+                    remarks=v_rem.get().strip(), uploaded_by=uname,
+                )
+                self._audit("UPLOAD_EMP_DOC", "hr_employee_documents", res["file_name"], f"emp={eid}, type={v_type.get()}")
+                dlg.destroy()
+                self._refresh_emp_docs_tree()
+                if callable(on_saved):
+                    on_saved()
+                messagebox.showinfo("Saved", f"Stored '{res['file_name']}' for Emp {eid}.", parent=parent or self)
+            except Exception as exc:
+                messagebox.showerror("Upload Error", self._friendly_error(exc), parent=dlg)
+
+        bf = ttk.Frame(frm, style="Card.TFrame")
+        bf.grid(row=5, column=0, columnspan=2, sticky="e", pady=(12, 0))
+        ttk.Button(bf, text="Cancel", style="Secondary.TButton", command=dlg.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(bf, text="Save Document to DB", style="Primary.TButton", command=_save).pack(side="right")
+
+    def _download_emp_doc_by_id(self, doc_id: int, parent=None) -> None:
+        row = get_hr_employee_document_blob(doc_id)
+        if not row:
+            messagebox.showerror("Not Found", "Document not found in database.", parent=parent or self)
+            return
+        out_p = filedialog.asksaveasfilename(
+            parent=parent or self, title="Download Employee Document",
+            initialfile=str(row["file_name"]),
+        )
+        if not out_p:
+            return
+        Path(out_p).write_bytes(bytes(row["file_blob"]))
+        if messagebox.askyesno("Downloaded", f"Saved to:\n{out_p}\n\nOpen file now?", parent=parent or self):
+            os.startfile(out_p)
+
+    def _download_emp_docs_zip(self, emp_id: str, parent=None) -> None:
+        import zipfile
+        docs = list_hr_employee_documents(emp_id=emp_id)
+        if not docs:
+            messagebox.showinfo("No Documents", f"No documents stored for Emp {emp_id}.", parent=parent or self)
+            return
+        out_p = filedialog.asksaveasfilename(
+            parent=parent or self, title=f"Download All Documents for {emp_id} (.zip)",
+            defaultextension=".zip",
+            initialfile=f"Emp_{emp_id}_Documents.zip",
+            filetypes=[("ZIP archive", "*.zip")],
+        )
+        if not out_p:
+            return
+        with zipfile.ZipFile(out_p, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for d in docs:
+                full = get_hr_employee_document_blob(int(d["id"]))
+                if full:
+                    arc_name = f"{full['doc_type'].replace('/', '_')}_{full['id']}_{full['file_name']}"
+                    zf.writestr(arc_name, bytes(full["file_blob"]))
+        messagebox.showinfo("Downloaded", f"Saved {len(docs)} document(s) to:\n{out_p}", parent=parent or self)
+
+    def _delete_emp_doc_by_id(self, doc_id: int, parent=None) -> None:
+        if not messagebox.askyesno("Confirm Delete", "Delete this stored employee document?", parent=parent or self):
+            return
+        delete_hr_employee_document(doc_id)
+        self._audit("DELETE_EMP_DOC", "hr_employee_documents", f"id={doc_id}", "Deleted employee document")
+        self._refresh_emp_docs_tree()
+
+    def _download_selected_emp_doc(self) -> None:
+        sel = self.emp_docs_tree.selection()
+        if not sel:
+            messagebox.showwarning("Select Document", "Select a document row first.")
+            return
+        self._download_emp_doc_by_id(int(sel[0].split("_")[1]))
+
+    def _download_selected_emp_zip(self) -> None:
+        sel = self.emp_docs_tree.selection()
+        if not sel:
+            messagebox.showwarning("Select Employee", "Select a document row to download all documents for that employee.")
+            return
+        vals = self.emp_docs_tree.item(sel[0], "values")
+        if vals and len(vals) > 1:
+            self._download_emp_docs_zip(str(vals[1]))
+
+    def _delete_selected_emp_doc(self) -> None:
+        sel = self.emp_docs_tree.selection()
+        if not sel:
+            return
+        self._delete_emp_doc_by_id(int(sel[0].split("_")[1]))
 
 
 def main() -> None:

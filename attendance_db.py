@@ -520,6 +520,24 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS hr_employee_documents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            emp_id TEXT NOT NULL,
+            doc_type TEXT NOT NULL DEFAULT '',
+            doc_date TEXT NOT NULL DEFAULT '',
+            file_name TEXT NOT NULL,
+            file_ext TEXT NOT NULL DEFAULT '',
+            file_size INTEGER NOT NULL DEFAULT 0,
+            sha256 TEXT NOT NULL DEFAULT '',
+            file_blob BLOB NOT NULL,
+            remarks TEXT NOT NULL DEFAULT '',
+            uploaded_by TEXT NOT NULL DEFAULT '',
+            uploaded_at TEXT NOT NULL
+        )
+        """
+    )
     for idx_sql in (
         "CREATE INDEX IF NOT EXISTS idx_att_ym_comp ON attendance_records(year, month, company)",
         "CREATE INDEX IF NOT EXISTS idx_att_emp_ym ON attendance_records(emp_id, year, month)",
@@ -532,6 +550,7 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
         "CREATE INDEX IF NOT EXISTS idx_hr_left ON hr_master_details(is_left)",
         "CREATE INDEX IF NOT EXISTS idx_hr_rev_forms_emp ON hr_review_forms(emp_id, review_type)",
         "CREATE INDEX IF NOT EXISTS idx_hr_transfers_emp ON hr_employee_transfers(emp_id, transferred_at)",
+        "CREATE INDEX IF NOT EXISTS idx_hr_emp_docs_emp ON hr_employee_documents(emp_id, doc_type)",
     ):
         conn.execute(idx_sql)
     conn.commit()
@@ -546,6 +565,143 @@ def snapshot_comp_off_state(db_file: Path | None = None) -> list[dict]:
     try:
         rows = conn.execute("SELECT * FROM comp_off_register ORDER BY id").fetchall()
         return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+HR_DOCUMENT_TYPES = [
+    "Offer Letter",
+    "Appointment Letter",
+    "Confirmation Letter",
+    "Experience & Relieving Letter",
+    "Increment / Appraisal Letter",
+    "Transfer Letter",
+    "KYC / ID Proof",
+    "Educational Certificate",
+    "Other",
+]
+
+
+def save_hr_employee_document(
+    emp_id: str,
+    doc_type: str,
+    file_path: str | Path,
+    doc_date: str = "",
+    remarks: str = "",
+    uploaded_by: str = "",
+    db_file: Path | None = None,
+) -> dict[str, object]:
+    """Store an employee document (Offer/Appointment/Confirmation/Experience Letter, etc.) in SQLite."""
+    eid = str(emp_id or "").strip()
+    if not eid:
+        raise ValueError("Employee ID is required.")
+    src = Path(file_path)
+    if not src.exists() or not src.is_file():
+        raise FileNotFoundError(f"Document file not found: {src}")
+    blob = src.read_bytes()
+    if not blob:
+        raise ValueError("Selected file is empty.")
+    digest = hashlib.sha256(blob).hexdigest()
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    conn = get_connection(db_file)
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO hr_employee_documents (
+                emp_id, doc_type, doc_date, file_name, file_ext,
+                file_size, sha256, file_blob, remarks, uploaded_by, uploaded_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                eid,
+                (doc_type or "Other").strip(),
+                (doc_date or "").strip(),
+                src.name,
+                src.suffix.lower(),
+                len(blob),
+                digest,
+                sqlite3.Binary(blob),
+                (remarks or "").strip(),
+                (uploaded_by or "").strip(),
+                now_iso,
+            ),
+        )
+        conn.commit()
+        return {"id": int(cur.lastrowid), "emp_id": eid, "file_name": src.name, "file_size": len(blob)}
+    finally:
+        conn.close()
+
+
+def list_hr_employee_documents(
+    emp_id: str = "",
+    search: str = "",
+    doc_type: str = "",
+    company: str = "ALL",
+    db_file: Path | None = None,
+) -> list[dict]:
+    """List stored employee documents (metadata only, joined with employee name & company)."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        wheres: list[str] = []
+        args: list[object] = []
+        if (emp_id or "").strip():
+            wheres.append("d.emp_id = ?")
+            args.append(emp_id.strip())
+        if (doc_type or "").strip() and doc_type.strip().upper() != "ALL":
+            wheres.append("d.doc_type = ?")
+            args.append(doc_type.strip())
+        comp_u = (company or "ALL").strip().upper()
+        if comp_u and comp_u != "ALL":
+            wheres.append("UPPER(COALESCE(NULLIF(m.company, ''), h.company, '')) = ?")
+            args.append(comp_u)
+        q = (search or "").strip().lower()
+        if q:
+            like = f"%{q}%"
+            wheres.append(
+                "(LOWER(d.emp_id) LIKE ? OR LOWER(COALESCE(h.emp_name_aadhar, m.mis_name, '')) LIKE ? "
+                "OR LOWER(d.file_name) LIKE ? OR LOWER(d.doc_type) LIKE ? OR LOWER(d.remarks) LIKE ?)"
+            )
+            args.extend([like] * 5)
+        where_sql = f"WHERE {' AND '.join(wheres)}" if wheres else ""
+        rows = conn.execute(
+            f"""
+            SELECT d.id, d.emp_id, d.doc_type, d.doc_date, d.file_name, d.file_ext,
+                   d.file_size, d.sha256, d.remarks, d.uploaded_by, d.uploaded_at,
+                   COALESCE(NULLIF(h.emp_name_aadhar, ''), m.mis_name, '') AS emp_name,
+                   COALESCE(NULLIF(m.company, ''), h.company, '') AS company,
+                   COALESCE(NULLIF(m.dept, ''), h.department, '') AS department
+            FROM hr_employee_documents d
+            LEFT JOIN hr_master_details h ON h.emp_id = d.emp_id
+            LEFT JOIN master_employees m ON m.emp_id = d.emp_id
+            {where_sql}
+            ORDER BY d.uploaded_at DESC, d.id DESC
+            """,
+            args,
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def get_hr_employee_document_blob(doc_id: int, db_file: Path | None = None) -> dict | None:
+    """Return full hr_employee_documents row including file_blob for download/open."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute("SELECT * FROM hr_employee_documents WHERE id = ?", (int(doc_id),)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def delete_hr_employee_document(doc_id: int, db_file: Path | None = None) -> int:
+    """Delete an employee document record by id."""
+    conn = get_connection(db_file)
+    try:
+        cur = conn.execute("DELETE FROM hr_employee_documents WHERE id = ?", (int(doc_id),))
+        conn.commit()
+        return cur.rowcount
     finally:
         conn.close()
 
@@ -1459,6 +1615,143 @@ def list_locked_months(db_file: Path | None = None) -> list[dict[str, object]]:
         conn.close()
 
 
+HR_DOCUMENT_TYPES = [
+    "Offer Letter",
+    "Appointment Letter",
+    "Confirmation Letter",
+    "Experience & Relieving Letter",
+    "Increment / Appraisal Letter",
+    "Transfer Letter",
+    "KYC / ID Proof",
+    "Educational Certificate",
+    "Other",
+]
+
+
+def save_hr_employee_document(
+    emp_id: str,
+    doc_type: str,
+    file_path: str | Path,
+    doc_date: str = "",
+    remarks: str = "",
+    uploaded_by: str = "",
+    db_file: Path | None = None,
+) -> dict[str, object]:
+    """Store an employee document (Offer/Appointment/Confirmation/Experience Letter, etc.) in SQLite."""
+    eid = str(emp_id or "").strip()
+    if not eid:
+        raise ValueError("Employee ID is required.")
+    src = Path(file_path)
+    if not src.exists() or not src.is_file():
+        raise FileNotFoundError(f"Document file not found: {src}")
+    blob = src.read_bytes()
+    if not blob:
+        raise ValueError("Selected file is empty.")
+    digest = hashlib.sha256(blob).hexdigest()
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    conn = get_connection(db_file)
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO hr_employee_documents (
+                emp_id, doc_type, doc_date, file_name, file_ext,
+                file_size, sha256, file_blob, remarks, uploaded_by, uploaded_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                eid,
+                (doc_type or "Other").strip(),
+                (doc_date or "").strip(),
+                src.name,
+                src.suffix.lower(),
+                len(blob),
+                digest,
+                sqlite3.Binary(blob),
+                (remarks or "").strip(),
+                (uploaded_by or "").strip(),
+                now_iso,
+            ),
+        )
+        conn.commit()
+        return {"id": int(cur.lastrowid), "emp_id": eid, "file_name": src.name, "file_size": len(blob)}
+    finally:
+        conn.close()
+
+
+def list_hr_employee_documents(
+    emp_id: str = "",
+    search: str = "",
+    doc_type: str = "",
+    company: str = "ALL",
+    db_file: Path | None = None,
+) -> list[dict]:
+    """List stored employee documents (metadata only, joined with employee name & company)."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        wheres: list[str] = []
+        args: list[object] = []
+        if (emp_id or "").strip():
+            wheres.append("d.emp_id = ?")
+            args.append(emp_id.strip())
+        if (doc_type or "").strip() and doc_type.strip().upper() != "ALL":
+            wheres.append("d.doc_type = ?")
+            args.append(doc_type.strip())
+        comp_u = (company or "ALL").strip().upper()
+        if comp_u and comp_u != "ALL":
+            wheres.append("UPPER(COALESCE(NULLIF(m.company, ''), h.company, '')) = ?")
+            args.append(comp_u)
+        q = (search or "").strip().lower()
+        if q:
+            like = f"%{q}%"
+            wheres.append(
+                "(LOWER(d.emp_id) LIKE ? OR LOWER(COALESCE(h.emp_name_aadhar, m.mis_name, '')) LIKE ? "
+                "OR LOWER(d.file_name) LIKE ? OR LOWER(d.doc_type) LIKE ? OR LOWER(d.remarks) LIKE ?)"
+            )
+            args.extend([like] * 5)
+        where_sql = f"WHERE {' AND '.join(wheres)}" if wheres else ""
+        rows = conn.execute(
+            f"""
+            SELECT d.id, d.emp_id, d.doc_type, d.doc_date, d.file_name, d.file_ext,
+                   d.file_size, d.sha256, d.remarks, d.uploaded_by, d.uploaded_at,
+                   COALESCE(NULLIF(h.emp_name_aadhar, ''), m.mis_name, '') AS emp_name,
+                   COALESCE(NULLIF(m.company, ''), h.company, '') AS company,
+                   COALESCE(NULLIF(m.dept, ''), h.department, '') AS department
+            FROM hr_employee_documents d
+            LEFT JOIN hr_master_details h ON h.emp_id = d.emp_id
+            LEFT JOIN master_employees m ON m.emp_id = d.emp_id
+            {where_sql}
+            ORDER BY d.uploaded_at DESC, d.id DESC
+            """,
+            args,
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def get_hr_employee_document_blob(doc_id: int, db_file: Path | None = None) -> dict | None:
+    """Return full hr_employee_documents row including file_blob for download/open."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute("SELECT * FROM hr_employee_documents WHERE id = ?", (int(doc_id),)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def delete_hr_employee_document(doc_id: int, db_file: Path | None = None) -> int:
+    """Delete an employee document record by id."""
+    conn = get_connection(db_file)
+    try:
+        cur = conn.execute("DELETE FROM hr_employee_documents WHERE id = ?", (int(doc_id),))
+        conn.commit()
+        return cur.rowcount
+    finally:
+        conn.close()
+
+
 def log_sent_email(
     year: int,
     month: int,
@@ -1512,6 +1805,143 @@ def list_sent_emails(
             params,
         ).fetchall()
         return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+HR_DOCUMENT_TYPES = [
+    "Offer Letter",
+    "Appointment Letter",
+    "Confirmation Letter",
+    "Experience & Relieving Letter",
+    "Increment / Appraisal Letter",
+    "Transfer Letter",
+    "KYC / ID Proof",
+    "Educational Certificate",
+    "Other",
+]
+
+
+def save_hr_employee_document(
+    emp_id: str,
+    doc_type: str,
+    file_path: str | Path,
+    doc_date: str = "",
+    remarks: str = "",
+    uploaded_by: str = "",
+    db_file: Path | None = None,
+) -> dict[str, object]:
+    """Store an employee document (Offer/Appointment/Confirmation/Experience Letter, etc.) in SQLite."""
+    eid = str(emp_id or "").strip()
+    if not eid:
+        raise ValueError("Employee ID is required.")
+    src = Path(file_path)
+    if not src.exists() or not src.is_file():
+        raise FileNotFoundError(f"Document file not found: {src}")
+    blob = src.read_bytes()
+    if not blob:
+        raise ValueError("Selected file is empty.")
+    digest = hashlib.sha256(blob).hexdigest()
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    conn = get_connection(db_file)
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO hr_employee_documents (
+                emp_id, doc_type, doc_date, file_name, file_ext,
+                file_size, sha256, file_blob, remarks, uploaded_by, uploaded_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                eid,
+                (doc_type or "Other").strip(),
+                (doc_date or "").strip(),
+                src.name,
+                src.suffix.lower(),
+                len(blob),
+                digest,
+                sqlite3.Binary(blob),
+                (remarks or "").strip(),
+                (uploaded_by or "").strip(),
+                now_iso,
+            ),
+        )
+        conn.commit()
+        return {"id": int(cur.lastrowid), "emp_id": eid, "file_name": src.name, "file_size": len(blob)}
+    finally:
+        conn.close()
+
+
+def list_hr_employee_documents(
+    emp_id: str = "",
+    search: str = "",
+    doc_type: str = "",
+    company: str = "ALL",
+    db_file: Path | None = None,
+) -> list[dict]:
+    """List stored employee documents (metadata only, joined with employee name & company)."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        wheres: list[str] = []
+        args: list[object] = []
+        if (emp_id or "").strip():
+            wheres.append("d.emp_id = ?")
+            args.append(emp_id.strip())
+        if (doc_type or "").strip() and doc_type.strip().upper() != "ALL":
+            wheres.append("d.doc_type = ?")
+            args.append(doc_type.strip())
+        comp_u = (company or "ALL").strip().upper()
+        if comp_u and comp_u != "ALL":
+            wheres.append("UPPER(COALESCE(NULLIF(m.company, ''), h.company, '')) = ?")
+            args.append(comp_u)
+        q = (search or "").strip().lower()
+        if q:
+            like = f"%{q}%"
+            wheres.append(
+                "(LOWER(d.emp_id) LIKE ? OR LOWER(COALESCE(h.emp_name_aadhar, m.mis_name, '')) LIKE ? "
+                "OR LOWER(d.file_name) LIKE ? OR LOWER(d.doc_type) LIKE ? OR LOWER(d.remarks) LIKE ?)"
+            )
+            args.extend([like] * 5)
+        where_sql = f"WHERE {' AND '.join(wheres)}" if wheres else ""
+        rows = conn.execute(
+            f"""
+            SELECT d.id, d.emp_id, d.doc_type, d.doc_date, d.file_name, d.file_ext,
+                   d.file_size, d.sha256, d.remarks, d.uploaded_by, d.uploaded_at,
+                   COALESCE(NULLIF(h.emp_name_aadhar, ''), m.mis_name, '') AS emp_name,
+                   COALESCE(NULLIF(m.company, ''), h.company, '') AS company,
+                   COALESCE(NULLIF(m.dept, ''), h.department, '') AS department
+            FROM hr_employee_documents d
+            LEFT JOIN hr_master_details h ON h.emp_id = d.emp_id
+            LEFT JOIN master_employees m ON m.emp_id = d.emp_id
+            {where_sql}
+            ORDER BY d.uploaded_at DESC, d.id DESC
+            """,
+            args,
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def get_hr_employee_document_blob(doc_id: int, db_file: Path | None = None) -> dict | None:
+    """Return full hr_employee_documents row including file_blob for download/open."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute("SELECT * FROM hr_employee_documents WHERE id = ?", (int(doc_id),)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def delete_hr_employee_document(doc_id: int, db_file: Path | None = None) -> int:
+    """Delete an employee document record by id."""
+    conn = get_connection(db_file)
+    try:
+        cur = conn.execute("DELETE FROM hr_employee_documents WHERE id = ?", (int(doc_id),))
+        conn.commit()
+        return cur.rowcount
     finally:
         conn.close()
 
@@ -1912,6 +2342,143 @@ def list_admin_audit_logs(
                 (int(limit),),
             ).fetchall()
         return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+HR_DOCUMENT_TYPES = [
+    "Offer Letter",
+    "Appointment Letter",
+    "Confirmation Letter",
+    "Experience & Relieving Letter",
+    "Increment / Appraisal Letter",
+    "Transfer Letter",
+    "KYC / ID Proof",
+    "Educational Certificate",
+    "Other",
+]
+
+
+def save_hr_employee_document(
+    emp_id: str,
+    doc_type: str,
+    file_path: str | Path,
+    doc_date: str = "",
+    remarks: str = "",
+    uploaded_by: str = "",
+    db_file: Path | None = None,
+) -> dict[str, object]:
+    """Store an employee document (Offer/Appointment/Confirmation/Experience Letter, etc.) in SQLite."""
+    eid = str(emp_id or "").strip()
+    if not eid:
+        raise ValueError("Employee ID is required.")
+    src = Path(file_path)
+    if not src.exists() or not src.is_file():
+        raise FileNotFoundError(f"Document file not found: {src}")
+    blob = src.read_bytes()
+    if not blob:
+        raise ValueError("Selected file is empty.")
+    digest = hashlib.sha256(blob).hexdigest()
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    conn = get_connection(db_file)
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO hr_employee_documents (
+                emp_id, doc_type, doc_date, file_name, file_ext,
+                file_size, sha256, file_blob, remarks, uploaded_by, uploaded_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                eid,
+                (doc_type or "Other").strip(),
+                (doc_date or "").strip(),
+                src.name,
+                src.suffix.lower(),
+                len(blob),
+                digest,
+                sqlite3.Binary(blob),
+                (remarks or "").strip(),
+                (uploaded_by or "").strip(),
+                now_iso,
+            ),
+        )
+        conn.commit()
+        return {"id": int(cur.lastrowid), "emp_id": eid, "file_name": src.name, "file_size": len(blob)}
+    finally:
+        conn.close()
+
+
+def list_hr_employee_documents(
+    emp_id: str = "",
+    search: str = "",
+    doc_type: str = "",
+    company: str = "ALL",
+    db_file: Path | None = None,
+) -> list[dict]:
+    """List stored employee documents (metadata only, joined with employee name & company)."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        wheres: list[str] = []
+        args: list[object] = []
+        if (emp_id or "").strip():
+            wheres.append("d.emp_id = ?")
+            args.append(emp_id.strip())
+        if (doc_type or "").strip() and doc_type.strip().upper() != "ALL":
+            wheres.append("d.doc_type = ?")
+            args.append(doc_type.strip())
+        comp_u = (company or "ALL").strip().upper()
+        if comp_u and comp_u != "ALL":
+            wheres.append("UPPER(COALESCE(NULLIF(m.company, ''), h.company, '')) = ?")
+            args.append(comp_u)
+        q = (search or "").strip().lower()
+        if q:
+            like = f"%{q}%"
+            wheres.append(
+                "(LOWER(d.emp_id) LIKE ? OR LOWER(COALESCE(h.emp_name_aadhar, m.mis_name, '')) LIKE ? "
+                "OR LOWER(d.file_name) LIKE ? OR LOWER(d.doc_type) LIKE ? OR LOWER(d.remarks) LIKE ?)"
+            )
+            args.extend([like] * 5)
+        where_sql = f"WHERE {' AND '.join(wheres)}" if wheres else ""
+        rows = conn.execute(
+            f"""
+            SELECT d.id, d.emp_id, d.doc_type, d.doc_date, d.file_name, d.file_ext,
+                   d.file_size, d.sha256, d.remarks, d.uploaded_by, d.uploaded_at,
+                   COALESCE(NULLIF(h.emp_name_aadhar, ''), m.mis_name, '') AS emp_name,
+                   COALESCE(NULLIF(m.company, ''), h.company, '') AS company,
+                   COALESCE(NULLIF(m.dept, ''), h.department, '') AS department
+            FROM hr_employee_documents d
+            LEFT JOIN hr_master_details h ON h.emp_id = d.emp_id
+            LEFT JOIN master_employees m ON m.emp_id = d.emp_id
+            {where_sql}
+            ORDER BY d.uploaded_at DESC, d.id DESC
+            """,
+            args,
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def get_hr_employee_document_blob(doc_id: int, db_file: Path | None = None) -> dict | None:
+    """Return full hr_employee_documents row including file_blob for download/open."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute("SELECT * FROM hr_employee_documents WHERE id = ?", (int(doc_id),)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def delete_hr_employee_document(doc_id: int, db_file: Path | None = None) -> int:
+    """Delete an employee document record by id."""
+    conn = get_connection(db_file)
+    try:
+        cur = conn.execute("DELETE FROM hr_employee_documents WHERE id = ?", (int(doc_id),))
+        conn.commit()
+        return cur.rowcount
     finally:
         conn.close()
 
@@ -2613,6 +3180,143 @@ def list_hr_master_details(
         conn.close()
 
 
+HR_DOCUMENT_TYPES = [
+    "Offer Letter",
+    "Appointment Letter",
+    "Confirmation Letter",
+    "Experience & Relieving Letter",
+    "Increment / Appraisal Letter",
+    "Transfer Letter",
+    "KYC / ID Proof",
+    "Educational Certificate",
+    "Other",
+]
+
+
+def save_hr_employee_document(
+    emp_id: str,
+    doc_type: str,
+    file_path: str | Path,
+    doc_date: str = "",
+    remarks: str = "",
+    uploaded_by: str = "",
+    db_file: Path | None = None,
+) -> dict[str, object]:
+    """Store an employee document (Offer/Appointment/Confirmation/Experience Letter, etc.) in SQLite."""
+    eid = str(emp_id or "").strip()
+    if not eid:
+        raise ValueError("Employee ID is required.")
+    src = Path(file_path)
+    if not src.exists() or not src.is_file():
+        raise FileNotFoundError(f"Document file not found: {src}")
+    blob = src.read_bytes()
+    if not blob:
+        raise ValueError("Selected file is empty.")
+    digest = hashlib.sha256(blob).hexdigest()
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    conn = get_connection(db_file)
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO hr_employee_documents (
+                emp_id, doc_type, doc_date, file_name, file_ext,
+                file_size, sha256, file_blob, remarks, uploaded_by, uploaded_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                eid,
+                (doc_type or "Other").strip(),
+                (doc_date or "").strip(),
+                src.name,
+                src.suffix.lower(),
+                len(blob),
+                digest,
+                sqlite3.Binary(blob),
+                (remarks or "").strip(),
+                (uploaded_by or "").strip(),
+                now_iso,
+            ),
+        )
+        conn.commit()
+        return {"id": int(cur.lastrowid), "emp_id": eid, "file_name": src.name, "file_size": len(blob)}
+    finally:
+        conn.close()
+
+
+def list_hr_employee_documents(
+    emp_id: str = "",
+    search: str = "",
+    doc_type: str = "",
+    company: str = "ALL",
+    db_file: Path | None = None,
+) -> list[dict]:
+    """List stored employee documents (metadata only, joined with employee name & company)."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        wheres: list[str] = []
+        args: list[object] = []
+        if (emp_id or "").strip():
+            wheres.append("d.emp_id = ?")
+            args.append(emp_id.strip())
+        if (doc_type or "").strip() and doc_type.strip().upper() != "ALL":
+            wheres.append("d.doc_type = ?")
+            args.append(doc_type.strip())
+        comp_u = (company or "ALL").strip().upper()
+        if comp_u and comp_u != "ALL":
+            wheres.append("UPPER(COALESCE(NULLIF(m.company, ''), h.company, '')) = ?")
+            args.append(comp_u)
+        q = (search or "").strip().lower()
+        if q:
+            like = f"%{q}%"
+            wheres.append(
+                "(LOWER(d.emp_id) LIKE ? OR LOWER(COALESCE(h.emp_name_aadhar, m.mis_name, '')) LIKE ? "
+                "OR LOWER(d.file_name) LIKE ? OR LOWER(d.doc_type) LIKE ? OR LOWER(d.remarks) LIKE ?)"
+            )
+            args.extend([like] * 5)
+        where_sql = f"WHERE {' AND '.join(wheres)}" if wheres else ""
+        rows = conn.execute(
+            f"""
+            SELECT d.id, d.emp_id, d.doc_type, d.doc_date, d.file_name, d.file_ext,
+                   d.file_size, d.sha256, d.remarks, d.uploaded_by, d.uploaded_at,
+                   COALESCE(NULLIF(h.emp_name_aadhar, ''), m.mis_name, '') AS emp_name,
+                   COALESCE(NULLIF(m.company, ''), h.company, '') AS company,
+                   COALESCE(NULLIF(m.dept, ''), h.department, '') AS department
+            FROM hr_employee_documents d
+            LEFT JOIN hr_master_details h ON h.emp_id = d.emp_id
+            LEFT JOIN master_employees m ON m.emp_id = d.emp_id
+            {where_sql}
+            ORDER BY d.uploaded_at DESC, d.id DESC
+            """,
+            args,
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def get_hr_employee_document_blob(doc_id: int, db_file: Path | None = None) -> dict | None:
+    """Return full hr_employee_documents row including file_blob for download/open."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute("SELECT * FROM hr_employee_documents WHERE id = ?", (int(doc_id),)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def delete_hr_employee_document(doc_id: int, db_file: Path | None = None) -> int:
+    """Delete an employee document record by id."""
+    conn = get_connection(db_file)
+    try:
+        cur = conn.execute("DELETE FROM hr_employee_documents WHERE id = ?", (int(doc_id),))
+        conn.commit()
+        return cur.rowcount
+    finally:
+        conn.close()
+
+
 def get_hr_master_detail(emp_id: str, db_file: Path | None = None) -> dict | None:
     """Return a single employee's hr_master_details row."""
     eid = str(emp_id or "").strip()
@@ -2898,6 +3602,143 @@ def list_hr_review_forms(
         conn.close()
 
 
+HR_DOCUMENT_TYPES = [
+    "Offer Letter",
+    "Appointment Letter",
+    "Confirmation Letter",
+    "Experience & Relieving Letter",
+    "Increment / Appraisal Letter",
+    "Transfer Letter",
+    "KYC / ID Proof",
+    "Educational Certificate",
+    "Other",
+]
+
+
+def save_hr_employee_document(
+    emp_id: str,
+    doc_type: str,
+    file_path: str | Path,
+    doc_date: str = "",
+    remarks: str = "",
+    uploaded_by: str = "",
+    db_file: Path | None = None,
+) -> dict[str, object]:
+    """Store an employee document (Offer/Appointment/Confirmation/Experience Letter, etc.) in SQLite."""
+    eid = str(emp_id or "").strip()
+    if not eid:
+        raise ValueError("Employee ID is required.")
+    src = Path(file_path)
+    if not src.exists() or not src.is_file():
+        raise FileNotFoundError(f"Document file not found: {src}")
+    blob = src.read_bytes()
+    if not blob:
+        raise ValueError("Selected file is empty.")
+    digest = hashlib.sha256(blob).hexdigest()
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    conn = get_connection(db_file)
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO hr_employee_documents (
+                emp_id, doc_type, doc_date, file_name, file_ext,
+                file_size, sha256, file_blob, remarks, uploaded_by, uploaded_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                eid,
+                (doc_type or "Other").strip(),
+                (doc_date or "").strip(),
+                src.name,
+                src.suffix.lower(),
+                len(blob),
+                digest,
+                sqlite3.Binary(blob),
+                (remarks or "").strip(),
+                (uploaded_by or "").strip(),
+                now_iso,
+            ),
+        )
+        conn.commit()
+        return {"id": int(cur.lastrowid), "emp_id": eid, "file_name": src.name, "file_size": len(blob)}
+    finally:
+        conn.close()
+
+
+def list_hr_employee_documents(
+    emp_id: str = "",
+    search: str = "",
+    doc_type: str = "",
+    company: str = "ALL",
+    db_file: Path | None = None,
+) -> list[dict]:
+    """List stored employee documents (metadata only, joined with employee name & company)."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        wheres: list[str] = []
+        args: list[object] = []
+        if (emp_id or "").strip():
+            wheres.append("d.emp_id = ?")
+            args.append(emp_id.strip())
+        if (doc_type or "").strip() and doc_type.strip().upper() != "ALL":
+            wheres.append("d.doc_type = ?")
+            args.append(doc_type.strip())
+        comp_u = (company or "ALL").strip().upper()
+        if comp_u and comp_u != "ALL":
+            wheres.append("UPPER(COALESCE(NULLIF(m.company, ''), h.company, '')) = ?")
+            args.append(comp_u)
+        q = (search or "").strip().lower()
+        if q:
+            like = f"%{q}%"
+            wheres.append(
+                "(LOWER(d.emp_id) LIKE ? OR LOWER(COALESCE(h.emp_name_aadhar, m.mis_name, '')) LIKE ? "
+                "OR LOWER(d.file_name) LIKE ? OR LOWER(d.doc_type) LIKE ? OR LOWER(d.remarks) LIKE ?)"
+            )
+            args.extend([like] * 5)
+        where_sql = f"WHERE {' AND '.join(wheres)}" if wheres else ""
+        rows = conn.execute(
+            f"""
+            SELECT d.id, d.emp_id, d.doc_type, d.doc_date, d.file_name, d.file_ext,
+                   d.file_size, d.sha256, d.remarks, d.uploaded_by, d.uploaded_at,
+                   COALESCE(NULLIF(h.emp_name_aadhar, ''), m.mis_name, '') AS emp_name,
+                   COALESCE(NULLIF(m.company, ''), h.company, '') AS company,
+                   COALESCE(NULLIF(m.dept, ''), h.department, '') AS department
+            FROM hr_employee_documents d
+            LEFT JOIN hr_master_details h ON h.emp_id = d.emp_id
+            LEFT JOIN master_employees m ON m.emp_id = d.emp_id
+            {where_sql}
+            ORDER BY d.uploaded_at DESC, d.id DESC
+            """,
+            args,
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def get_hr_employee_document_blob(doc_id: int, db_file: Path | None = None) -> dict | None:
+    """Return full hr_employee_documents row including file_blob for download/open."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute("SELECT * FROM hr_employee_documents WHERE id = ?", (int(doc_id),)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def delete_hr_employee_document(doc_id: int, db_file: Path | None = None) -> int:
+    """Delete an employee document record by id."""
+    conn = get_connection(db_file)
+    try:
+        cur = conn.execute("DELETE FROM hr_employee_documents WHERE id = ?", (int(doc_id),))
+        conn.commit()
+        return cur.rowcount
+    finally:
+        conn.close()
+
+
 def get_hr_review_form_blob(form_id: int, db_file: Path | None = None) -> dict | None:
     """Return full hr_review_forms row including file_blob for opening or saving."""
     conn = get_connection(db_file)
@@ -3004,5 +3845,142 @@ def list_employee_transfers(
             args,
         ).fetchall()
         return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+HR_DOCUMENT_TYPES = [
+    "Offer Letter",
+    "Appointment Letter",
+    "Confirmation Letter",
+    "Experience & Relieving Letter",
+    "Increment / Appraisal Letter",
+    "Transfer Letter",
+    "KYC / ID Proof",
+    "Educational Certificate",
+    "Other",
+]
+
+
+def save_hr_employee_document(
+    emp_id: str,
+    doc_type: str,
+    file_path: str | Path,
+    doc_date: str = "",
+    remarks: str = "",
+    uploaded_by: str = "",
+    db_file: Path | None = None,
+) -> dict[str, object]:
+    """Store an employee document (Offer/Appointment/Confirmation/Experience Letter, etc.) in SQLite."""
+    eid = str(emp_id or "").strip()
+    if not eid:
+        raise ValueError("Employee ID is required.")
+    src = Path(file_path)
+    if not src.exists() or not src.is_file():
+        raise FileNotFoundError(f"Document file not found: {src}")
+    blob = src.read_bytes()
+    if not blob:
+        raise ValueError("Selected file is empty.")
+    digest = hashlib.sha256(blob).hexdigest()
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    conn = get_connection(db_file)
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO hr_employee_documents (
+                emp_id, doc_type, doc_date, file_name, file_ext,
+                file_size, sha256, file_blob, remarks, uploaded_by, uploaded_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                eid,
+                (doc_type or "Other").strip(),
+                (doc_date or "").strip(),
+                src.name,
+                src.suffix.lower(),
+                len(blob),
+                digest,
+                sqlite3.Binary(blob),
+                (remarks or "").strip(),
+                (uploaded_by or "").strip(),
+                now_iso,
+            ),
+        )
+        conn.commit()
+        return {"id": int(cur.lastrowid), "emp_id": eid, "file_name": src.name, "file_size": len(blob)}
+    finally:
+        conn.close()
+
+
+def list_hr_employee_documents(
+    emp_id: str = "",
+    search: str = "",
+    doc_type: str = "",
+    company: str = "ALL",
+    db_file: Path | None = None,
+) -> list[dict]:
+    """List stored employee documents (metadata only, joined with employee name & company)."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        wheres: list[str] = []
+        args: list[object] = []
+        if (emp_id or "").strip():
+            wheres.append("d.emp_id = ?")
+            args.append(emp_id.strip())
+        if (doc_type or "").strip() and doc_type.strip().upper() != "ALL":
+            wheres.append("d.doc_type = ?")
+            args.append(doc_type.strip())
+        comp_u = (company or "ALL").strip().upper()
+        if comp_u and comp_u != "ALL":
+            wheres.append("UPPER(COALESCE(NULLIF(m.company, ''), h.company, '')) = ?")
+            args.append(comp_u)
+        q = (search or "").strip().lower()
+        if q:
+            like = f"%{q}%"
+            wheres.append(
+                "(LOWER(d.emp_id) LIKE ? OR LOWER(COALESCE(h.emp_name_aadhar, m.mis_name, '')) LIKE ? "
+                "OR LOWER(d.file_name) LIKE ? OR LOWER(d.doc_type) LIKE ? OR LOWER(d.remarks) LIKE ?)"
+            )
+            args.extend([like] * 5)
+        where_sql = f"WHERE {' AND '.join(wheres)}" if wheres else ""
+        rows = conn.execute(
+            f"""
+            SELECT d.id, d.emp_id, d.doc_type, d.doc_date, d.file_name, d.file_ext,
+                   d.file_size, d.sha256, d.remarks, d.uploaded_by, d.uploaded_at,
+                   COALESCE(NULLIF(h.emp_name_aadhar, ''), m.mis_name, '') AS emp_name,
+                   COALESCE(NULLIF(m.company, ''), h.company, '') AS company,
+                   COALESCE(NULLIF(m.dept, ''), h.department, '') AS department
+            FROM hr_employee_documents d
+            LEFT JOIN hr_master_details h ON h.emp_id = d.emp_id
+            LEFT JOIN master_employees m ON m.emp_id = d.emp_id
+            {where_sql}
+            ORDER BY d.uploaded_at DESC, d.id DESC
+            """,
+            args,
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def get_hr_employee_document_blob(doc_id: int, db_file: Path | None = None) -> dict | None:
+    """Return full hr_employee_documents row including file_blob for download/open."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute("SELECT * FROM hr_employee_documents WHERE id = ?", (int(doc_id),)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def delete_hr_employee_document(doc_id: int, db_file: Path | None = None) -> int:
+    """Delete an employee document record by id."""
+    conn = get_connection(db_file)
+    try:
+        cur = conn.execute("DELETE FROM hr_employee_documents WHERE id = ?", (int(doc_id),))
+        conn.commit()
+        return cur.rowcount
     finally:
         conn.close()
