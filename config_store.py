@@ -28,6 +28,7 @@ class PolicyConfig:
     type_rules: dict[str, dict[str, object]] = field(default_factory=dict)
     emp_rules: dict[str, dict[str, object]] = field(default_factory=dict)
     custom_left_ids: dict[str, str] = field(default_factory=dict)
+    reactivated_ids: set[str] = field(default_factory=set)
     custom_master: dict[str, tuple[str, ...]] = field(default_factory=dict)
     emp_emails: dict[str, str] = field(default_factory=dict)
     public_holidays: list[str] = field(default_factory=list)  # YYYY-MM-DD
@@ -167,9 +168,12 @@ def policy_from_dict(data: object) -> PolicyConfig:
         known_keys = {
             "std_in", "grace_upto", "grace_max", "full_day_mins", "half_day_mins",
             "early_going_mins", "wo_ph_full_day_mins", "exclude_ids", "dept_rules",
-            "type_rules", "emp_rules", "custom_left_ids", "custom_master",
+            "type_rules", "emp_rules", "custom_left_ids", "reactivated_ids", "custom_master",
             "emp_emails", "public_holidays", "status_colors", "mail_settings", "last_session",
         }
+        r_ids = data.get("reactivated_ids", [])
+        if isinstance(r_ids, list):
+            cfg.reactivated_ids = {str(x).strip().upper() for x in r_ids if str(x).strip()}
         cfg.extra_json = {k: v for k, v in data.items() if k not in known_keys}
     except Exception:
         return PolicyConfig()
@@ -192,6 +196,7 @@ def policy_to_dict(cfg: PolicyConfig) -> dict[str, object]:
         "type_rules": cfg.type_rules,
         "emp_rules": cfg.emp_rules,
         "custom_left_ids": cfg.custom_left_ids,
+        "reactivated_ids": sorted(cfg.reactivated_ids),
         "custom_master": {k: list(v) for k, v in cfg.custom_master.items()},
         "emp_emails": cfg.emp_emails,
         "public_holidays": sorted(set(cfg.public_holidays)),

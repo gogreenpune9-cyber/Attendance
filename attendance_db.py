@@ -3378,6 +3378,31 @@ def mark_employee_left_db(
         conn.close()
 
 
+def mark_employee_active_db(
+    emp_id: str,
+    db_file: Path | None = None,
+) -> int:
+    """Mark an employee as Active (is_left=0, clear exit_date) in master_employees and hr_master_details."""
+    eid = str(emp_id or "").strip()
+    if not eid:
+        return 0
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    conn = get_connection(db_file)
+    try:
+        cur = conn.execute(
+            "UPDATE master_employees SET is_left = 0, exit_date = '', updated_at = ? WHERE emp_id = ?",
+            (now_iso, eid),
+        )
+        conn.execute(
+            "UPDATE hr_master_details SET is_left = 0, date_of_exit = '', updated_at = ? WHERE emp_id = ?",
+            (now_iso, eid),
+        )
+        conn.commit()
+        return cur.rowcount
+    finally:
+        conn.close()
+
+
 _HR_DETAIL_COLS = (
     "emp_id", "raw_emp_id", "sr_no", "source_sheet", "company", "is_left",
     "commitment", "salary_type", "gmc_gpa", "scheme_other_status",

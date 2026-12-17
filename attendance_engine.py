@@ -165,9 +165,11 @@ def extract_id(s: object) -> str:
 
 def is_left_id(emp_id: str, policy: PolicyConfig | None = None) -> bool:
     nid = norm_id(emp_id)
-    if nid in LEFT_DATA:
-        return True
     if policy is not None and nid in policy.custom_left_ids:
+        return True
+    if policy is not None and nid in getattr(policy, "reactivated_ids", ()):
+        return False
+    if nid in LEFT_DATA:
         return True
     return False
 
@@ -2830,6 +2832,8 @@ def process_bulk_employee_file(
                 errors.append(f"Row {r_num} ({emp_id}): MIS Name is required for ADD.")
                 continue
             policy.custom_left_ids.pop(nid, None)
+            if nid in LEFT_DATA:
+                policy.reactivated_ids.add(nid)
             policy.custom_master[nid] = (mis_name, dept, essl_name, emp_id, emp_type, comp, emp_region, emp_base, emp_co, emp_scheme)
             if emp_email:
                 policy.emp_emails[nid] = emp_email
@@ -2930,6 +2934,7 @@ def process_bulk_employee_file(
                     _log_sheet_change(wb_sheet, "EDIT_EMP", emp_id, essl_name, "Bulk UPDATE")
 
         elif action == "LEFT":
+            policy.reactivated_ids.discard(nid)
             policy.custom_left_ids[nid] = f"{mis_name} (Exit: {fmt_dmy(exit_dt)})" if (mis_name and exit_dt) else (mis_name or LEFT_DATA.get(nid, ""))
             left_db_sync.append((nid, exit_dt))
             left_marked += 1

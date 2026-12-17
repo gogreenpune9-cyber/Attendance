@@ -75,6 +75,7 @@ from attendance_db import (
     log_admin_action,
     log_sent_email,
     mark_deviations_complete,
+    mark_employee_active_db,
     mark_employee_left_db,
     mask_pii_value,
     parse_permissions_str,
@@ -3774,6 +3775,19 @@ class AttendanceApp(tk.Tk):
             self.mst_tree.delete(item)
         term = self.mst_search_var.get().strip().lower().split()
 
+        hr_map = {str(r["emp_id"]): r for r in list_hr_master_details(include_left=True)}
+        db_left_ids = get_db_left_ids()
+        is_admin = bool(self.current_user and str(self.current_user.get("role", "")) == "Admin")
+
+        def _is_effectively_left(emp_nid: str) -> bool:
+            if emp_nid in self.policy.custom_left_ids:
+                return True
+            if emp_nid in self.policy.reactivated_ids:
+                return False
+            if emp_nid in hr_map and not hr_map[emp_nid].get("is_left") and emp_nid not in db_left_ids:
+                return False
+            return emp_nid in LEFT_DATA
+
         rows: list[tuple[str, str, str, str, str, str, str, str, str, str, str]] = []
         seen: set[str] = set()
         for nid, rec in merged_master(self.policy).items():
@@ -3781,10 +3795,10 @@ class AttendanceApp(tk.Tk):
             name = rec[0] or rec[2]
             essl_nm = rec[2] or ""
             dept, typ, comp, reg, base_loc, co_app, scheme = rec[1], rec[4], rec[5], rec[6], rec[7], rec[8], rec[9]
-            if nid in LEFT_DATA:
-                st = "LEFT (Built-in)"
-            elif nid in self.policy.custom_left_ids:
+            if nid in self.policy.custom_left_ids:
                 st = "LEFT (Custom)"
+            elif _is_effectively_left(nid):
+                st = "LEFT (Built-in)"
             elif nid in self.policy.exclude_ids:
                 st = "Excluded"
             elif nid in self.policy.custom_master:
@@ -3794,13 +3808,13 @@ class AttendanceApp(tk.Tk):
                 st = "Active"
             rows.append((rec[3], name, dept, comp, typ, reg, scheme, base_loc, co_app, st, essl_nm))
 
-        hr_map = {str(r["emp_id"]): r for r in list_hr_master_details(include_left=True)}
-        is_admin = bool(self.current_user and str(self.current_user.get("role", "")) == "Admin")
-
         for nid, name in LEFT_DATA.items():
             if nid not in seen:
                 seen.add(nid)
-                rows.append((nid, name, "-", "-", "-", "-", "-", "-", "-", "LEFT (Built-in)", ""))
+                if _is_effectively_left(nid):
+                    rows.append((nid, name, "-", "-", "-", "-", "-", "-", "-", "LEFT (Built-in)", ""))
+                else:
+                    rows.append((nid, name, "-", "-", "-", "-", "-", "-", "-", "Active (Reactivated)", ""))
         for nid, name in self.policy.custom_left_ids.items():
             if nid not in seen:
                 seen.add(nid)
@@ -7195,13 +7209,13 @@ class AttendanceApp(tk.Tk):
             cur_tp = str(sk.get("emp_type") or "ESSL")
             cur_rg, cur_bl, cur_co, cur_sc, cur_em = "", "", "No", "", ""
 
-        is_cur_left = is_left_id(nid, self.policy) or nid in get_db_left_ids()
+        hr_rec = get_hr_master_detail(nid) or {}
+        is_cur_left = is_left_id(nid, self.policy) or (nid in get_db_left_ids()) or bool(hr_rec.get("is_left"))
         cur_exit_dt = ""
         left_lbl = str(self.policy.custom_left_ids.get(nid, ""))
         if "(Exit:" in left_lbl:
             cur_exit_dt = left_lbl.split("(Exit:", 1)[1].rstrip(")").strip()
 
-        hr_rec = get_hr_master_detail(nid) or {}
         is_admin = bool(self.current_user and str(self.current_user.get("role", "")) == "Admin")
         uname = str((self.current_user or {}).get("username", "") or "")
         if not cur_exit_dt and hr_rec.get("date_of_exit"):
@@ -7440,11 +7454,13 @@ class AttendanceApp(tk.Tk):
                 self.policy.emp_emails.pop(nid, None)
 
             marked_left = bool(v_left.get())
-            ex_dt = parse_dmy_to_iso(v_exit.get().strip())
+            ex_dt = parse_dmy_to_iso(v_exit.get().strip()) if marked_left else ""
             if marked_left:
+                self.policy.reactivated_ids.discard(nid)
                 self.policy.custom_left_ids[nid] = f"{nm_val} (Exit: {fmt_dmy(ex_dt)})" if ex_dt else nm_val
             else:
                 self.policy.custom_left_ids.pop(nid, None)
+                self.policy.reactivated_ids.add(nid)
 
             # Save HR Master details (preserving masked fields if non-Admin)
             updated_hr = dict(hr_rec)
@@ -7471,9 +7487,11 @@ class AttendanceApp(tk.Tk):
             sync_master_to_db(self.policy)
             if marked_left:
                 mark_employee_left_db(nid, exit_date=ex_dt)
-            elif comp_val != "NONE":
-                assign_company_in_master_db([nid], comp_val)
-                remove_skipped_generation_employees([nid])
+            else:
+                mark_employee_active_db(nid)
+                if comp_val != "NONE":
+                    assign_company_in_master_db([nid], comp_val)
+                    remove_skipped_generation_employees([nid])
             self._audit(
                 "EDIT_EMP_RECORD", "master_employees", target_record=cur_raw,
                 details=f"Company={comp_val}, LEFT={marked_left}, Exit={ex_dt}",
