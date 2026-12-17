@@ -2632,11 +2632,19 @@ def _is_review_pending(conducted_val: str) -> bool:
     return v in {"no", "pending", "due", "n", "na", "not conducted", "not done"}
 
 
+def _add_months_db(d: dt_mod.date, months: int) -> dt_mod.date:
+    import calendar
+    total_m = (d.year * 12 + (d.month - 1)) + months
+    ny, nm = divmod(total_m, 12)
+    nm += 1
+    return dt_mod.date(ny, nm, min(d.day, calendar.monthrange(ny, nm)[1]))
+
+
 def get_due_reviews_and_confirmations(
     ref_date: dt_mod.date | None = None,
     db_file: Path | None = None,
 ) -> dict[str, list[dict]]:
-    """Return active employees with auto-falling due 3M/6M reviews (<= ref_date) and current-month confirmations."""
+    """Return active employees with auto-falling due 3M/6M reviews (<= ref_date, <=8M tenure except CMYKPY) and current-month confirmations."""
     today = ref_date or dt_mod.date.today()
     today_iso = today.isoformat()
     ym_prefix = today.strftime("%Y-%m")
@@ -2662,24 +2670,35 @@ def get_due_reviews_and_confirmations(
         confirmations_due: list[dict] = []
         for r in rows:
             d = dict(r)
-            for r_type, date_col, cond_col in (
-                ("3-Month Review", "review_3m_date", "review_3m_conducted"),
-                ("6-Month Review", "review_6m_date", "review_6m_conducted"),
-            ):
-                due_s = str(d.get(date_col, "") or "").strip()
-                if due_s and due_s <= today_iso and _is_review_pending(d.get(cond_col, "")):
-                    try:
-                        due_dt = dt_mod.date.fromisoformat(due_s)
-                        overdue_days = (today - due_dt).days
-                    except ValueError:
-                        overdue_days = 0
-                    reviews_due.append({
-                        **d,
-                        "review_type": r_type,
-                        "due_date": due_s,
-                        "days_overdue": overdue_days,
-                        "conducted_status": str(d.get(cond_col, "") or "Pending").strip() or "Pending",
-                    })
+            comp_u = str(d.get("company", "") or "").strip().upper()
+            doj_s = str(d.get("doj", "") or "").strip()
+            skip_review_8m = False
+            if comp_u != "CMYKPY" and doj_s:
+                try:
+                    doj_dt = dt_mod.date.fromisoformat(doj_s)
+                    if today > _add_months_db(doj_dt, 8):
+                        skip_review_8m = True
+                except ValueError:
+                    pass
+            if not skip_review_8m:
+                for r_type, date_col, cond_col in (
+                    ("3-Month Review", "review_3m_date", "review_3m_conducted"),
+                    ("6-Month Review", "review_6m_date", "review_6m_conducted"),
+                ):
+                    due_s = str(d.get(date_col, "") or "").strip()
+                    if due_s and due_s <= today_iso and _is_review_pending(d.get(cond_col, "")):
+                        try:
+                            due_dt = dt_mod.date.fromisoformat(due_s)
+                            overdue_days = (today - due_dt).days
+                        except ValueError:
+                            overdue_days = 0
+                        reviews_due.append({
+                            **d,
+                            "review_type": r_type,
+                            "due_date": due_s,
+                            "days_overdue": overdue_days,
+                            "conducted_status": str(d.get(cond_col, "") or "Pending").strip() or "Pending",
+                        })
             conf_s = str(d.get("confirmation_date", "") or "").strip()
             if conf_s.startswith(ym_prefix):
                 confirmations_due.append({
