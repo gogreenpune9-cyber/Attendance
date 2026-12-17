@@ -3181,7 +3181,7 @@ class AttendanceApp(tk.Tk):
         dlg = tk.Toplevel(self)
         dlg.title("Add New Employee")
         dlg.configure(bg=BG_CARD)
-        self._setup_modal_dialog(dlg, width=680, height=580)
+        self._setup_modal_dialog(dlg, width=720, height=600, allow_minmax=True)
         uname = str((self.current_user or {}).get("username", "") or "")
 
         v_id = tk.StringVar()
@@ -6929,7 +6929,7 @@ class AttendanceApp(tk.Tk):
 
         dlg = tk.Toplevel(self)
         dlg.title(f"Edit Employee Record — {cur_raw} ({cur_nm})")
-        self._setup_modal_dialog(dlg, width=680, height=580)
+        self._setup_modal_dialog(dlg, width=720, height=600, allow_minmax=True)
         outer = ttk.Frame(dlg, style="Card.TFrame", padding=10)
         outer.pack(fill="both", expand=True)
 
@@ -8431,7 +8431,7 @@ class AttendanceApp(tk.Tk):
             ad = tk.Toplevel(dlg)
             ad.title("Attach Review / Confirmation Form (Record Keeping)")
             ad.configure(bg=BG_CARD)
-            self._setup_modal_dialog(ad)
+            self._setup_modal_dialog(ad, allow_minmax=True)
             af = ttk.Frame(ad, style="Card.TFrame", padding=14)
             af.pack(fill="both", expand=True)
             v_eid = tk.StringVar(value=default_emp_id)
@@ -8490,6 +8490,11 @@ class AttendanceApp(tk.Tk):
             bf.grid(row=6, column=0, columnspan=2, sticky="e", pady=(10, 0))
             ttk.Button(bf, text="Cancel", style="Secondary.TButton", command=ad.destroy).pack(side="right", padx=(6, 0))
             ttk.Button(bf, text="Save Form to DB", style="Primary.TButton", command=_save_form).pack(side="right")
+            ad.update_idletasks()
+            aw = max(560, ad.winfo_reqwidth() + 24)
+            ah = max(310, ad.winfo_reqheight() + 20)
+            ad.minsize(aw, ah)
+            ad.geometry(f"{aw}x{ah}")
 
         def _attach_from_rev_sel() -> None:
             sel = rev_tree.selection()
@@ -8945,7 +8950,7 @@ class AttendanceApp(tk.Tk):
     def _open_upload_emp_doc_dialog(self, preset_emp_id: str = "", on_saved=None, parent=None) -> None:
         dlg = tk.Toplevel(parent or self)
         dlg.title("Upload Employee Document")
-        self._setup_modal_dialog(dlg, width=500, height=310)
+        self._setup_modal_dialog(dlg, allow_minmax=True)
         frm = ttk.Frame(dlg, style="Card.TFrame", padding=14)
         frm.pack(fill="both", expand=True)
         frm.columnconfigure(1, weight=1)
@@ -9042,6 +9047,11 @@ class AttendanceApp(tk.Tk):
         bf.grid(row=5, column=0, columnspan=2, sticky="e", pady=(12, 0))
         ttk.Button(bf, text="Cancel", style="Secondary.TButton", command=dlg.destroy).pack(side="right", padx=(6, 0))
         ttk.Button(bf, text="Save Document to DB", style="Primary.TButton", command=_save).pack(side="right")
+        dlg.update_idletasks()
+        dw = max(580, dlg.winfo_reqwidth() + 24)
+        dh = max(320, dlg.winfo_reqheight() + 20)
+        dlg.minsize(dw, dh)
+        dlg.geometry(f"{dw}x{dh}")
 
     def _download_emp_doc_by_id(self, doc_id: int, parent=None) -> None:
         row = get_hr_employee_document_blob(doc_id)
