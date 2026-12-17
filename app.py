@@ -4016,21 +4016,23 @@ class AttendanceApp(tk.Tk):
             messagebox.showerror("Error", self._friendly_error(exc))
 
     def _download_master_and_left(self) -> None:
+        st_f = self.mst_status_flt.get().strip().upper() if hasattr(self, "mst_status_flt") else "ALL"
+        def_name = "Active_Employees.xlsx" if st_f == "ACTIVE" else ("LEFT_Employees.xlsx" if st_f == "LEFT" else "Master_and_LEFT_Employees.xlsx")
         path = filedialog.asksaveasfilename(
             title="Save Master & LEFT List",
-            initialfile="Master_and_LEFT_Employees.xlsx",
+            initialfile=def_name,
             defaultextension=".xlsx",
             filetypes=[("Excel Workbook", "*.xlsx")],
         )
         if not path:
             return
         try:
-            res = export_master_and_left(path, self.policy)
-            self._log(f"Exported Master ({res['master_count']}) & LEFT ({res['left_count']}) to: {path}")
+            res = export_master_and_left(path, self.policy, status_filter=st_f)
+            self._log(f"Exported Master ({res['master_count']}) & LEFT ({res['left_count']}) [{st_f}] to: {path}")
             if messagebox.askyesno(
                 "Export Complete",
-                f"Exported {res['master_count']} Master employee(s) and {res['left_count']} LEFT employee(s) "
-                f"(separate sheets).\n\nSaved to:\n{path}\n\nOpen it now?",
+                f"Exported {res['master_count']} Active employee(s) and {res['left_count']} LEFT employee(s) "
+                f"(filter: {st_f}).\n\nSaved to:\n{path}\n\nOpen it now?",
             ):
                 self._open_path(path, folder_only=False)
         except Exception as exc:
@@ -8405,16 +8407,18 @@ class AttendanceApp(tk.Tk):
             self.status_var.set("Ready")
 
     def _export_hr_master_excel(self) -> None:
+        st_f = self.mst_status_flt.get().strip().upper() if hasattr(self, "mst_status_flt") else "ALL"
+        tag = f"_{st_f}" if st_f != "ALL" else ""
         out_path = filedialog.asksaveasfilename(
             title="Export Full HR Master (.xlsx)",
             defaultextension=".xlsx",
-            initialfile=f"HR_Master_Export_{dt_mod.date.today().strftime('%Y%m%d')}.xlsx",
+            initialfile=f"HR_Master_Export{tag}_{dt_mod.date.today().strftime('%d-%b-%Y')}.xlsx",
             filetypes=[("Excel files", "*.xlsx")],
         )
         if not out_path:
             return
         try:
-            res = export_hr_master_workbook(out_path)
+            res = export_hr_master_workbook(out_path, status_filter=st_f)
             self._audit("EXPORTED", "HR Master", Path(out_path).name, f"sheets={res['sheets']}, rows={res['rows']}")
             messagebox.showinfo(
                 "HR Master Exported",
@@ -9009,7 +9013,8 @@ class AttendanceApp(tk.Tk):
         v_comp = tk.StringVar(value="ALL")
         v_reg = tk.StringVar(value="ALL")
         v_mgr = tk.StringVar(value="ALL")
-        v_st = tk.StringVar(value="Active Only")
+        cur_st = self.mst_status_flt.get().strip().upper() if hasattr(self, "mst_status_flt") else "ALL"
+        v_st = tk.StringVar(value="LEFT Only" if cur_st == "LEFT" else ("All" if cur_st == "ALL" else "Active Only"))
 
         ttk.Label(flt, text="Company:", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=4, padx=(0, 6))
         ttk.Combobox(flt, textvariable=v_comp, values=get_company_codes(include_all=True, include_none=True), state="readonly").grid(row=0, column=1, sticky="ew", pady=4, padx=(0, 12))

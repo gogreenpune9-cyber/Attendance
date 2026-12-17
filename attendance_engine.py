@@ -3143,8 +3143,9 @@ def process_bulk_leave_file(
     }
 
 
-def export_master_and_left(out_path: str, policy: PolicyConfig) -> dict[str, int]:
-    """Export Master employees and LEFT employees into an Excel workbook with separate sheets."""
+def export_master_and_left(out_path: str, policy: PolicyConfig, status_filter: str = "ALL") -> dict[str, int]:
+    """Export Master employees and/or LEFT employees into an Excel workbook (filtered by status_filter)."""
+    st_f = (status_filter or "ALL").strip().upper()
     wb = openpyxl.Workbook()
     ws_mst = wb.active
     ws_mst.title = "Master_Employees"
@@ -3208,8 +3209,15 @@ def export_master_and_left(out_path: str, policy: PolicyConfig) -> dict[str, int
     ws_mst.freeze_panes = "A2"
     ws_mst.auto_filter.ref = f"A1:I{max(1, len(mst_rows) + 1)}"
 
+    if st_f == "ACTIVE":
+        wb.save(out_path)
+        return {"master_count": len(mst_rows), "left_count": 0}
+
     # Second sheet: LEFT_Employees
     ws_left = wb.create_sheet("LEFT_Employees")
+    if st_f == "LEFT":
+        wb.remove(ws_mst)
+        mst_rows = []
     left_headers = ["Sr No", "Emp ID", "Name", "Department", "Company", "Source"]
     for idx, title in enumerate(left_headers, start=1):
         c = ws_left.cell(row=1, column=idx, value=title)
@@ -5407,11 +5415,15 @@ _HR_EXPORT_HEADERS = [
 def export_hr_master_workbook(
     out_path: str,
     db_file: Path | None = None,
+    status_filter: str = "ALL",
 ) -> dict[str, object]:
     """Export full 54-column multi-sheet HR Master workbook with dynamic Excel formulas and EMP Count."""
-    rows = list_hr_master_details(include_left=True, db_file=db_file)
+    st_f = (status_filter or "ALL").strip().upper()
+    rows = list_hr_master_details(include_left=(st_f != "ACTIVE"), db_file=db_file)
+    if st_f == "LEFT":
+        rows = [r for r in rows if r.get("is_left")]
     if not rows:
-        raise ValueError("No HR Master records found in database. Import the HR Master workbook first.")
+        raise ValueError("No HR Master records found for the selected filter.")
 
     wb = openpyxl.Workbook()
     wb.remove(wb.active)
