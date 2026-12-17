@@ -3970,6 +3970,24 @@ class AttendanceApp(tk.Tk):
         if not bulk_path:
             return
         sheet_path = self.mst_sheet_var.get().strip() or None
+        bulk_groups = [
+            ("MIS / ESSL Name", ["name"]),
+            ("Department", ["dept"]),
+            ("Company", ["company"]),
+            ("Type (ESSL/EFSR)", ["emp_type"]),
+            ("Region", ["region"]),
+            ("Base Location", ["base_location"]),
+            ("CO Applicable", ["co_applicable"]),
+            ("Scheme", ["scheme"]),
+            ("E-mail", ["email"]),
+        ]
+        choice = self._ask_excel_update_fields_dialog(
+            f"Bulk Upload Options — {Path(bulk_path).name}",
+            bulk_groups,
+        )
+        if choice is None:
+            return
+        only_blanks, sel_fields = choice
         confirm_msg = f"Process bulk ADD / UPDATE / LEFT from:\n{Path(bulk_path).name}"
         if sheet_path:
             confirm_msg += f"\n\nAlso update attendance sheet:\n{sheet_path}"
@@ -3981,7 +3999,10 @@ class AttendanceApp(tk.Tk):
 
         def worker() -> None:
             try:
-                res = process_bulk_employee_file(bulk_path, self.policy, sheet_path=sheet_path, log_cb=self._log)
+                res = process_bulk_employee_file(
+                    bulk_path, self.policy, sheet_path=sheet_path, log_cb=self._log,
+                    only_fill_blanks=only_blanks, update_fields=sel_fields,
+                )
                 save_config(self.policy)
                 self.after(0, self._refresh_master_tree)
                 self.after(0, lambda: self.stats_lbl.configure(text=self._stats_text()))
@@ -8150,6 +8171,106 @@ class AttendanceApp(tk.Tk):
         _populate()
 
     # ── HR Master Import/Export & Review/Confirmation Mail Center ──
+    def _ask_excel_update_fields_dialog(
+        self,
+        title: str,
+        field_groups: list[tuple[str, list[str]]],
+    ) -> tuple[bool, set[str] | None] | None:
+        """Ask user whether to fill blank fields only or overwrite specific selected fields (with confirmation)."""
+        dlg = tk.Toplevel(self)
+        dlg.title(title)
+        self._setup_modal_dialog(dlg, allow_minmax=True)
+
+        wrap = ttk.Frame(dlg, style="Card.TFrame", padding=14)
+        wrap.pack(fill="both", expand=True)
+
+        v_mode = tk.StringVar(value="blanks")
+        ttk.Label(
+            wrap,
+            text="Choose how existing employee records should be handled during Excel upload:",
+            style="Title.TLabel",
+        ).pack(anchor="w", pady=(0, 8))
+
+        rb1 = ttk.Radiobutton(
+            wrap,
+            text="Safe Mode: Add New Employees + Fill Blank Fields Only (Never overwrite existing values)",
+            variable=v_mode, value="blanks",
+        )
+        rb1.pack(anchor="w", pady=2)
+        rb2 = ttk.Radiobutton(
+            wrap,
+            text="Overwrite Only Selected Fields on Existing Employees (requires confirmation)",
+            variable=v_mode, value="selected",
+        )
+        rb2.pack(anchor="w", pady=(2, 8))
+
+        lf = ttk.LabelFrame(wrap, text="Select Fields Allowed to Overwrite", style="Card.TLabelframe", padding=10)
+        lf.pack(fill="both", expand=True)
+
+        bar = ttk.Frame(lf, style="Card.TFrame")
+        bar.pack(fill="x", pady=(0, 6))
+        grp_vars: list[tuple[tk.BooleanVar, list[str], str]] = []
+
+        def _toggle_all(on: bool) -> None:
+            v_mode.set("selected")
+            for bv, _cols, _lbl in grp_vars:
+                bv.set(on)
+
+        ttk.Button(bar, text="Select All", style="Secondary.TButton", command=lambda: _toggle_all(True)).pack(side="left", padx=(0, 6))
+        ttk.Button(bar, text="Clear All", style="Secondary.TButton", command=lambda: _toggle_all(False)).pack(side="left")
+
+        grid_f = ttk.Frame(lf, style="Card.TFrame")
+        grid_f.pack(fill="both", expand=True)
+        for idx, (lbl, cols) in enumerate(field_groups):
+            bv = tk.BooleanVar(value=False)
+            grp_vars.append((bv, cols, lbl))
+            r_i, c_i = divmod(idx, 2)
+            cb = ttk.Checkbutton(
+                grid_f, text=lbl, variable=bv, style="Card.TCheckbutton",
+                command=lambda: v_mode.set("selected"),
+            )
+            cb.grid(row=r_i, column=c_i, sticky="w", padx=8, pady=3)
+
+        result: dict[str, tuple[bool, set[str] | None] | None] = {"val": None}
+
+        def _proceed() -> None:
+            if v_mode.get() == "blanks":
+                result["val"] = (True, None)
+                dlg.destroy()
+                return
+            chosen_cols: set[str] = set()
+            chosen_lbls: list[str] = []
+            for bv, cols, lbl in grp_vars:
+                if bv.get():
+                    chosen_cols.update(cols)
+                    chosen_lbls.append(lbl)
+            if not chosen_cols:
+                messagebox.showwarning("No Fields Selected", "Select at least one field to overwrite, or choose Safe Mode (Fill Blank Fields Only).", parent=dlg)
+                return
+            if not messagebox.askyesno(
+                "Confirm Overwrite",
+                f"Are you sure you want to overwrite these field(s) on existing employee records?\n\n"
+                f"• {', '.join(chosen_lbls)}\n\n"
+                "Unselected fields will remain untouched.",
+                parent=dlg,
+            ):
+                return
+            result["val"] = (False, chosen_cols)
+            dlg.destroy()
+
+        bf = ttk.Frame(wrap, style="Card.TFrame")
+        bf.pack(fill="x", pady=(10, 0))
+        ttk.Button(bf, text="Cancel", style="Secondary.TButton", command=dlg.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(bf, text="Proceed with Upload", style="Primary.TButton", command=_proceed).pack(side="right")
+
+        dlg.update_idletasks()
+        dw = max(620, dlg.winfo_reqwidth() + 24)
+        dh = max(360, dlg.winfo_reqheight() + 20)
+        dlg.minsize(dw, dh)
+        dlg.geometry(f"{dw}x{dh}")
+        self.wait_window(dlg)
+        return result["val"]
+
     def _import_hr_master_excel(self) -> None:
         path = filedialog.askopenfilename(
             title="Select Full HR Master Workbook (.xlsx)",
@@ -8157,11 +8278,39 @@ class AttendanceApp(tk.Tk):
         )
         if not path:
             return
+        hr_groups = [
+            ("Employee Name & Father/Husband", ["emp_name_aadhar", "father_husband_name"]),
+            ("Department & Region", ["department", "region"]),
+            ("Designation & Reporting Manager", ["designation", "reporting_manager"]),
+            ("Location (HR) & Company", ["location", "company"]),
+            ("DOJ & DOB", ["doj", "dob"]),
+            ("Gender, Marital & Blood Group", ["gender", "marital_status", "blood_group"]),
+            ("Commitment, Salary Type, GMC & Scheme", ["commitment", "salary_type", "gmc_gpa", "scheme_other_status"]),
+            ("Mobile & E-mail", ["mobile_personal", "mobile_official", "email_personal", "email_official"]),
+            ("Emergency & Family Details", ["emergency_contact_name", "emergency_contact_relation", "emergency_contact_number", "family_details"]),
+            ("Aadhar & PAN", ["aadhar_no", "pan_no"]),
+            ("PF, ESIC, UAN & MLWF", ["pf_applicable", "esic_applicable", "uan_no", "esic_no", "mlwf_lin_no"]),
+            ("Bank Details (Old & Mar 26)", ["bank_name", "branch", "account_no", "ifsc_code", "new_bank_ac", "new_ifsc"]),
+            ("Addresses (Permanent / Present / Comm)", ["permanent_address", "present_address", "comm_address"]),
+            ("3M / 6M Review & Confirmation", ["review_3m_date", "review_3m_conducted", "review_6m_date", "review_6m_conducted", "confirmation_date"]),
+            ("Qualification, Docs & File Allocation", ["highest_qualification", "educational_docs", "original_doc_submitted", "file_allocation"]),
+            ("Exit Date & Left Status", ["date_of_exit", "is_left", "source_sheet"]),
+        ]
+        choice = self._ask_excel_update_fields_dialog(
+            f"HR Master Import Options — {Path(path).name}",
+            hr_groups,
+        )
+        if choice is None:
+            return
+        only_blanks, sel_fields = choice
         uname = str((self.current_user or {}).get("username", "") or "")
         try:
             self.status_var.set("Importing HR Master...")
             self.update_idletasks()
-            res = import_hr_master_workbook(path, policy=self.policy, updated_by=uname)
+            res = import_hr_master_workbook(
+                path, policy=self.policy, updated_by=uname,
+                only_fill_blanks=only_blanks, update_fields=sel_fields,
+            )
             save_config(self.policy)
             invalidate_master_cache()
             self._refresh_master_tree()

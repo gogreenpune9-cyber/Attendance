@@ -2646,6 +2646,8 @@ def process_bulk_employee_file(
     policy: PolicyConfig,
     sheet_path: str | None = None,
     log_cb: Callable[[str], None] | None = None,
+    only_fill_blanks: bool = False,
+    update_fields: set[str] | None = None,
 ) -> dict[str, object]:
     """Process a bulk ADD/UPDATE/LEFT Excel file against Master/LEFT config and optional sheet."""
     def log(msg: str) -> None:
@@ -2792,7 +2794,30 @@ def process_bulk_employee_file(
             if not mis_name:
                 errors.append(f"Row {r_num} ({emp_id}): MIS Name is required for UPDATE.")
                 continue
+            old_rec = merged_master(policy).get(nid)
+            if old_rec:
+                old_mis, old_dept, old_essl, old_raw, old_tp, old_cp, old_rg, old_bl, old_co, old_sc = old_rec
+                def _pick_b(fk: str, old_v: str, new_v: str) -> str:
+                    if only_fill_blanks:
+                        return old_v if str(old_v or "").strip() else new_v
+                    if update_fields is not None and fk not in update_fields:
+                        return old_v
+                    return new_v or old_v
+                mis_name = _pick_b("name", old_mis, mis_name)
+                dept = _pick_b("dept", old_dept, dept)
+                essl_name = _pick_b("name", old_essl, essl_name)
+                emp_type = _pick_b("emp_type", old_tp, emp_type)
+                comp = _pick_b("company", old_cp, comp)
+                emp_region = _pick_b("region", old_rg, emp_region)
+                emp_base = _pick_b("base_location", old_bl, emp_base)
+                emp_co = _pick_b("co_applicable", old_co, emp_co)
+                emp_scheme = _pick_b("scheme", old_sc, emp_scheme)
+                if only_fill_blanks and str(policy.emp_emails.get(nid, "")).strip():
+                    emp_email = ""
+                elif update_fields is not None and "email" not in update_fields:
+                    emp_email = ""
             policy.custom_master[nid] = (mis_name, dept, essl_name, emp_id, emp_type, comp, emp_region, emp_base, emp_co, emp_scheme)
+            invalidate_master_cache()
             if emp_email:
                 policy.emp_emails[nid] = emp_email
             updated += 1
@@ -5163,6 +5188,8 @@ def import_hr_master_workbook(
     policy: PolicyConfig | None = None,
     updated_by: str = "",
     db_file: Path | None = None,
+    only_fill_blanks: bool = False,
+    update_fields: set[str] | None = None,
 ) -> dict[str, object]:
     """Import full multi-sheet HR Master workbook into hr_master_details while preserving existing DB columns."""
     backup_database_snapshot("pre_hr_import", db_file=db_file)
@@ -5324,6 +5351,29 @@ def import_hr_master_workbook(
         if added_to_master:
             invalidate_master_cache()
         sync_master_to_db(policy, db_file=db_file)
+
+    # Merge safely against existing hr_master_details so existing records are never overwritten unintentionally
+    if records and (only_fill_blanks or update_fields is not None):
+        existing_hr = {str(r["emp_id"]): r for r in list_hr_master_details(include_left=True, db_file=db_file)}
+        merged_records: list[dict] = []
+        skip_merge_keys = {"emp_id", "raw_emp_id", "updated_at", "updated_by"}
+        for rec in records:
+            old = existing_hr.get(str(rec.get("emp_id", "")))
+            if not old:
+                merged_records.append(rec)
+                continue
+            new_rec = dict(old)
+            for k, v in rec.items():
+                if k in skip_merge_keys:
+                    continue
+                if only_fill_blanks:
+                    if not str(old.get(k, "") or "").strip() and str(v or "").strip():
+                        new_rec[k] = v
+                elif update_fields is not None:
+                    if k in update_fields:
+                        new_rec[k] = v
+            merged_records.append(new_rec)
+        records = merged_records
 
     db_res = upsert_hr_master_details(records, updated_by=updated_by, db_file=db_file)
     return {
