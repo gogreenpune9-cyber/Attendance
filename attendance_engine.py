@@ -5382,6 +5382,8 @@ def import_hr_master_workbook(
                 emp_name = str(row_dict.get("emp_name_aadhar", "") or "").strip()
                 if not raw_id and not emp_name:
                     continue
+                if raw_id.isdigit() and emp_name.isdigit() and int(raw_id) < 100 and int(emp_name) < 100:
+                    continue
                 nid = norm_id(raw_id) or re.sub(r"\s+", "_", emp_name.upper())
                 if not nid or nid.lower() in {"employee_id", "emp_id"}:
                     continue
@@ -5393,10 +5395,43 @@ def import_hr_master_workbook(
                 ex_comp = str(row_dict.pop("excel_company", "") or "").strip().upper()
                 if ex_comp:
                     row_dict["company"] = ex_comp
+                if str(row_dict.get("company") or "").strip().upper() == "TAGID":
+                    row_dict["company"] = "TAG ID"
                 if row_dict.get("department"):
                     row_dict["department"] = normalize_department(str(row_dict["department"]))
                 if row_dict.get("designation"):
                     row_dict["designation"] = normalize_designation(str(row_dict["designation"]))
+                if row_dict.get("gender"):
+                    g_s = str(row_dict["gender"]).strip().lower()
+                    row_dict["gender"] = "Male" if g_s == "male" else ("Female" if g_s == "female" else str(row_dict["gender"]).strip())
+                if row_dict.get("marital_status"):
+                    m_s = str(row_dict["marital_status"]).strip().lower()
+                    row_dict["marital_status"] = {"married": "Married", "unmarried": "Unmarried", "single": "Single", "divorced": "Divorced"}.get(m_s, str(row_dict["marital_status"]).strip())
+                if row_dict.get("blood_group"):
+                    bg_s = re.sub(r"\s+", "", str(row_dict["blood_group"]).strip()).upper()
+                    if re.fullmatch(r"[A-Z]{5}\d{4}[A-Z]", bg_s):
+                        if not row_dict.get("pan_no"):
+                            row_dict["pan_no"] = bg_s
+                        row_dict["blood_group"] = ""
+                    else:
+                        row_dict["blood_group"] = bg_s if bg_s != "DON'TKNOW" else "Don't Know"
+                for app_k in ("pf_applicable", "esic_applicable"):
+                    av = str(row_dict.get(app_k) or "").strip()
+                    if av.lower() in ("yes", "no", "na"):
+                        row_dict[app_k] = av.upper()
+                if row_dict.get("reporting_manager"):
+                    rm_s = re.sub(r"\s+", " ", str(row_dict["reporting_manager"])).strip()
+                    _RM_CASE = {
+                        "akshay kadhane": "Akshay Kadhane",
+                        "arvind abhonkar": "Arvind Abhonkar",
+                        "bala s": "Bala S",
+                        "jitendra wagh": "Jitendra Wagh",
+                        "kiran kadam": "Kiran Kadam",
+                        "nathuram kavar": "Nathuram Kavar",
+                        "satyam prakash": "Satyam Prakash",
+                        "shekhar khatal": "Shekhar Khatal",
+                    }
+                    row_dict["reporting_manager"] = _RM_CASE.get(rm_s.lower(), rm_s)
 
                 # Auto-calculate 3M, 6M, and Confirmation dates from DOJ if missing
                 doj_s = str(row_dict.get("doj", "") or "").strip()
