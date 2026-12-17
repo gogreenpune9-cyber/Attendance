@@ -3190,7 +3190,10 @@ class AttendanceApp(tk.Tk):
             ("exit_dt", "Exit Date", 88, "center", False),
             ("status", "Status", 105, "w", False),
         ):
-            self.mst_tree.heading(col, text=title, command=(lambda c=col: self._sort_mst_by_col(c)) if col != "sel" else None)
+            if col != "sel":
+                self.mst_tree.heading(col, text=title, command=lambda c=col: self._sort_mst_by_col(c))
+            else:
+                self.mst_tree.heading(col, text=title)
             self.mst_tree.column(col, width=w, minwidth=w, anchor=anc, stretch=stc)
 
         self.mst_tree.tag_configure("odd", background="#F8FAFC")
