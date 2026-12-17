@@ -56,6 +56,7 @@ from attendance_db import (
     list_companies,
     list_comp_offs,
     list_deviations,
+    list_employee_transfers,
     list_hr_master_details,
     list_hr_review_forms,
     list_locked_months,
@@ -70,6 +71,7 @@ from attendance_db import (
     parse_permissions_str,
     publish_app_release_to_db,
     query_final_attendance_summary,
+    record_employee_transfer,
     remove_skipped_generation_employees,
     reset_app_user_password,
     save_hr_review_form,
@@ -87,6 +89,7 @@ from attendance_db import (
 from attendance_engine import (
     ACTIVE_SCHEMES,
     ALL_STATUS_CODES,
+    CUSTOM_EMP_REPORT_FIELDS,
     STATUS_COLORS,
     add_employee_to_sheet,
     apply_leave_or_override,
@@ -98,6 +101,7 @@ from attendance_engine import (
     export_admin_audit_logs_excel,
     export_comp_off_report,
     export_company_mapping_excel,
+    export_custom_employee_master_report,
     export_employee_statement,
     export_final_attendance_from_db,
     export_hr_master_template,
@@ -601,7 +605,7 @@ class AttendanceApp(tk.Tk):
             ("\u21BB  2. Update Finalised", "2. Update Finalised", "Sync dates, Master Type & employee updates into existing Excel"),
             ("\u2699  3. Rules & Lists", "3. Rules & Lists", "Configure timings, grace limits, holidays, exclusions & colors"),
             ("\U0001F4C5  4. Leave / WFH", "4. Leave / WFH", "Apply Leave, WFH, CO, or bulk overrides with Sandwich Policy"),
-            ("\U0001F465  5. Employees & LEFT", "5. Employees & LEFT", "Manage Master employees, Scheme, Region, Bulk upload & LEFT"),
+            ("\U0001F465  5. Employee Master", "5. Employee Master", "Manage Employee Master, Transfers, Reports, Bulk upload & LEFT"),
             ("\u2709  6. Send Mail", "6. Send Mail", "Scan register deviations and send proof emails via Outlook/SMTP"),
             ("\u26A0  7. Deviations", "7. Deviations", "Track pending/completed attendance deviations in SQLite"),
             ("\U0001F381  8. Comp-OFF Register", "8. Comp-OFF Register", "Track 90-day Comp-OFF grants, dashboard & auto-utilisation"),
@@ -3011,7 +3015,7 @@ class AttendanceApp(tk.Tk):
     # ------------------------------------------------------------------
     def _build_left_manager_tab(self) -> None:
         tab = ttk.Frame(self.nb, style="Card.TFrame")
-        self.nb.add(tab, text="5. Employees & LEFT")
+        self.nb.add(tab, text="5. Employee Master")
 
         wrap = ttk.Frame(tab, style="Card.TFrame", padding=14)
         wrap.pack(fill="both", expand=True)
@@ -3096,6 +3100,14 @@ class AttendanceApp(tk.Tk):
         ttk.Button(
             bot_acts, text="Reviews & Confirmations...", style="Primary.TButton",
             command=self._open_hr_reviews_confirmations_dialog,
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            bot_acts, text="Transfer Employee...", style="Secondary.TButton",
+            command=self._open_transfer_employee_dialog,
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            bot_acts, text="Custom Report (.xlsx)...", style="Secondary.TButton",
+            command=self._open_custom_emp_report_dialog,
         ).pack(side="left")
 
         cols = (
@@ -6756,6 +6768,10 @@ class AttendanceApp(tk.Tk):
             command=lambda: self._open_full_employee_editor(nid),
         )
         menu.add_command(
+            label="Transfer Employee (Dept / Base Loc / Region)...",
+            command=lambda: self._open_transfer_employee_dialog([nid]),
+        )
+        menu.add_command(
             label="Mark as LEFT (with Date of Exit)...",
             command=lambda: self._quick_mark_left_with_exit_date(nid),
         )
@@ -8478,6 +8494,302 @@ class AttendanceApp(tk.Tk):
         _reload_all()
         if 0 <= initial_tab < 4:
             nb.select(initial_tab)
+
+    def _open_custom_emp_report_dialog(self) -> None:
+        """Export Employee Master report filtered by Company, Region, Reporting Manager, and selected fields."""
+        is_admin = bool(self.current_user and str(self.current_user.get("role", "")) == "Admin")
+        hr_rows = list_hr_master_details(include_left=True)
+        mst_map = merged_master(self.policy)
+        regions = sorted({
+            *{str(r.get("region") or "").strip() for r in hr_rows if str(r.get("region") or "").strip()},
+            *{str(rec[6] or "").strip() for rec in mst_map.values() if str(rec[6] or "").strip()},
+        })
+        managers = sorted({str(r.get("reporting_manager") or "").strip() for r in hr_rows if str(r.get("reporting_manager") or "").strip()})
+
+        dlg = tk.Toplevel(self)
+        dlg.title("Custom Employee Master Report (.xlsx)")
+        self._setup_modal_dialog(dlg, width=720, height=580, allow_minmax=True)
+
+        wrap = ttk.Frame(dlg, style="Card.TFrame", padding=14)
+        wrap.pack(fill="both", expand=True)
+
+        flt = ttk.LabelFrame(wrap, text="Report Filters (Region-wise / Reporting Manager-wise / Status)", style="Card.TLabelframe", padding=10)
+        flt.pack(fill="x", pady=(0, 10))
+        flt.columnconfigure(1, weight=1)
+        flt.columnconfigure(3, weight=1)
+
+        v_comp = tk.StringVar(value="ALL")
+        v_reg = tk.StringVar(value="ALL")
+        v_mgr = tk.StringVar(value="ALL")
+        v_st = tk.StringVar(value="Active Only")
+
+        ttk.Label(flt, text="Company:", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=4, padx=(0, 6))
+        ttk.Combobox(flt, textvariable=v_comp, values=get_company_codes(include_all=True, include_none=True), state="readonly").grid(row=0, column=1, sticky="ew", pady=4, padx=(0, 12))
+        ttk.Label(flt, text="Region:", style="Card.TLabel").grid(row=0, column=2, sticky="w", pady=4, padx=(0, 6))
+        ttk.Combobox(flt, textvariable=v_reg, values=["ALL"] + regions, state="readonly").grid(row=0, column=3, sticky="ew", pady=4)
+
+        ttk.Label(flt, text="Reporting / Regional Mgr:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4, padx=(0, 6))
+        ttk.Combobox(flt, textvariable=v_mgr, values=["ALL"] + managers, state="readonly").grid(row=1, column=1, sticky="ew", pady=4, padx=(0, 12))
+        ttk.Label(flt, text="Status:", style="Card.TLabel").grid(row=1, column=2, sticky="w", pady=4, padx=(0, 6))
+        ttk.Combobox(flt, textvariable=v_st, values=["Active Only", "LEFT Only", "All"], state="readonly").grid(row=1, column=3, sticky="ew", pady=4)
+
+        fld_lf = ttk.LabelFrame(wrap, text="Select Employee Master Fields to Include", style="Card.TLabelframe", padding=10)
+        fld_lf.pack(fill="both", expand=True)
+
+        sel_bar = ttk.Frame(fld_lf, style="Card.TFrame")
+        sel_bar.pack(fill="x", pady=(0, 6))
+        field_vars: dict[str, tk.BooleanVar] = {}
+
+        def _set_fields(mode: str) -> None:
+            for fk, _lbl, def_on in CUSTOM_EMP_REPORT_FIELDS:
+                if mode == "all":
+                    field_vars[fk].set(True)
+                elif mode == "none":
+                    field_vars[fk].set(fk in ("raw_emp_id", "name"))
+                else:
+                    field_vars[fk].set(def_on)
+
+        ttk.Button(sel_bar, text="Select All", style="Secondary.TButton", command=lambda: _set_fields("all")).pack(side="left", padx=(0, 6))
+        ttk.Button(sel_bar, text="Default Fields", style="Secondary.TButton", command=lambda: _set_fields("default")).pack(side="left", padx=(0, 6))
+        ttk.Button(sel_bar, text="Minimal (ID + Name)", style="Secondary.TButton", command=lambda: _set_fields("none")).pack(side="left")
+
+        grid_f = ttk.Frame(fld_lf, style="Card.TFrame")
+        grid_f.pack(fill="both", expand=True)
+        for idx, (fk, lbl, def_on) in enumerate(CUSTOM_EMP_REPORT_FIELDS):
+            bv = tk.BooleanVar(value=def_on)
+            field_vars[fk] = bv
+            r_i, c_i = divmod(idx, 3)
+            ttk.Checkbutton(grid_f, text=lbl, variable=bv, style="Card.TCheckbutton").grid(row=r_i, column=c_i, sticky="w", padx=6, pady=2)
+
+        def _export() -> None:
+            chosen = [fk for fk, _lbl, _d in CUSTOM_EMP_REPORT_FIELDS if field_vars[fk].get()]
+            if not chosen:
+                messagebox.showwarning("No Fields", "Select at least one field to export.", parent=dlg)
+                return
+            out_p = filedialog.asksaveasfilename(
+                parent=dlg, title="Save Custom Employee Master Report (.xlsx)",
+                defaultextension=".xlsx",
+                initialfile=f"Employee_Master_Report_{dt_mod.date.today().strftime('%d-%b-%Y')}.xlsx",
+                filetypes=[("Excel files", "*.xlsx")],
+            )
+            if not out_p:
+                return
+            try:
+                res = export_custom_employee_master_report(
+                    out_path=out_p, policy=self.policy, selected_fields=chosen,
+                    company=v_comp.get(), region=v_reg.get(), reporting_manager=v_mgr.get(),
+                    status_filter=v_st.get(), allow_unmasked_pii=is_admin,
+                )
+                self._audit("EXPORTED", "Employee Master Report", Path(out_p).name, f"rows={res['rows']}, fields={res['fields']}")
+                messagebox.showinfo("Exported", f"Exported {res['rows']} employee(s) with {res['fields']} column(s) to:\n{out_p}", parent=dlg)
+            except Exception as exc:
+                messagebox.showerror("Export Error", self._friendly_error(exc), parent=dlg)
+
+        bf = ttk.Frame(wrap, style="Card.TFrame")
+        bf.pack(fill="x", pady=(10, 0))
+        ttk.Button(bf, text="Close", style="Secondary.TButton", command=dlg.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(bf, text="Download Report (.xlsx)", style="Primary.TButton", command=_export).pack(side="right")
+
+    def _open_transfer_employee_dialog(self, preset_nids: list[str] | None = None) -> None:
+        """Transfer selected/checked employee(s) (Department, Base Location, Region, Reporting Manager, Company) with history."""
+        nids = list(preset_nids or [])
+        if not nids:
+            nids = sorted(self.mst_checked_ids)
+        if not nids and hasattr(self, "mst_tree"):
+            sel = self.mst_tree.selection()
+            if sel:
+                vals = self.mst_tree.item(sel[0], "values")
+                if vals and len(vals) > 1:
+                    nids = [norm_id(str(vals[1]))]
+        if not nids:
+            messagebox.showwarning("Select Employee", "Select or check one or more employees in 5. Employee Master first.")
+            return
+
+        mst_map = merged_master(self.policy)
+        hr_map = {str(r["emp_id"]): r for r in list_hr_master_details(include_left=True)}
+        uname = str((self.current_user or {}).get("username", "") or "")
+
+        dlg = tk.Toplevel(self)
+        dlg.title(f"Transfer Employee — {len(nids)} Selected")
+        self._setup_modal_dialog(dlg, width=760, height=560, allow_minmax=True)
+
+        outer = ttk.Frame(dlg, style="Card.TFrame", padding=12)
+        outer.pack(fill="both", expand=True)
+        nb = ttk.Notebook(outer)
+        nb.pack(fill="both", expand=True)
+
+        t1 = ttk.Frame(nb, style="Card.TFrame", padding=12)
+        nb.add(t1, text="1. Transfer Details")
+        t1.columnconfigure(1, weight=1)
+
+        if len(nids) == 1:
+            nid0 = nids[0]
+            rec0 = mst_map.get(nid0)
+            hr0 = hr_map.get(nid0, {})
+            cur_nm = (rec0[0] or rec0[2]) if rec0 else str(hr0.get("emp_name_aadhar") or nid0)
+            cur_comp = (rec0[5] if rec0 else str(hr0.get("company") or ""))
+            cur_dept = (rec0[1] if rec0 else str(hr0.get("department") or ""))
+            cur_base = (rec0[7] if rec0 else "")
+            cur_reg = (rec0[6] if rec0 else str(hr0.get("region") or ""))
+            cur_mgr = str(hr0.get("reporting_manager") or "")
+            cur_desig = str(hr0.get("designation") or "")
+            cur_loc_hr = str(hr0.get("location") or "")
+            hdr_txt = f"Transferring: {nid0} — {cur_nm}\nCurrent: Company={cur_comp} | Dept={cur_dept} | Base Loc={cur_base} | Region={cur_reg} | Manager={cur_mgr}"
+        else:
+            cur_comp, cur_dept, cur_base, cur_reg, cur_mgr, cur_desig, cur_loc_hr = "", "", "", "", "", "", ""
+            hdr_txt = f"Bulk Transfer for {len(nids)} checked employee(s). Leave any field blank / '(Keep Existing)' to keep current value."
+
+        ttk.Label(t1, text=hdr_txt, style="Card.TLabel", font=("Segoe UI", 9, "bold"), justify="left").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
+
+        v_eff = tk.StringVar(value=dt_mod.date.today().strftime("%d-%b-%Y"))
+        v_comp = tk.StringVar(value=cur_comp if len(nids) == 1 and cur_comp else "(Keep Existing)")
+        v_dept = tk.StringVar(value=cur_dept)
+        v_base = tk.StringVar(value=cur_base)
+        v_reg = tk.StringVar(value=cur_reg)
+        v_mgr = tk.StringVar(value=cur_mgr)
+        v_desig = tk.StringVar(value=cur_desig)
+        v_loc_hr = tk.StringVar(value=cur_loc_hr)
+        v_rem = tk.StringVar()
+
+        ttk.Label(t1, text="Effective Date (DD-MMM-YYYY):", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Entry(t1, textvariable=v_eff).grid(row=1, column=1, sticky="ew", padx=8, pady=4)
+        ttk.Label(t1, text="New Company:", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=4)
+        ttk.Combobox(t1, textvariable=v_comp, values=["(Keep Existing)"] + get_company_codes(include_none=False), state="readonly").grid(row=2, column=1, sticky="ew", padx=8, pady=4)
+        for ri, (lbl, var) in enumerate((
+            ("New Department:", v_dept),
+            ("New Base Location:", v_base),
+            ("New Region:", v_reg),
+            ("New Reporting Manager:", v_mgr),
+            ("New Designation:", v_desig),
+            ("New Location (HR):", v_loc_hr),
+            ("Transfer Remarks:", v_rem),
+        ), start=3):
+            ttk.Label(t1, text=lbl, style="Card.TLabel").grid(row=ri, column=0, sticky="w", pady=4)
+            ttk.Entry(t1, textvariable=var).grid(row=ri, column=1, sticky="ew", padx=8, pady=4)
+
+        # Tab 2: Transfer History
+        t2 = ttk.Frame(nb, style="Card.TFrame", padding=10)
+        nb.add(t2, text="2. Transfer History")
+        tr_cols = ("eff", "emp_id", "name", "comp", "dept", "base", "reg", "mgr", "by", "rem")
+        tr_tf = ttk.Frame(t2, style="Card.TFrame")
+        tr_tf.pack(fill="both", expand=True)
+        tr_tf.rowconfigure(0, weight=1)
+        tr_tf.columnconfigure(0, weight=1)
+        tr_tree = ttk.Treeview(tr_tf, columns=tr_cols, show="headings", style="Modern.Treeview")
+        for c, h, w in (
+            ("eff", "Effective Date", 95), ("emp_id", "Emp ID", 68), ("name", "Employee Name", 150),
+            ("comp", "Company (From -> To)", 130), ("dept", "Department (From -> To)", 160),
+            ("base", "Base Loc (From -> To)", 150), ("reg", "Region (From -> To)", 120),
+            ("mgr", "Manager (From -> To)", 150), ("by", "By", 75), ("rem", "Remarks", 140),
+        ):
+            tr_tree.heading(c, text=h)
+            tr_tree.column(c, width=w, minwidth=w, anchor="w")
+        sb_ty = ttk.Scrollbar(tr_tf, orient="vertical", command=tr_tree.yview)
+        sb_tx = ttk.Scrollbar(tr_tf, orient="horizontal", command=tr_tree.xview)
+        tr_tree.configure(yscrollcommand=sb_ty.set, xscrollcommand=sb_tx.set)
+        tr_tree.grid(row=0, column=0, sticky="nsew")
+        sb_ty.grid(row=0, column=1, sticky="ns")
+        sb_tx.grid(row=1, column=0, sticky="ew")
+
+        def _load_history() -> None:
+            for iid in tr_tree.get_children():
+                tr_tree.delete(iid)
+            hist = list_employee_transfers(emp_id=nids[0] if len(nids) == 1 else "")
+            for hrow in hist:
+                tr_tree.insert("", "end", values=(
+                    fmt_dmy(hrow.get("effective_date", "")),
+                    hrow.get("raw_emp_id") or hrow.get("emp_id"),
+                    hrow.get("emp_name", ""),
+                    f"{hrow.get('from_company', '')} -> {hrow.get('to_company', '')}",
+                    f"{hrow.get('from_dept', '')} -> {hrow.get('to_dept', '')}",
+                    f"{hrow.get('from_base_loc', '')} -> {hrow.get('to_base_loc', '')}",
+                    f"{hrow.get('from_region', '')} -> {hrow.get('to_region', '')}",
+                    f"{hrow.get('from_manager', '')} -> {hrow.get('to_manager', '')}",
+                    hrow.get("transferred_by", ""),
+                    hrow.get("remarks", ""),
+                ))
+            self._autofit_tree_columns(tr_tree)
+
+        _load_history()
+
+        def _apply_transfer() -> None:
+            eff_iso = parse_dmy_to_iso(v_eff.get().strip())
+            n_comp = v_comp.get().strip()
+            n_dept = v_dept.get().strip()
+            n_base = v_base.get().strip()
+            n_reg = v_reg.get().strip()
+            n_mgr = v_mgr.get().strip()
+            n_desig = v_desig.get().strip()
+            n_loc_hr = v_loc_hr.get().strip()
+            rem = v_rem.get().strip()
+
+            t_logs: list[dict] = []
+            hr_upds: list[dict] = []
+            for nid in nids:
+                rec = mst_map.get(nid)
+                hr = dict(hr_map.get(nid, {}))
+                old_nm = (rec[0] or rec[2]) if rec else str(hr.get("emp_name_aadhar") or nid)
+                raw_id = (rec[3] or nid) if rec else str(hr.get("raw_emp_id") or nid)
+                old_dept = (rec[1] if rec else str(hr.get("department") or ""))
+                old_es = (rec[2] if rec else old_nm)
+                old_tp = (rec[4] if rec else "ESSL")
+                old_comp = (rec[5] if rec else str(hr.get("company") or "NONE"))
+                old_reg = (rec[6] if rec else str(hr.get("region") or ""))
+                old_base = (rec[7] if rec else "")
+                old_co = (rec[8] if rec else "No")
+                old_sch = (rec[9] if rec else str(hr.get("scheme_other_status") or ""))
+                old_mgr = str(hr.get("reporting_manager") or "")
+                old_desig = str(hr.get("designation") or "")
+                old_loc_hr = str(hr.get("location") or "")
+
+                to_comp = old_comp if n_comp in ("", "(Keep Existing)") else n_comp.upper()
+                to_dept = n_dept or old_dept
+                to_base = n_base or old_base
+                to_reg = n_reg or old_reg
+                to_mgr = n_mgr or old_mgr
+                to_desig = n_desig or old_desig
+                to_loc_hr = n_loc_hr or old_loc_hr
+
+                self.policy.custom_master[nid] = (
+                    old_nm, to_dept, old_es, raw_id, old_tp, to_comp, to_reg, to_base, old_co, old_sch,
+                )
+                hr["emp_id"] = nid
+                hr["raw_emp_id"] = raw_id
+                hr["emp_name_aadhar"] = str(hr.get("emp_name_aadhar") or old_nm)
+                hr["company"] = to_comp
+                hr["department"] = to_dept
+                hr["region"] = to_reg
+                hr["reporting_manager"] = to_mgr
+                hr["designation"] = to_desig
+                hr["location"] = to_loc_hr
+                hr_upds.append(hr)
+                t_logs.append({
+                    "emp_id": nid, "raw_emp_id": raw_id, "emp_name": old_nm, "effective_date": eff_iso,
+                    "from_company": old_comp, "to_company": to_comp,
+                    "from_dept": old_dept, "to_dept": to_dept,
+                    "from_base_loc": old_base, "to_base_loc": to_base,
+                    "from_region": old_reg, "to_region": to_reg,
+                    "from_manager": old_mgr, "to_manager": to_mgr,
+                    "from_designation": old_desig, "to_designation": to_desig,
+                    "from_location_hr": old_loc_hr, "to_location_hr": to_loc_hr,
+                    "remarks": rem,
+                })
+
+            invalidate_master_cache()
+            save_config(self.policy)
+            sync_master_to_db(self.policy)
+            upsert_hr_master_details(hr_upds, updated_by=uname)
+            record_employee_transfer(t_logs, transferred_by=uname)
+            self._audit("TRANSFER_EMP", "master_employees", f"{len(nids)} employee(s)", f"Eff={fmt_dmy(eff_iso)}, Dept={n_dept or '-'}, Base={n_base or '-'}, Region={n_reg or '-'}")
+            self._refresh_master_tree()
+            self._refresh_kpi_cards()
+            _load_history()
+            messagebox.showinfo("Transfer Saved", f"Transferred {len(nids)} employee(s) and recorded transfer history.", parent=dlg)
+
+        bf = ttk.Frame(outer, style="Card.TFrame")
+        bf.pack(fill="x", pady=(8, 0))
+        ttk.Button(bf, text="Close", style="Secondary.TButton", command=dlg.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(bf, text="Apply Transfer & Save History", style="Primary.TButton", command=_apply_transfer).pack(side="right")
 
 
 def main() -> None:

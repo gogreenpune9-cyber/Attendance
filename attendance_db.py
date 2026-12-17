@@ -492,6 +492,34 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS hr_employee_transfers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            emp_id TEXT NOT NULL,
+            raw_emp_id TEXT NOT NULL DEFAULT '',
+            emp_name TEXT NOT NULL DEFAULT '',
+            effective_date TEXT NOT NULL DEFAULT '',
+            from_company TEXT NOT NULL DEFAULT '',
+            to_company TEXT NOT NULL DEFAULT '',
+            from_dept TEXT NOT NULL DEFAULT '',
+            to_dept TEXT NOT NULL DEFAULT '',
+            from_base_loc TEXT NOT NULL DEFAULT '',
+            to_base_loc TEXT NOT NULL DEFAULT '',
+            from_region TEXT NOT NULL DEFAULT '',
+            to_region TEXT NOT NULL DEFAULT '',
+            from_manager TEXT NOT NULL DEFAULT '',
+            to_manager TEXT NOT NULL DEFAULT '',
+            from_designation TEXT NOT NULL DEFAULT '',
+            to_designation TEXT NOT NULL DEFAULT '',
+            from_location_hr TEXT NOT NULL DEFAULT '',
+            to_location_hr TEXT NOT NULL DEFAULT '',
+            remarks TEXT NOT NULL DEFAULT '',
+            transferred_by TEXT NOT NULL DEFAULT '',
+            transferred_at TEXT NOT NULL
+        )
+        """
+    )
     for idx_sql in (
         "CREATE INDEX IF NOT EXISTS idx_att_ym_comp ON attendance_records(year, month, company)",
         "CREATE INDEX IF NOT EXISTS idx_att_emp_ym ON attendance_records(emp_id, year, month)",
@@ -503,6 +531,7 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
         "CREATE INDEX IF NOT EXISTS idx_hr_conf ON hr_master_details(confirmation_date)",
         "CREATE INDEX IF NOT EXISTS idx_hr_left ON hr_master_details(is_left)",
         "CREATE INDEX IF NOT EXISTS idx_hr_rev_forms_emp ON hr_review_forms(emp_id, review_type)",
+        "CREATE INDEX IF NOT EXISTS idx_hr_transfers_emp ON hr_employee_transfers(emp_id, transferred_at)",
     ):
         conn.execute(idx_sql)
     conn.commit()
@@ -1534,7 +1563,7 @@ ALL_APP_PERMISSIONS: list[tuple[str, str]] = [
     ("update", "2. Update Finalised"),
     ("rules", "3. Rules & Lists"),
     ("leave", "4. Leave / WFH"),
-    ("employees", "5. Employees & LEFT"),
+    ("employees", "5. Employee Master"),
     ("mail", "6. Send Mail"),
     ("deviations", "7. Deviations"),
     ("comp_off", "8. Comp-OFF Register"),
@@ -2887,5 +2916,93 @@ def delete_hr_review_form(form_id: int, db_file: Path | None = None) -> int:
         cur = conn.execute("DELETE FROM hr_review_forms WHERE id = ?", (int(form_id),))
         conn.commit()
         return cur.rowcount
+    finally:
+        conn.close()
+
+
+def record_employee_transfer(
+    transfer_rows: list[dict],
+    transferred_by: str = "",
+    db_file: Path | None = None,
+) -> int:
+    """Log one or more employee transfers (department/base location/region/company/manager/designation)."""
+    if not transfer_rows:
+        return 0
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    conn = get_connection(db_file)
+    try:
+        params = [
+            (
+                str(r.get("emp_id", "")),
+                str(r.get("raw_emp_id", "")),
+                str(r.get("emp_name", "")),
+                str(r.get("effective_date", "")),
+                str(r.get("from_company", "")),
+                str(r.get("to_company", "")),
+                str(r.get("from_dept", "")),
+                str(r.get("to_dept", "")),
+                str(r.get("from_base_loc", "")),
+                str(r.get("to_base_loc", "")),
+                str(r.get("from_region", "")),
+                str(r.get("to_region", "")),
+                str(r.get("from_manager", "")),
+                str(r.get("to_manager", "")),
+                str(r.get("from_designation", "")),
+                str(r.get("to_designation", "")),
+                str(r.get("from_location_hr", "")),
+                str(r.get("to_location_hr", "")),
+                str(r.get("remarks", "")),
+                transferred_by or str(r.get("transferred_by", "")),
+                now_iso,
+            )
+            for r in transfer_rows
+        ]
+        conn.executemany(
+            """
+            INSERT INTO hr_employee_transfers (
+                emp_id, raw_emp_id, emp_name, effective_date,
+                from_company, to_company, from_dept, to_dept,
+                from_base_loc, to_base_loc, from_region, to_region,
+                from_manager, to_manager, from_designation, to_designation,
+                from_location_hr, to_location_hr, remarks, transferred_by, transferred_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            params,
+        )
+        conn.commit()
+        return len(params)
+    finally:
+        conn.close()
+
+
+def list_employee_transfers(
+    emp_id: str = "",
+    search: str = "",
+    db_file: Path | None = None,
+) -> list[dict]:
+    """Return recorded employee transfers ordered newest first."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        wheres: list[str] = []
+        args: list[object] = []
+        if (emp_id or "").strip():
+            wheres.append("emp_id = ?")
+            args.append(emp_id.strip())
+        q = (search or "").strip().lower()
+        if q:
+            like = f"%{q}%"
+            wheres.append(
+                "(LOWER(emp_id) LIKE ? OR LOWER(emp_name) LIKE ? OR LOWER(from_dept) LIKE ? "
+                "OR LOWER(to_dept) LIKE ? OR LOWER(from_base_loc) LIKE ? OR LOWER(to_base_loc) LIKE ? "
+                "OR LOWER(from_region) LIKE ? OR LOWER(to_region) LIKE ?)"
+            )
+            args.extend([like] * 8)
+        where_sql = f"WHERE {' AND '.join(wheres)}" if wheres else ""
+        rows = conn.execute(
+            f"SELECT * FROM hr_employee_transfers {where_sql} ORDER BY transferred_at DESC, id DESC",
+            args,
+        ).fetchall()
+        return [dict(r) for r in rows]
     finally:
         conn.close()

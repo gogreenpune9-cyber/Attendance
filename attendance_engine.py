@@ -45,6 +45,7 @@ from attendance_db import (
     list_hr_master_details,
     load_master_extra_from_db,
     log_sent_email,
+    mask_pii_value,
     parse_months_input,
     query_proofs_for_months,
     remove_skipped_generation_employees,
@@ -5786,3 +5787,221 @@ def send_hr_digest_email(
         return {"sent": 1, "to": to_list}
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+CUSTOM_EMP_REPORT_FIELDS: list[tuple[str, str, bool]] = [
+    ("raw_emp_id", "Emp ID", True),
+    ("name", "Employee Name", True),
+    ("company", "Company", True),
+    ("department", "Department", True),
+    ("designation", "Designation", True),
+    ("reporting_manager", "Reporting Manager", True),
+    ("region", "Region", True),
+    ("base_location", "Base Location", True),
+    ("location_hr", "Location (HR)", False),
+    ("emp_type", "Type", True),
+    ("scheme", "Scheme", False),
+    ("co_applicable", "CO Applicable", False),
+    ("doj", "DOJ", True),
+    ("dob", "DOB", False),
+    ("gender", "Gender", False),
+    ("marital_status", "Marital Status", False),
+    ("blood_group", "Blood Group", False),
+    ("mobile_personal", "Mobile (Personal)", True),
+    ("mobile_official", "Mobile (Official)", False),
+    ("email_official", "Official Email", True),
+    ("email_personal", "Personal Email", False),
+    ("aadhar_no", "Aadhar No", False),
+    ("pan_no", "PAN No", False),
+    ("uan_no", "UAN No", False),
+    ("esic_no", "ESIC No", False),
+    ("bank_name", "Bank Name", False),
+    ("branch", "Branch", False),
+    ("account_no", "Account No.", False),
+    ("ifsc_code", "IFSC Code", False),
+    ("new_bank_ac", "New Bank A/C (Mar 26)", False),
+    ("new_ifsc", "New IFSC (Mar 26)", False),
+    ("review_3m_date", "3M Review Date", False),
+    ("review_3m_conducted", "3M Conducted", False),
+    ("review_6m_date", "6M Review Date", False),
+    ("review_6m_conducted", "6M Conducted", False),
+    ("confirmation_date", "Confirmation Date", False),
+    ("original_doc_submitted", "Original Doc / Return", False),
+    ("highest_qualification", "Highest Qualification", False),
+    ("permanent_address", "Permanent Address", False),
+    ("present_address", "Present Address", False),
+    ("date_of_exit", "Exit Date", False),
+    ("status", "Status", True),
+]
+
+
+def export_custom_employee_master_report(
+    out_path: str,
+    policy: PolicyConfig | None,
+    selected_fields: list[str],
+    company: str = "ALL",
+    region: str = "ALL",
+    reporting_manager: str = "ALL",
+    status_filter: str = "Active Only",
+    allow_unmasked_pii: bool = True,
+    db_file: Path | None = None,
+) -> dict[str, object]:
+    """Export a filtered Employee Master Excel report (Region-wise, Reporting Manager-wise, or selected fields)."""
+    if not selected_fields:
+        raise ValueError("Select at least one Employee Master field to export.")
+
+    label_map = {k: lbl for k, lbl, _ in CUSTOM_EMP_REPORT_FIELDS}
+    cols = [(k, label_map[k]) for k in selected_fields if k in label_map]
+    if not cols:
+        raise ValueError("No valid fields selected.")
+
+    hr_map = {str(r["emp_id"]): r for r in list_hr_master_details(include_left=True, db_file=db_file)}
+    master_map = merged_master(policy)
+    left_ids = set(LEFT_DATA.keys())
+    custom_left = dict(policy.custom_left_ids) if policy is not None else {}
+
+    unified: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    def _build_row(nid: str, raw_id: str, nm: str, dept: str, comp: str, typ: str, reg: str, base_loc: str, co_app: str, sch: str, st: str) -> dict[str, str]:
+        hr = hr_map.get(nid, {})
+        em_off = str(hr.get("email_official") or (get_employee_email(raw_id, policy) if policy else "") or "")
+        return {
+            "raw_emp_id": raw_id or nid,
+            "name": nm or str(hr.get("emp_name_aadhar") or nid),
+            "company": comp or str(hr.get("company") or ""),
+            "department": dept or str(hr.get("department") or ""),
+            "designation": str(hr.get("designation") or ""),
+            "reporting_manager": str(hr.get("reporting_manager") or ""),
+            "region": reg or str(hr.get("region") or ""),
+            "base_location": base_loc,
+            "location_hr": str(hr.get("location") or ""),
+            "emp_type": typ,
+            "scheme": sch or str(hr.get("scheme_other_status") or ""),
+            "co_applicable": co_app,
+            "doj": fmt_dmy(hr.get("doj") or ""),
+            "dob": fmt_dmy(hr.get("dob") or ""),
+            "gender": str(hr.get("gender") or ""),
+            "marital_status": str(hr.get("marital_status") or ""),
+            "blood_group": str(hr.get("blood_group") or ""),
+            "mobile_personal": str(hr.get("mobile_personal") or ""),
+            "mobile_official": str(hr.get("mobile_official") or ""),
+            "email_official": em_off,
+            "email_personal": str(hr.get("email_personal") or ""),
+            "aadhar_no": mask_pii_value(str(hr.get("aadhar_no") or ""), "aadhar", allow_unmasked=allow_unmasked_pii),
+            "pan_no": mask_pii_value(str(hr.get("pan_no") or ""), "pan", allow_unmasked=allow_unmasked_pii),
+            "uan_no": str(hr.get("uan_no") or ""),
+            "esic_no": str(hr.get("esic_no") or ""),
+            "bank_name": str(hr.get("bank_name") or ""),
+            "branch": str(hr.get("branch") or ""),
+            "account_no": mask_pii_value(str(hr.get("account_no") or ""), "account", allow_unmasked=allow_unmasked_pii),
+            "ifsc_code": str(hr.get("ifsc_code") or ""),
+            "new_bank_ac": mask_pii_value(str(hr.get("new_bank_ac") or ""), "account", allow_unmasked=allow_unmasked_pii),
+            "new_ifsc": str(hr.get("new_ifsc") or ""),
+            "review_3m_date": fmt_dmy(hr.get("review_3m_date") or ""),
+            "review_3m_conducted": str(hr.get("review_3m_conducted") or ""),
+            "review_6m_date": fmt_dmy(hr.get("review_6m_date") or ""),
+            "review_6m_conducted": str(hr.get("review_6m_conducted") or ""),
+            "confirmation_date": fmt_dmy(hr.get("confirmation_date") or ""),
+            "original_doc_submitted": str(hr.get("original_doc_submitted") or ""),
+            "highest_qualification": str(hr.get("highest_qualification") or ""),
+            "permanent_address": str(hr.get("permanent_address") or ""),
+            "present_address": str(hr.get("present_address") or ""),
+            "date_of_exit": fmt_dmy(hr.get("date_of_exit") or ""),
+            "status": st,
+        }
+
+    for nid, rec in master_map.items():
+        seen.add(nid)
+        is_l = nid in left_ids or nid in custom_left or bool(hr_map.get(nid, {}).get("is_left"))
+        st = "LEFT" if is_l else "Active"
+        unified.append(_build_row(nid, rec[3], rec[0] or rec[2], rec[1], rec[5], rec[4], rec[6], rec[7], rec[8], rec[9], st))
+    for nid, hr in hr_map.items():
+        if nid in seen:
+            continue
+        seen.add(nid)
+        st = "LEFT" if hr.get("is_left") else "Active"
+        unified.append(_build_row(
+            nid, str(hr.get("raw_emp_id") or nid), str(hr.get("emp_name_aadhar") or nid),
+            str(hr.get("department") or ""), str(hr.get("company") or ""), "ESSL",
+            str(hr.get("region") or ""), str(hr.get("location") or ""), "No", str(hr.get("scheme_other_status") or ""), st,
+        ))
+
+    comp_f = (company or "ALL").strip().upper()
+    reg_f = (region or "ALL").strip().upper()
+    mgr_f = (reporting_manager or "ALL").strip().upper()
+    st_f = (status_filter or "Active Only").strip()
+
+    filtered: list[dict[str, str]] = []
+    for row in unified:
+        if st_f == "Active Only" and row["status"] != "Active":
+            continue
+        if st_f == "LEFT Only" and row["status"] != "LEFT":
+            continue
+        if comp_f != "ALL" and (row["company"].strip().upper() or "NONE") != comp_f:
+            continue
+        if reg_f != "ALL" and row["region"].strip().upper() != reg_f:
+            continue
+        if mgr_f != "ALL" and row["reporting_manager"].strip().upper() != mgr_f:
+            continue
+        filtered.append(row)
+
+    filtered.sort(key=lambda r: (r["company"], r["region"], r["reporting_manager"], r["name"]))
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Employee Master Report"
+    hdr_fill = PatternFill("solid", fgColor="1E3A8A")
+    hdr_font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+    body_font = Font(name="Calibri", size=10)
+    thin = Side(style="thin", color="CBD5E1")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    ws.cell(row=1, column=1, value=f"Employee Master Report — {dt_mod.date.today().strftime('%d-%b-%Y')}").font = Font(name="Calibri", size=12, bold=True, color="1E3A8A")
+    ws.cell(row=2, column=1, value=f"Filters: Company={company} | Region={region} | Reporting Manager={reporting_manager} | Status={status_filter} | Rows={len(filtered)}").font = Font(name="Calibri", size=9, italic=True, color="475569")
+
+    for ci, (_, lbl) in enumerate(cols, start=1):
+        c = ws.cell(row=4, column=ci, value=lbl)
+        c.fill = hdr_fill
+        c.font = hdr_font
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        c.border = border
+    ws.row_dimensions[4].height = 24
+    ws.freeze_panes = "A5"
+
+    for ri, row in enumerate(filtered, start=5):
+        for ci, (fk, _) in enumerate(cols, start=1):
+            c = ws.cell(row=ri, column=ci, value=row.get(fk, ""))
+            c.font = body_font
+            c.border = border
+
+    for ci, (fk, lbl) in enumerate(cols, start=1):
+        max_len = max([len(lbl)] + [len(str(r.get(fk, ""))) for r in filtered[:200]])
+        ws.column_dimensions[get_column_letter(ci)].width = min(max(max_len + 4, 12), 42)
+
+    # Summary sheet by Region and Reporting Manager
+    ws_sum = wb.create_sheet("Summary")
+    ws_sum.cell(row=1, column=1, value="Region-wise Headcount").font = Font(bold=True, color="1E3A8A")
+    ws_sum.cell(row=2, column=1, value="Region").font = Font(bold=True)
+    ws_sum.cell(row=2, column=2, value="Count").font = Font(bold=True)
+    reg_cnt: dict[str, int] = {}
+    mgr_cnt: dict[str, int] = {}
+    for r in filtered:
+        rk = r["region"].strip() or "(Blank)"
+        mk = r["reporting_manager"].strip() or "(Blank)"
+        reg_cnt[rk] = reg_cnt.get(rk, 0) + 1
+        mgr_cnt[mk] = mgr_cnt.get(mk, 0) + 1
+    for i, (k, v) in enumerate(sorted(reg_cnt.items()), start=3):
+        ws_sum.cell(row=i, column=1, value=k)
+        ws_sum.cell(row=i, column=2, value=v)
+    ws_sum.cell(row=1, column=4, value="Reporting Manager-wise Headcount").font = Font(bold=True, color="1E3A8A")
+    ws_sum.cell(row=2, column=4, value="Reporting Manager").font = Font(bold=True)
+    ws_sum.cell(row=2, column=5, value="Count").font = Font(bold=True)
+    for i, (k, v) in enumerate(sorted(mgr_cnt.items()), start=3):
+        ws_sum.cell(row=i, column=4, value=k)
+        ws_sum.cell(row=i, column=5, value=v)
+    for col_l, w in (("A", 24), ("B", 12), ("D", 28), ("E", 12)):
+        ws_sum.column_dimensions[col_l].width = w
+
+    wb.save(out_path)
+    return {"out_path": out_path, "rows": len(filtered), "fields": len(cols)}
