@@ -550,23 +550,39 @@ def _open_workbook_with_xls_support(path: str, data_only: bool = True) -> tuple[
         return openpyxl.load_workbook(path, data_only=data_only), None
 
     try:
+        import pythoncom  # type: ignore
         import win32com.client  # type: ignore
     except ImportError as exc:
         raise RuntimeError("Cannot read .xls files without pywin32/Excel installed.") from exc
 
     tmp_dir = tempfile.mkdtemp(prefix="attengen_")
     tmp_xlsx = os.path.join(tmp_dir, Path(path).stem + ".xlsx")
-    excel = win32com.client.DispatchEx("Excel.Application")
-    excel.Visible = False
-    excel.DisplayAlerts = False
+    pythoncom.CoInitialize()
+    excel = None
     wb = None
     try:
+        excel = win32com.client.DispatchEx("Excel.Application")
+        excel.Visible = False
+        excel.DisplayAlerts = False
         wb = excel.Workbooks.Open(os.path.abspath(path), UpdateLinks=0, ReadOnly=True)
         wb.SaveAs(tmp_xlsx, FileFormat=51)  # xlOpenXMLWorkbook
     finally:
-        if wb is not None:
-            wb.Close(SaveChanges=False)
-        excel.Quit()
+        try:
+            if wb is not None:
+                wb.Close(SaveChanges=False)
+        except Exception:
+            pass
+        try:
+            if excel is not None:
+                excel.Quit()
+        except Exception:
+            pass
+        wb = None
+        excel = None
+        try:
+            pythoncom.CoUninitialize()
+        except Exception:
+            pass
     return openpyxl.load_workbook(tmp_xlsx, data_only=data_only), tmp_dir
 
 
