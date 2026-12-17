@@ -185,11 +185,61 @@ def _norm_co_flag(val: object) -> str:
     return ""
 
 
+_DEPT_CANONICAL_MAP = {
+    "r&d": "R & D",
+    "service&support": "Service & Support",
+    "logistic": "Logistics",
+    "logistics": "Logistics",
+}
+
+_DESIG_EXACT_MAP = {
+    "asst.tech.project manager": "Asst. Tech. Project Manager",
+    "asst. tech.project manager": "Asst. Tech. Project Manager",
+    "devops engineer": "DevOps Engineer",
+    "fullstack developer": "Full Stack Developer",
+    "house keeping": "House Keeping",
+    "jr.tech support executive": "Jr. Tech Support Executive",
+    "project manager": "Project Manager",
+    "purchase manager": "Purchase Manager",
+    "tech support": "Tech Support",
+    "trainee- mis executive": "Trainee MIS Executive",
+    "trainee-mis executive": "Trainee MIS Executive",
+    "trainee mis executive": "Trainee MIS Executive",
+    "accounts executive": "Account Executive",
+    "embedded developer-intern": "Embedded Developer Intern",
+    "intern r&d": "Intern - R&D",
+    "project co-ordinator": "Project Coordinator",
+    "service co-ordinator": "Service Coordinator",
+}
+
+
+def normalize_department(val: str) -> str:
+    """Canonicalize Department spacing/casing variants (e.g. R&D / R &D -> R & D)."""
+    s = re.sub(r"\s+", " ", str(val or "")).strip()
+    if not s:
+        return ""
+    key = re.sub(r"\s+", "", s).lower()
+    return _DEPT_CANONICAL_MAP.get(key, s)
+
+
+def normalize_designation(val: str) -> str:
+    """Canonicalize Designation spacing/casing/punctuation variants."""
+    s = re.sub(r"\s+", " ", str(val or "")).strip()
+    if not s:
+        return ""
+    s = re.sub(r"\bSr\.([A-Za-z])", r"Sr. \1", s)
+    s = re.sub(r"\bJr\.([A-Za-z])", r"Jr. \1", s)
+    s = re.sub(r"\bAsst\.([A-Za-z])", r"Asst. \1", s)
+    s = re.sub(r"\bTech\.([A-Za-z])", r"Tech. \1", s)
+    low = s.lower()
+    return _DESIG_EXACT_MAP.get(low, s)
+
+
 def _norm_master_rec(rec: tuple[str, ...]) -> tuple[str, str, str, str, str, str, str, str, str, str]:
     """Normalize a 6..10-tuple master record to include Region, Base Location, CO Applicable, and Scheme."""
     return (
         rec[0],
-        rec[1],
+        normalize_department(rec[1]),
         rec[2],
         rec[3],
         rec[4],
@@ -5292,6 +5342,10 @@ def import_hr_master_workbook(
                 ex_comp = str(row_dict.pop("excel_company", "") or "").strip().upper()
                 if ex_comp:
                     row_dict["company"] = ex_comp
+                if row_dict.get("department"):
+                    row_dict["department"] = normalize_department(str(row_dict["department"]))
+                if row_dict.get("designation"):
+                    row_dict["designation"] = normalize_designation(str(row_dict["designation"]))
 
                 # Auto-calculate 3M, 6M, and Confirmation dates from DOJ if missing
                 doj_s = str(row_dict.get("doj", "") or "").strip()
