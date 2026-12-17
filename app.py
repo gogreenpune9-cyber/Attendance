@@ -43,6 +43,7 @@ from attendance_db import (
     get_due_reviews_and_confirmations,
     get_final_attendance_snapshot_meta,
     get_hr_mail_action_state,
+    get_hr_master_detail,
     get_hr_review_form_blob,
     get_hr_review_form_counts,
     get_latest_app_release_meta,
@@ -80,6 +81,7 @@ from attendance_db import (
     update_app_user,
     update_deviation_note,
     update_hr_review_status,
+    upsert_hr_master_details,
     version_tuple,
 )
 from attendance_engine import (
@@ -3093,7 +3095,11 @@ class AttendanceApp(tk.Tk):
             command=self._open_hr_reviews_confirmations_dialog,
         ).pack(side="left")
 
-        cols = ("sel", "id", "name", "dept", "comp", "type", "region", "scheme", "base_loc", "co_app", "email", "status")
+        cols = (
+            "sel", "id", "name", "dept", "comp", "type", "region", "scheme", "base_loc", "co_app", "email",
+            "desig", "mgr", "doj", "loc_hr", "mobile", "aadhar", "pan", "uan", "bank_ac", "ifsc",
+            "r3m", "r6m", "conf_dt", "orig_doc", "exit_dt", "status",
+        )
         tree_frm = ttk.Frame(wrap, style="Card.TFrame")
         tree_frm.pack(fill="both", expand=True, pady=4)
         self.mst_tree = ttk.Treeview(
@@ -3111,7 +3117,22 @@ class AttendanceApp(tk.Tk):
             ("base_loc", "Base Location", 105, "w", False),
             ("co_app", "CO App", 65, "center", False),
             ("email", "E-mail", 140, "w", False),
-            ("status", "Status", 95, "w", False),
+            ("desig", "Designation", 120, "w", False),
+            ("mgr", "Reporting Manager", 130, "w", False),
+            ("doj", "DOJ", 88, "center", False),
+            ("loc_hr", "Location (HR)", 105, "w", False),
+            ("mobile", "Mobile", 100, "center", False),
+            ("aadhar", "Aadhar No", 112, "center", False),
+            ("pan", "PAN No", 95, "center", False),
+            ("uan", "UAN No", 105, "center", False),
+            ("bank_ac", "Bank A/C", 125, "w", False),
+            ("ifsc", "IFSC", 95, "center", False),
+            ("r3m", "3M Review", 95, "center", False),
+            ("r6m", "6M Review", 95, "center", False),
+            ("conf_dt", "Confirmation", 92, "center", False),
+            ("orig_doc", "Original Doc", 125, "w", False),
+            ("exit_dt", "Exit Date", 88, "center", False),
+            ("status", "Status", 105, "w", False),
         ):
             self.mst_tree.heading(col, text=title)
             self.mst_tree.column(col, width=w, minwidth=w, anchor=anc, stretch=stc)
@@ -3261,6 +3282,8 @@ class AttendanceApp(tk.Tk):
         vals = self.mst_tree.item(sel[0], "values")
         eid = str(vals[1])
         nid = norm_id(eid)
+        self._open_full_employee_editor(nid)
+        return
         rec = merged_master(self.policy).get(nid)
         if rec:
             cur_mis, cur_dept, cur_essl, cur_raw, cur_type, cur_comp, cur_region, cur_base, cur_co, cur_scheme = rec
@@ -3557,6 +3580,9 @@ class AttendanceApp(tk.Tk):
                 st = "Active"
             rows.append((rec[3], name, dept, comp, typ, reg, scheme, base_loc, co_app, st, essl_nm))
 
+        hr_map = {str(r["emp_id"]): r for r in list_hr_master_details(include_left=True)}
+        is_admin = bool(self.current_user and str(self.current_user.get("role", "")) == "Admin")
+
         for nid, name in LEFT_DATA.items():
             if nid not in seen:
                 seen.add(nid)
@@ -3565,6 +3591,23 @@ class AttendanceApp(tk.Tk):
             if nid not in seen:
                 seen.add(nid)
                 rows.append((nid, name, "-", "-", "-", "-", "-", "-", "-", "LEFT (Custom)", ""))
+        for nid, hr in hr_map.items():
+            if nid not in seen:
+                seen.add(nid)
+                st_hr = "LEFT (HR Master)" if hr.get("is_left") else "Active (HR Master)"
+                rows.append((
+                    str(hr.get("raw_emp_id") or nid),
+                    str(hr.get("emp_name_aadhar") or nid),
+                    str(hr.get("department") or ""),
+                    str(hr.get("company") or ""),
+                    "ESSL",
+                    str(hr.get("region") or ""),
+                    str(hr.get("scheme_other_status") or ""),
+                    str(hr.get("location") or ""),
+                    "No",
+                    st_hr,
+                    "",
+                ))
 
         row_idx = 0
         c_flt = self.mst_comp_flt.get().strip().upper() if hasattr(self, "mst_comp_flt") else "ALL"
@@ -3577,15 +3620,47 @@ class AttendanceApp(tk.Tk):
                 continue
             if s_flt != "ALL" and scheme.strip().upper() != s_flt:
                 continue
-            em = get_employee_email(eid, self.policy)
-            hay = f"{eid} {name} {essl_nm} {dept} {comp} {typ} {reg} {scheme} {base_loc} {co_app} {em} {st}".lower()
+            nid_row = norm_id(eid)
+            hr = hr_map.get(nid_row, {})
+            em = get_employee_email(eid, self.policy) or str(hr.get("email_official") or hr.get("email_personal") or "")
+            desig = str(hr.get("designation") or "")
+            mgr = str(hr.get("reporting_manager") or "")
+            doj = str(hr.get("doj") or "")
+            loc_hr = str(hr.get("location") or "")
+            mob = str(hr.get("mobile_personal") or hr.get("mobile_official") or "")
+            aad = mask_pii_value(str(hr.get("aadhar_no") or ""), "aadhar", allow_unmasked=is_admin)
+            pan = mask_pii_value(str(hr.get("pan_no") or ""), "pan", allow_unmasked=is_admin)
+            uan = str(hr.get("uan_no") or "")
+            bac = mask_pii_value(str(hr.get("new_bank_ac") or hr.get("account_no") or ""), "account", allow_unmasked=is_admin)
+            ifsc = str(hr.get("new_ifsc") or hr.get("ifsc_code") or "")
+            r3m = str(hr.get("review_3m_date") or "")
+            if hr.get("review_3m_conducted"):
+                r3m = f"{r3m} ({hr.get('review_3m_conducted')})" if r3m else str(hr.get("review_3m_conducted"))
+            r6m = str(hr.get("review_6m_date") or "")
+            if hr.get("review_6m_conducted"):
+                r6m = f"{r6m} ({hr.get('review_6m_conducted')})" if r6m else str(hr.get("review_6m_conducted"))
+            conf_dt = str(hr.get("confirmation_date") or "")
+            orig_doc = str(hr.get("original_doc_submitted") or "")
+            exit_dt = str(hr.get("date_of_exit") or "")
+
+            hay = (
+                f"{eid} {name} {essl_nm} {dept} {comp} {typ} {reg} {scheme} {base_loc} {co_app} {em} {st} "
+                f"{desig} {mgr} {doj} {loc_hr} {mob} {hr.get('aadhar_no', '')} {hr.get('pan_no', '')} {uan} {ifsc}"
+            ).lower()
             if all(w in hay for w in term):
                 tags = ["odd" if row_idx % 2 else "even"]
                 if "LEFT" in st:
                     tags.append("left_row")
-                nid_row = norm_id(eid)
                 chk = CHECK_ON if nid_row in self.mst_checked_ids else CHECK_OFF
-                self.mst_tree.insert("", "end", values=(chk, eid, name, dept, comp, typ, reg, scheme, base_loc, co_app, em, st), tags=tuple(tags))
+                self.mst_tree.insert(
+                    "", "end",
+                    values=(
+                        chk, eid, name, dept, comp, typ, reg, scheme, base_loc, co_app, em,
+                        desig, mgr, doj, loc_hr, mob, aad, pan, uan, bac, ifsc,
+                        r3m, r6m, conf_dt, orig_doc, exit_dt, st,
+                    ),
+                    tags=tuple(tags),
+                )
                 row_idx += 1
         self._update_mst_sel_label()
         self._autofit_tree_columns(self.mst_tree)
@@ -6719,11 +6794,24 @@ class AttendanceApp(tk.Tk):
         if "(Exit:" in left_lbl:
             cur_exit_dt = left_lbl.split("(Exit:", 1)[1].rstrip(")").strip()
 
+        hr_rec = get_hr_master_detail(nid) or {}
+        is_admin = bool(self.current_user and str(self.current_user.get("role", "")) == "Admin")
+        uname = str((self.current_user or {}).get("username", "") or "")
+        if not cur_exit_dt and hr_rec.get("date_of_exit"):
+            cur_exit_dt = str(hr_rec.get("date_of_exit") or "")
+
         dlg = tk.Toplevel(self)
         dlg.title(f"Edit Employee Record — {cur_raw} ({cur_nm})")
-        self._setup_modal_dialog(dlg, width=520, height=540)
-        frm = ttk.Frame(dlg, style="Card.TFrame", padding=14)
-        frm.pack(fill="both", expand=True)
+        self._setup_modal_dialog(dlg, width=680, height=580)
+        outer = ttk.Frame(dlg, style="Card.TFrame", padding=10)
+        outer.pack(fill="both", expand=True)
+
+        nb = ttk.Notebook(outer)
+        nb.pack(fill="both", expand=True)
+
+        # Tab 1: Attendance & Master
+        frm = ttk.Frame(nb, style="Card.TFrame", padding=12)
+        nb.add(frm, text="1. Attendance & Master")
         frm.columnconfigure(1, weight=1)
 
         v_nm = tk.StringVar(value=cur_nm)
@@ -6780,6 +6868,62 @@ class AttendanceApp(tk.Tk):
         ttk.Label(left_box, text="Date of Exit (YYYY-MM-DD):", style="Card.TLabel").grid(row=0, column=1, sticky="w")
         ttk.Entry(left_box, textvariable=v_exit, width=14).grid(row=0, column=2, sticky="ew", padx=(6, 0))
 
+        # Helper for HR Master extra tabs
+        hr_vars: dict[str, tk.StringVar] = {}
+        def _build_hr_grid(parent_tab: ttk.Frame, spec: list[tuple[str, str, bool]]) -> None:
+            parent_tab.columnconfigure(1, weight=1)
+            parent_tab.columnconfigure(3, weight=1)
+            for idx_f, (fld_k, lbl_txt, pii_mask) in enumerate(spec):
+                r_i, c_i = divmod(idx_f, 2)
+                raw_v = str(hr_rec.get(fld_k, "") or "")
+                disp_v = mask_pii_value(raw_v, pii_mask if isinstance(pii_mask, str) else "generic", allow_unmasked=is_admin) if pii_mask else raw_v
+                sv = tk.StringVar(value=disp_v)
+                hr_vars[fld_k] = sv
+                ttk.Label(parent_tab, text=lbl_txt, style="Card.TLabel").grid(row=r_i, column=c_i * 2, sticky="w", pady=3, padx=(4, 4))
+                ent = ttk.Entry(parent_tab, textvariable=sv)
+                if pii_mask and not is_admin:
+                    ent.configure(state="readonly")
+                ent.grid(row=r_i, column=c_i * 2 + 1, sticky="ew", pady=3, padx=(0, 8))
+
+        t2 = ttk.Frame(nb, style="Card.TFrame", padding=12)
+        nb.add(t2, text="2. HR Job & Contact")
+        _build_hr_grid(t2, [
+            ("designation", "Designation:", False), ("reporting_manager", "Reporting Manager:", False),
+            ("location", "Location (HR):", False), ("doj", "DOJ (YYYY-MM-DD):", False),
+            ("dob", "DOB (YYYY-MM-DD):", False), ("gender", "Gender:", False),
+            ("marital_status", "Marital Status:", False), ("blood_group", "Blood Group:", False),
+            ("father_husband_name", "Father/Husband:", False), ("commitment", "Commitment:", False),
+            ("salary_type", "Salary Type:", False), ("gmc_gpa", "GMC/GPA:", False),
+            ("mobile_personal", "Mobile (Personal):", False), ("mobile_official", "Mobile (Official):", False),
+            ("email_personal", "E-mail (Personal):", False), ("email_official", "E-mail (Official):", False),
+            ("emergency_contact_name", "Emergency Name:", False), ("emergency_contact_relation", "Emergency Relation:", False),
+            ("emergency_contact_number", "Emergency No.:", False), ("family_details", "Family Details:", False),
+        ])
+
+        t3 = ttk.Frame(nb, style="Card.TFrame", padding=12)
+        nb.add(t3, text="3. KYC, Bank & Address")
+        _build_hr_grid(t3, [
+            ("aadhar_no", "Aadhar (12 Digits):", "aadhar"), ("pan_no", "PAN (10 Chars):", "pan"),
+            ("pf_applicable", "PF Applicable:", False), ("esic_applicable", "ESIC Applicable:", False),
+            ("uan_no", "UAN No:", False), ("esic_no", "ESIC No:", False),
+            ("mlwf_lin_no", "MLWF LIN No:", False), ("bank_name", "Bank Name:", False),
+            ("branch", "Branch:", False), ("account_no", "Account No.:", "account"),
+            ("ifsc_code", "IFSC Code:", False), ("new_bank_ac", "New Bank A/C (Mar 26):", "account"),
+            ("new_ifsc", "New IFSC (Mar 26):", False), ("permanent_address", "Permanent Address:", False),
+            ("present_address", "Present Address:", False), ("comm_address", "Comm. Address:", False),
+        ])
+
+        t4 = ttk.Frame(nb, style="Card.TFrame", padding=12)
+        nb.add(t4, text="4. Reviews, Docs & Exit")
+        _build_hr_grid(t4, [
+            ("review_3m_date", "3 Months Review:", False), ("review_3m_conducted", "3M Conducted:", False),
+            ("review_6m_date", "6 Months Review:", False), ("review_6m_conducted", "6M Conducted:", False),
+            ("confirmation_date", "Confirmation Date:", False), ("highest_qualification", "Qualification:", False),
+            ("educational_docs", "Educational Docs:", False), ("original_doc_submitted", "Original Doc / Return:", False),
+            ("file_allocation", "File Allocation:", False), ("old_emp_id", "Old Emp ID:", False),
+            ("validation_flags", "Validation Flags:", False), ("source_sheet", "HR Sheet:", False),
+        ])
+
         def _save() -> None:
             comp_val = (v_cp.get() or "").strip().upper() or "NONE"
             nm_val = v_nm.get().strip() or cur_raw
@@ -6789,6 +6933,7 @@ class AttendanceApp(tk.Tk):
                 v_tp.get().strip() or "ESSL", comp_val, v_rg.get().strip(),
                 v_bl.get().strip(), v_co.get().strip() or "No", v_sc.get().strip(),
             )
+            invalidate_master_cache()
             em_val = v_em.get().strip()
             if em_val:
                 self.policy.emp_emails[nid] = em_val
@@ -6801,6 +6946,24 @@ class AttendanceApp(tk.Tk):
                 self.policy.custom_left_ids[nid] = f"{nm_val} (Exit: {ex_dt})" if ex_dt else nm_val
             else:
                 self.policy.custom_left_ids.pop(nid, None)
+
+            # Save HR Master details (preserving masked fields if non-Admin)
+            updated_hr = dict(hr_rec)
+            updated_hr["emp_id"] = nid
+            updated_hr["raw_emp_id"] = str(hr_rec.get("raw_emp_id") or cur_raw)
+            updated_hr["emp_name_aadhar"] = nm_val
+            updated_hr["company"] = comp_val
+            updated_hr["department"] = v_dp.get().strip()
+            updated_hr["region"] = v_rg.get().strip()
+            updated_hr["is_left"] = 1 if marked_left else 0
+            updated_hr["date_of_exit"] = ex_dt
+            for fk, sv in hr_vars.items():
+                if not is_admin and fk in ("aadhar_no", "pan_no", "account_no", "new_bank_ac"):
+                    continue
+                updated_hr[fk] = sv.get().strip()
+            if em_val and not updated_hr.get("email_official"):
+                updated_hr["email_official"] = em_val
+            upsert_hr_master_details([updated_hr], updated_by=uname)
 
             save_config(self.policy)
             sync_master_to_db(self.policy)
@@ -6821,13 +6984,13 @@ class AttendanceApp(tk.Tk):
                 self.after(150, self._refresh_final_attendance)
             self._refresh_kpi_cards()
 
-        bf = ttk.Frame(frm, style="Card.TFrame")
-        bf.grid(row=12, column=0, columnspan=2, sticky="e", pady=(10, 0))
-        ttk.Button(bf, text="Save & Sync to DB", style="Primary.TButton", command=_save).pack(side="left", padx=(0, 8))
-        ttk.Button(bf, text="Cancel", style="Secondary.TButton", command=dlg.destroy).pack(side="left")
+        bf = ttk.Frame(outer, style="Card.TFrame")
+        bf.pack(fill="x", pady=(8, 0))
+        ttk.Button(bf, text="Cancel", style="Secondary.TButton", command=dlg.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(bf, text="Save & Sync to DB", style="Primary.TButton", command=_save).pack(side="right")
         dlg.update_idletasks()
-        rw = max(520, dlg.winfo_reqwidth() + 20)
-        rh = max(540, dlg.winfo_reqheight() + 20)
+        rw = max(680, dlg.winfo_reqwidth() + 20)
+        rh = max(580, dlg.winfo_reqheight() + 20)
         dlg.minsize(rw, rh)
         dlg.geometry(f"{rw}x{rh}")
 
