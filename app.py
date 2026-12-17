@@ -104,6 +104,7 @@ from attendance_engine import (
     export_hr_master_workbook,
     export_master_and_left,
     fetch_efsr_from_portal,
+    fmt_dmy,
     generate_attendance,
     generate_payroll_summary,
     get_employee_email,
@@ -123,6 +124,7 @@ from attendance_engine import (
     merged_master,
     norm_id,
     parse_date_list,
+    parse_dmy_to_iso,
     parse_hm,
     parse_months_input,
     process_bulk_employee_file,
@@ -3239,8 +3241,8 @@ class AttendanceApp(tk.Tk):
         nb.add(t2, text="2. HR Job & Contact")
         _build_add_hr_grid(t2, [
             ("designation", "Designation:"), ("reporting_manager", "Reporting Manager:"),
-            ("location", "Location (HR):"), ("doj", "DOJ (YYYY-MM-DD):"),
-            ("dob", "DOB (YYYY-MM-DD):"), ("gender", "Gender:"),
+            ("location", "Location (HR):"), ("doj", "DOJ (DD-MMM-YYYY):"),
+            ("dob", "DOB (DD-MMM-YYYY):"), ("gender", "Gender:"),
             ("marital_status", "Marital Status:"), ("blood_group", "Blood Group:"),
             ("father_husband_name", "Father/Husband:"), ("commitment", "Commitment:"),
             ("salary_type", "Salary Type:"), ("gmc_gpa", "GMC/GPA:"),
@@ -3249,6 +3251,11 @@ class AttendanceApp(tk.Tk):
             ("emergency_contact_name", "Emergency Name:"), ("emergency_contact_relation", "Emergency Relation:"),
             ("emergency_contact_number", "Emergency No.:"), ("family_details", "Family Details:"),
         ])
+        r2_extra = len([1 for _ in range(10)])
+        ttk.Label(t2, text="Base Location:", style="Card.TLabel").grid(row=r2_extra, column=0, sticky="w", pady=3, padx=(4, 4))
+        ttk.Entry(t2, textvariable=v_base_loc).grid(row=r2_extra, column=1, sticky="ew", pady=3, padx=(0, 8))
+        ttk.Label(t2, text="Region:", style="Card.TLabel").grid(row=r2_extra, column=2, sticky="w", pady=3, padx=(4, 4))
+        ttk.Entry(t2, textvariable=v_region).grid(row=r2_extra, column=3, sticky="ew", pady=3, padx=(0, 8))
 
         t3 = ttk.Frame(nb, style="Card.TFrame", padding=12)
         nb.add(t3, text="3. KYC, Bank & Address")
@@ -3310,7 +3317,10 @@ class AttendanceApp(tk.Tk):
                     "scheme_other_status": v_scheme.get().strip(),
                 }
                 for fk, sv in hr_vars.items():
-                    hr_rec[fk] = sv.get().strip()
+                    val_s = sv.get().strip()
+                    if fk in ("doj", "dob", "review_3m_date", "review_6m_date", "confirmation_date"):
+                        val_s = parse_dmy_to_iso(val_s)
+                    hr_rec[fk] = val_s
                 if em and not hr_rec.get("email_official"):
                     hr_rec["email_official"] = em
                 doj_s = str(hr_rec.get("doj") or "").strip()
@@ -3715,7 +3725,7 @@ class AttendanceApp(tk.Tk):
             em = get_employee_email(eid, self.policy) or str(hr.get("email_official") or hr.get("email_personal") or "")
             desig = str(hr.get("designation") or "")
             mgr = str(hr.get("reporting_manager") or "")
-            doj = str(hr.get("doj") or "")
+            doj = fmt_dmy(hr.get("doj") or "")
             loc_hr = str(hr.get("location") or "")
             mob = str(hr.get("mobile_personal") or hr.get("mobile_official") or "")
             aad = mask_pii_value(str(hr.get("aadhar_no") or ""), "aadhar", allow_unmasked=is_admin)
@@ -3723,15 +3733,15 @@ class AttendanceApp(tk.Tk):
             uan = str(hr.get("uan_no") or "")
             bac = mask_pii_value(str(hr.get("new_bank_ac") or hr.get("account_no") or ""), "account", allow_unmasked=is_admin)
             ifsc = str(hr.get("new_ifsc") or hr.get("ifsc_code") or "")
-            r3m = str(hr.get("review_3m_date") or "")
+            r3m = fmt_dmy(hr.get("review_3m_date") or "")
             if hr.get("review_3m_conducted"):
                 r3m = f"{r3m} ({hr.get('review_3m_conducted')})" if r3m else str(hr.get("review_3m_conducted"))
-            r6m = str(hr.get("review_6m_date") or "")
+            r6m = fmt_dmy(hr.get("review_6m_date") or "")
             if hr.get("review_6m_conducted"):
                 r6m = f"{r6m} ({hr.get('review_6m_conducted')})" if r6m else str(hr.get("review_6m_conducted"))
-            conf_dt = str(hr.get("confirmation_date") or "")
+            conf_dt = fmt_dmy(hr.get("confirmation_date") or "")
             orig_doc = str(hr.get("original_doc_submitted") or "")
-            exit_dt = str(hr.get("date_of_exit") or "")
+            exit_dt = fmt_dmy(hr.get("date_of_exit") or "")
 
             hay = (
                 f"{eid} {name} {essl_nm} {dept} {comp} {typ} {reg} {scheme} {base_loc} {co_app} {em} {st} "
@@ -6822,12 +6832,12 @@ class AttendanceApp(tk.Tk):
         ttk.Label(frm, text=hdr, style="Card.TLabel", font=("Segoe UI", 9, "bold")).grid(
             row=0, column=0, columnspan=2, sticky="w", pady=(0, 8),
         )
-        ttk.Label(frm, text="Date of Exit (YYYY-MM-DD, optional):", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Label(frm, text="Date of Exit (DD-MMM-YYYY, optional):", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
         v_exit = tk.StringVar(value="")
         ttk.Entry(frm, textvariable=v_exit, width=16).grid(row=1, column=1, sticky="ew", padx=8, pady=4)
 
         def _confirm() -> None:
-            ex_dt = v_exit.get().strip()
+            ex_dt = parse_dmy_to_iso(v_exit.get().strip())
             for nid, raw_id, emp_name, rec, sk in targets:
                 self.policy.custom_left_ids[nid] = f"{emp_name} (Exit: {ex_dt})" if ex_dt else emp_name
                 if not rec:
@@ -6915,7 +6925,7 @@ class AttendanceApp(tk.Tk):
         v_sc = tk.StringVar(value=cur_sc)
         v_em = tk.StringVar(value=cur_em)
         v_left = tk.BooleanVar(value=is_cur_left)
-        v_exit = tk.StringVar(value=cur_exit_dt)
+        v_exit = tk.StringVar(value=fmt_dmy(cur_exit_dt))
 
         ttk.Label(frm, text="Emp ID:", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=3)
         ttk.Label(frm, text=cur_raw, style="Card.TLabel", font=("Segoe UI", 9, "bold")).grid(
@@ -6955,7 +6965,7 @@ class AttendanceApp(tk.Tk):
         ttk.Checkbutton(left_box, text="Mark as LEFT", variable=v_left, style="Card.TCheckbutton").grid(
             row=0, column=0, sticky="w", padx=(0, 10),
         )
-        ttk.Label(left_box, text="Date of Exit (YYYY-MM-DD):", style="Card.TLabel").grid(row=0, column=1, sticky="w")
+        ttk.Label(left_box, text="Date of Exit (DD-MMM-YYYY):", style="Card.TLabel").grid(row=0, column=1, sticky="w")
         ttk.Entry(left_box, textvariable=v_exit, width=14).grid(row=0, column=2, sticky="ew", padx=(6, 0))
 
         # Helper for HR Master extra tabs
@@ -6966,6 +6976,8 @@ class AttendanceApp(tk.Tk):
             for idx_f, (fld_k, lbl_txt, pii_mask) in enumerate(spec):
                 r_i, c_i = divmod(idx_f, 2)
                 raw_v = str(hr_rec.get(fld_k, "") or "")
+                if fld_k in ("doj", "dob", "review_3m_date", "review_6m_date", "confirmation_date"):
+                    raw_v = fmt_dmy(raw_v)
                 disp_v = mask_pii_value(raw_v, pii_mask if isinstance(pii_mask, str) else "generic", allow_unmasked=is_admin) if pii_mask else raw_v
                 sv = tk.StringVar(value=disp_v)
                 hr_vars[fld_k] = sv
@@ -6979,8 +6991,8 @@ class AttendanceApp(tk.Tk):
         nb.add(t2, text="2. HR Job & Contact")
         _build_hr_grid(t2, [
             ("designation", "Designation:", False), ("reporting_manager", "Reporting Manager:", False),
-            ("location", "Location (HR):", False), ("doj", "DOJ (YYYY-MM-DD):", False),
-            ("dob", "DOB (YYYY-MM-DD):", False), ("gender", "Gender:", False),
+            ("location", "Location (HR):", False), ("doj", "DOJ (DD-MMM-YYYY):", False),
+            ("dob", "DOB (DD-MMM-YYYY):", False), ("gender", "Gender:", False),
             ("marital_status", "Marital Status:", False), ("blood_group", "Blood Group:", False),
             ("father_husband_name", "Father/Husband:", False), ("commitment", "Commitment:", False),
             ("salary_type", "Salary Type:", False), ("gmc_gpa", "GMC/GPA:", False),
@@ -6989,6 +7001,10 @@ class AttendanceApp(tk.Tk):
             ("emergency_contact_name", "Emergency Name:", False), ("emergency_contact_relation", "Emergency Relation:", False),
             ("emergency_contact_number", "Emergency No.:", False), ("family_details", "Family Details:", False),
         ])
+        ttk.Label(t2, text="Base Location:", style="Card.TLabel").grid(row=10, column=0, sticky="w", pady=3, padx=(4, 4))
+        ttk.Entry(t2, textvariable=v_bl).grid(row=10, column=1, sticky="ew", pady=3, padx=(0, 8))
+        ttk.Label(t2, text="Region:", style="Card.TLabel").grid(row=10, column=2, sticky="w", pady=3, padx=(4, 4))
+        ttk.Entry(t2, textvariable=v_rg).grid(row=10, column=3, sticky="ew", pady=3, padx=(0, 8))
 
         t3 = ttk.Frame(nb, style="Card.TFrame", padding=12)
         nb.add(t3, text="3. KYC, Bank & Address")
@@ -7031,9 +7047,9 @@ class AttendanceApp(tk.Tk):
                 self.policy.emp_emails.pop(nid, None)
 
             marked_left = bool(v_left.get())
-            ex_dt = v_exit.get().strip()
+            ex_dt = parse_dmy_to_iso(v_exit.get().strip())
             if marked_left:
-                self.policy.custom_left_ids[nid] = f"{nm_val} (Exit: {ex_dt})" if ex_dt else nm_val
+                self.policy.custom_left_ids[nid] = f"{nm_val} (Exit: {fmt_dmy(ex_dt)})" if ex_dt else nm_val
             else:
                 self.policy.custom_left_ids.pop(nid, None)
 
@@ -7050,7 +7066,10 @@ class AttendanceApp(tk.Tk):
             for fk, sv in hr_vars.items():
                 if not is_admin and fk in ("aadhar_no", "pan_no", "account_no", "new_bank_ac"):
                     continue
-                updated_hr[fk] = sv.get().strip()
+                val_s = sv.get().strip()
+                if fk in ("doj", "dob", "review_3m_date", "review_6m_date", "confirmation_date"):
+                    val_s = parse_dmy_to_iso(val_s)
+                updated_hr[fk] = val_s
             if em_val and not updated_hr.get("email_official"):
                 updated_hr["email_official"] = em_val
             upsert_hr_master_details([updated_hr], updated_by=uname)
@@ -8158,7 +8177,7 @@ class AttendanceApp(tk.Tk):
                 kb = max(1, int(r.get("file_size") or 0) // 1024)
                 frm_tree.insert("", "end", iid=f"frm_{r['id']}", values=(
                     r["id"], r["emp_id"], r.get("emp_name", ""), r.get("company", ""),
-                    r.get("review_type", ""), r.get("review_date", ""), r.get("file_name", ""),
+                    r.get("review_type", ""), fmt_dmy(r.get("review_date", "")), r.get("file_name", ""),
                     f"{kb} KB", r.get("uploaded_by", ""), str(r.get("uploaded_at", ""))[:16], r.get("remarks", ""),
                 ))
 
@@ -8177,7 +8196,7 @@ class AttendanceApp(tk.Tk):
                 rev_tree.insert("", "end", iid=f"rev_{idx}", values=(
                     r.get("raw_emp_id") or r.get("emp_id"), r.get("emp_name_aadhar"), r.get("company"),
                     r.get("department"), r.get("designation"), r.get("reporting_manager"),
-                    r.get("doj"), r.get("review_type"), r.get("due_date"), f"{r.get('days_overdue', 0)}d",
+                    fmt_dmy(r.get("doj")), r.get("review_type"), fmt_dmy(r.get("due_date")), f"{r.get('days_overdue', 0)}d",
                     r.get("conducted_status"), f"Yes ({fc})" if fc else "No",
                 ))
             for iid in conf_tree.get_children():
@@ -8187,7 +8206,7 @@ class AttendanceApp(tk.Tk):
                 conf_tree.insert("", "end", iid=f"conf_{idx}", values=(
                     r.get("raw_emp_id") or r.get("emp_id"), r.get("emp_name_aadhar"), r.get("company"),
                     r.get("department"), r.get("designation"), r.get("reporting_manager"),
-                    r.get("doj"), r.get("confirmation_date"),
+                    fmt_dmy(r.get("doj")), fmt_dmy(r.get("confirmation_date")),
                     r.get("review_3m_conducted") or "Pending", r.get("review_6m_conducted") or "Pending",
                     f"Yes ({fc})" if fc else "No",
                 ))
@@ -8216,7 +8235,7 @@ class AttendanceApp(tk.Tk):
                     r.get("emp_name_aadhar"),
                     r.get("company"),
                     r.get("location"),
-                    r.get("doj"),
+                    fmt_dmy(r.get("doj")),
                     mask_pii_value(aad, "aadhar", allow_unmasked=is_admin),
                     mask_pii_value(pan, "pan", allow_unmasked=is_admin),
                     odoc,
@@ -8316,7 +8335,7 @@ class AttendanceApp(tk.Tk):
             af.pack(fill="both", expand=True)
             v_eid = tk.StringVar(value=default_emp_id)
             v_rt = tk.StringVar(value=default_type or "3-Month Review")
-            v_rd = tk.StringVar(value=default_date or today_iso)
+            v_rd = tk.StringVar(value=fmt_dmy(default_date or today_iso))
             v_fp = tk.StringVar()
             v_rm = tk.StringVar()
             v_mark_cond = tk.BooleanVar(value=default_type in ("3-Month Review", "6-Month Review"))
@@ -8352,7 +8371,7 @@ class AttendanceApp(tk.Tk):
                 try:
                     res = save_hr_review_form(
                         emp_id=eid_s, review_type=v_rt.get(), file_path=fp_s,
-                        review_date=v_rd.get().strip(), remarks=v_rm.get().strip(), uploaded_by=uname,
+                        review_date=parse_dmy_to_iso(v_rd.get().strip()), remarks=v_rm.get().strip(), uploaded_by=uname,
                     )
                     if v_mark_cond.get():
                         if v_rt.get() == "3-Month Review":

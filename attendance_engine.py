@@ -4954,6 +4954,32 @@ def _add_months_date(d: dt_mod.date, months: int) -> dt_mod.date:
     return dt_mod.date(ny, nm, min(d.day, max_day))
 
 
+def fmt_dmy(val: object) -> str:
+    """Format an ISO YYYY-MM-DD (or date/datetime) string as DD-MMM-YYYY (e.g. 17-Dec-2026)."""
+    if val is None:
+        return ""
+    if isinstance(val, dt_mod.datetime):
+        return val.strftime("%d-%b-%Y") if val.year > 1901 else ""
+    if isinstance(val, dt_mod.date):
+        return val.strftime("%d-%b-%Y") if val.year > 1901 else ""
+    s = str(val).strip()
+    if not s:
+        return ""
+    iso = _parse_excel_date_str(s)
+    if not iso:
+        return s
+    try:
+        return dt_mod.date.fromisoformat(iso).strftime("%d-%b-%Y")
+    except ValueError:
+        return s
+
+
+def parse_dmy_to_iso(val: object) -> str:
+    """Parse DD-MMM-YYYY (or YYYY-MM-DD / DD-MM-YYYY / DD/MM/YYYY) into ISO YYYY-MM-DD."""
+    iso = _parse_excel_date_str(val)
+    return iso if iso else str(val or "").strip()
+
+
 def _parse_excel_date_str(val: object) -> str:
     """Parse Excel date/datetime/string into YYYY-MM-DD, or '' if blank/invalid."""
     if val is None:
@@ -5528,9 +5554,9 @@ def build_review_due_email(
         dept = r.get("department", "")
         desig = r.get("designation", "")
         mgr = r.get("reporting_manager", "")
-        doj = r.get("doj", "")
+        doj = fmt_dmy(r.get("doj", ""))
         rtype = r.get("review_type", "")
-        due_d = r.get("due_date", "")
+        due_d = fmt_dmy(r.get("due_date", ""))
         ovd = r.get("days_overdue", 0)
         lines.append(f"{eid} | {nm} | {comp} | {dept} | {desig} | {mgr} | {doj} | {rtype} | {due_d} | {ovd}")
         bg = "#F8FAFC" if i % 2 else "#FFFFFF"
@@ -5585,8 +5611,8 @@ def build_confirmation_list_email(
         dept = r.get("department", "")
         desig = r.get("designation", "")
         mgr = r.get("reporting_manager", "")
-        doj = r.get("doj", "")
-        cdate = r.get("confirmation_date", "")
+        doj = fmt_dmy(r.get("doj", ""))
+        cdate = fmt_dmy(r.get("confirmation_date", ""))
         r3 = str(r.get("review_3m_conducted", "") or "Pending").strip() or "Pending"
         r6 = str(r.get("review_6m_conducted", "") or "Pending").strip() or "Pending"
         lines.append(f"{eid} | {nm} | {comp} | {dept} | {desig} | {mgr} | {doj} | {cdate} | {r3} | {r6}")
@@ -5662,6 +5688,8 @@ def send_hr_digest_email(
                     v = rec.get(key, "")
                     if key == "raw_emp_id" and not v:
                         v = rec.get("emp_id", "")
+                    elif key in ("doj", "due_date", "confirmation_date"):
+                        v = fmt_dmy(v)
                     ws.cell(row=ri, column=ci, value=v)
             for ci in range(1, len(cols) + 1):
                 ws.column_dimensions[get_column_letter(ci)].width = 18
