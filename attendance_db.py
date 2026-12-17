@@ -81,6 +81,37 @@ def set_db_dir_setting(new_dir: Path | None, migrate: bool = True) -> Path:
     return new_db
 
 
+def _mirror_config_file() -> Path:
+    return _local_app_dir() / "db_mirror.txt"
+
+
+def get_mirror_db_setting() -> str:
+    """Return configured local mirror DB folder (e.g. D:\\Shailesh Gaware\\Official\\DB) or empty string."""
+    cfg = _mirror_config_file()
+    if cfg.exists():
+        try:
+            return cfg.read_text(encoding="utf-8").strip()
+        except Exception:
+            pass
+    default_mirror = Path(r"D:\Shailesh Gaware\Official\DB")
+    if default_mirror.exists():
+        return str(default_mirror)
+    return ""
+
+
+def set_mirror_db_setting(folder_path: str | Path | None) -> str:
+    """Save or clear local mirror DB folder setting."""
+    cfg = _mirror_config_file()
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cleaned = str(folder_path).strip() if folder_path else ""
+    if not cleaned:
+        if cfg.exists():
+            cfg.unlink()
+        return ""
+    cfg.write_text(cleaned, encoding="utf-8")
+    return cleaned
+
+
 def db_path() -> Path:
     """Return the active SQLite attendance.db path."""
     return get_db_dir_setting() / "attendance.db"
@@ -98,9 +129,18 @@ def _legacy_db_candidates() -> list[Path]:
     return cands
 
 
+def _is_cloud_synced_path(target: Path) -> bool:
+    low = str(target).lower()
+    return any(k in low for k in ("nextcloud", "onedrive", "dropbox", "google drive", "gdrive"))
+
+
 def _open_tuned_conn(target: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(target), timeout=15.0)
-    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn = sqlite3.connect(str(target), timeout=30.0)
+    conn.execute("PRAGMA busy_timeout=30000;")
+    if _is_cloud_synced_path(target):
+        conn.execute("PRAGMA synchronous=FULL;")
+    else:
+        conn.execute("PRAGMA synchronous=NORMAL;")
     conn.execute("PRAGMA temp_store=MEMORY;")
     conn.execute("PRAGMA cache_size=-16000;")
     return conn
@@ -136,7 +176,18 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
                 except Exception:
                     pass
         conn = _open_tuned_conn(target)
-        conn.execute("PRAGMA journal_mode=WAL;")
+        if _is_cloud_synced_path(target):
+            try:
+                cur_mode = str(conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower()
+                if cur_mode == "wal":
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                    conn.execute("PRAGMA journal_mode=DELETE;")
+                elif cur_mode != "delete":
+                    conn.execute("PRAGMA journal_mode=DELETE;")
+            except Exception:
+                pass
+        else:
+            conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS attendance_records (
@@ -4499,3 +4550,136 @@ def get_hr_lookup_options(
     finally:
         conn.close()
     return sorted(vals, key=lambda s: s.lower())
+
+
+
+def detect_nextcloud_db_conflicts(db_file: Path | None = None) -> list[Path]:
+    """Find Nextcloud/cloud conflicted copies of the attendance DB (e.g. attendance_1.db, attendance (conflicted copy ...).db)."""
+    target = Path(db_file) if db_file else db_path()
+    parent = target.parent
+    if not parent.exists():
+        return []
+    stem = target.stem
+    suffix = target.suffix or ".db"
+    conflicts: list[Path] = []
+    pat_num = re.compile(rf"^{re.escape(stem)}_\d+{re.escape(suffix)}(-wal|-shm)?$", re.IGNORECASE)
+    pat_nc = re.compile(rf"^{re.escape(stem)}\s*\(.*conflict.*\){re.escape(suffix)}(-wal|-shm)?$", re.IGNORECASE)
+    for item in parent.iterdir():
+        if not item.is_file():
+            continue
+        name = item.name
+        if pat_num.match(name) or pat_nc.match(name):
+            conflicts.append(item)
+    return sorted(conflicts, key=lambda p: p.name.lower())
+
+
+def archive_db_conflicts(db_file: Path | None = None) -> list[Path]:
+    """Move detected Nextcloud conflict DB copies into backups/conflicts/ so the main DB folder stays clean."""
+    target = Path(db_file) if db_file else db_path()
+    conflicts = detect_nextcloud_db_conflicts(target)
+    if not conflicts:
+        return []
+    dest_dir = target.parent / "backups" / "conflicts"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    moved: list[Path] = []
+    stamp = dt_mod.datetime.now().strftime("%Y%m%d_%H%M%S")
+    for src in conflicts:
+        dst = dest_dir / f"{src.stem}_{stamp}{src.suffix}"
+        try:
+            shutil.move(str(src), str(dst))
+            moved.append(dst)
+        except Exception:
+            pass
+    return moved
+
+
+def sync_db_safe(
+    source_db: Path | None = None,
+    mirror_dir: Path | str | None = None,
+    archive_conflicts: bool = True,
+) -> dict:
+    """Ensure cloud DB uses DELETE journal mode, archive conflict copies, check integrity, and safely backup to mirror DB."""
+    src = Path(source_db) if source_db else db_path()
+    result: dict = {
+        "ok": False,
+        "source_db": str(src),
+        "journal_mode": "",
+        "integrity": "",
+        "conflicts_archived": [],
+        "mirror_db": "",
+        "mirror_synced": False,
+        "mirror_size": 0,
+        "error": "",
+    }
+    if not src.exists():
+        result["error"] = f"Source DB not found: {src}"
+        return result
+
+    lock_file = src.parent / f"{src.stem}.synclock"
+    try:
+        if lock_file.exists():
+            age = dt_mod.datetime.now().timestamp() - lock_file.stat().st_mtime
+            if age < 120:
+                result["error"] = "Another DB sync is currently in progress."
+                return result
+        lock_file.write_text(f"{os.getpid()}|{dt_mod.datetime.now().isoformat()}", encoding="utf-8")
+    except Exception:
+        pass
+
+    try:
+        conn = _open_tuned_conn(src)
+        try:
+            cur_mode = str(conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower()
+            if _is_cloud_synced_path(src) and cur_mode != "delete":
+                if cur_mode == "wal":
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                cur_mode = str(conn.execute("PRAGMA journal_mode=DELETE;").fetchone()[0]).lower()
+            result["journal_mode"] = cur_mode
+            qc = conn.execute("PRAGMA quick_check;").fetchone()
+            result["integrity"] = str(qc[0]) if qc else "unknown"
+        finally:
+            conn.close()
+
+        if archive_conflicts:
+            archived = archive_db_conflicts(src)
+            result["conflicts_archived"] = [str(p) for p in archived]
+
+        m_setting = str(mirror_dir).strip() if mirror_dir is not None else get_mirror_db_setting()
+        if m_setting:
+            m_path = Path(m_setting)
+            target_mirror = m_path if m_path.suffix.lower() == ".db" else (m_path / src.name)
+            result["mirror_db"] = str(target_mirror)
+            if target_mirror.resolve() != src.resolve():
+                target_mirror.parent.mkdir(parents=True, exist_ok=True)
+                tmp_mirror = target_mirror.with_suffix(".db.tmp")
+                if tmp_mirror.exists():
+                    try:
+                        tmp_mirror.unlink()
+                    except Exception:
+                        pass
+                s_conn = sqlite3.connect(str(src), timeout=30.0)
+                d_conn = sqlite3.connect(str(tmp_mirror), timeout=30.0)
+                try:
+                    s_conn.backup(d_conn)
+                    d_conn.commit()
+                    m_qc = d_conn.execute("PRAGMA quick_check;").fetchone()
+                    if not m_qc or str(m_qc[0]).lower() != "ok":
+                        raise RuntimeError(f"Mirror integrity check failed: {m_qc}")
+                finally:
+                    d_conn.close()
+                    s_conn.close()
+                os.replace(str(tmp_mirror), str(target_mirror))
+                result["mirror_synced"] = True
+                result["mirror_size"] = target_mirror.stat().st_size
+
+        result["ok"] = result["integrity"].lower() == "ok"
+        return result
+    except Exception as exc:
+        result["error"] = str(exc)
+        return result
+    finally:
+        try:
+            if lock_file.exists():
+                lock_file.unlink()
+        except Exception:
+            pass

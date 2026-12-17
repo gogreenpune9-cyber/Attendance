@@ -24,6 +24,7 @@ from attendance_db import (
     add_comp_off,
     add_deviation,
     add_hr_lookup_value,
+    archive_db_conflicts,
     assign_company_in_master_db,
     authenticate_app_user,
     create_app_user,
@@ -36,6 +37,7 @@ from attendance_db import (
     delete_deviations,
     delete_hr_employee_document,
     delete_hr_review_form,
+    detect_nextcloud_db_conflicts,
     export_db_bundle,
     extract_app_release_exe,
     get_comp_off_summary,
@@ -51,6 +53,7 @@ from attendance_db import (
     get_hr_review_form_blob,
     get_hr_review_form_counts,
     get_latest_app_release_meta,
+    get_mirror_db_setting,
     HR_DOCUMENT_TYPES,
     has_admin_user,
     has_app_users,
@@ -85,6 +88,8 @@ from attendance_db import (
     set_app_user_active,
     set_db_dir_setting,
     set_hr_mail_action_state,
+    set_mirror_db_setting,
+    sync_db_safe,
     sync_deviations_from_attendance,
     unlock_month,
     update_app_user,
@@ -273,6 +278,8 @@ class AttendanceApp(tk.Tk):
                 return
             self.deiconify()
         self._build_ui()
+        self.protocol("WM_DELETE_WINDOW", self._on_app_close)
+        self.after(2500, self._startup_archive_db_conflicts)
 
     def _cur_theme(self) -> dict[str, str]:
         return THEMES.get(self.theme_mode, THEMES["light"])
@@ -546,6 +553,12 @@ class AttendanceApp(tk.Tk):
                 style="Secondary.TButton",
                 command=self._open_push_update_dialog,
             ).pack(side="right", padx=(0, 4))
+        ttk.Button(
+            header,
+            text="Sync DB...",
+            style="Secondary.TButton",
+            command=self._open_sync_db_dialog,
+        ).pack(side="right", padx=(0, 4))
 
         b_hdr = tk.Frame(main_area, bg=th["border"], height=1)
         b_hdr.pack(fill="x")
@@ -7542,6 +7555,104 @@ class AttendanceApp(tk.Tk):
             )
         except Exception as exc:
             messagebox.showerror("Upload Failed", str(exc))
+
+    def _startup_archive_db_conflicts(self) -> None:
+        try:
+            archive_db_conflicts()
+        except Exception:
+            pass
+
+    def _on_app_close(self) -> None:
+        try:
+            if get_mirror_db_setting() or detect_nextcloud_db_conflicts():
+                sync_db_safe(archive_conflicts=True)
+        except Exception:
+            pass
+        self.destroy()
+
+    def _open_sync_db_dialog(self) -> None:
+        dlg = tk.Toplevel(self)
+        dlg.title("Database Sync & Nextcloud Conflict Protection")
+        self._setup_modal_dialog(dlg, width=620, height=340)
+        frm = ttk.Frame(dlg, style="Card.TFrame", padding=16)
+        frm.pack(fill="both", expand=True)
+        frm.columnconfigure(1, weight=1)
+
+        src = db_path()
+        mirror_var = tk.StringVar(value=get_mirror_db_setting())
+        status_var = tk.StringVar(value="Checking DB status...")
+
+        ttk.Label(frm, text="Primary DB:", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Label(frm, text=str(src), style="Muted.TLabel").grid(row=0, column=1, columnspan=2, sticky="w", padx=6, pady=4)
+
+        ttk.Label(frm, text="Mirror DB Folder:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=mirror_var).grid(row=1, column=1, sticky="ew", padx=6, pady=4)
+
+        def _browse_mirror() -> None:
+            chosen = filedialog.askdirectory(parent=dlg, title="Select Mirror DB Folder")
+            if chosen:
+                mirror_var.set(chosen)
+
+        ttk.Button(frm, text="Browse...", style="Secondary.TButton", command=_browse_mirror).grid(row=1, column=2, pady=4)
+
+        ttk.Label(
+            frm,
+            text=(
+                "Nextcloud Protection: Cloud-synced DBs automatically use DELETE journal mode "
+                "(no -wal/-shm sidecar files) with busy_timeout=30s and FULL sync.\n"
+                "Mirror Sync uses SQLite .backup() + quick_check + atomic replace."
+            ),
+            style="Muted.TLabel",
+            justify="left",
+            wraplength=570,
+        ).grid(row=2, column=0, columnspan=3, sticky="w", pady=(8, 8))
+
+        ttk.Label(frm, textvariable=status_var, style="Card.TLabel", justify="left", wraplength=570).grid(
+            row=3, column=0, columnspan=3, sticky="w", pady=(4, 12)
+        )
+
+        def _refresh_status() -> None:
+            conflicts = detect_nextcloud_db_conflicts(src)
+            jmode = "unknown"
+            try:
+                import sqlite3 as _sq
+                c = _sq.connect(str(src), timeout=5.0)
+                jmode = str(c.execute("PRAGMA journal_mode;").fetchone()[0]).upper()
+                c.close()
+            except Exception as exc:
+                jmode = f"err ({exc})"
+            status_var.set(
+                f"Journal Mode: {jmode}   |   Nextcloud Conflict Copies Found: {len(conflicts)}"
+                + (f"\nFiles: {', '.join(p.name for p in conflicts[:5])}" if conflicts else "")
+            )
+
+        def _run_sync() -> None:
+            set_mirror_db_setting(mirror_var.get().strip())
+            res = sync_db_safe(source_db=src, mirror_dir=mirror_var.get().strip(), archive_conflicts=True)
+            _refresh_status()
+            if res.get("ok"):
+                moved_n = len(res.get("conflicts_archived") or [])
+                m_msg = f"\nMirror DB synced: {res.get('mirror_db')}" if res.get("mirror_synced") else ""
+                messagebox.showinfo(
+                    "DB Sync Complete",
+                    f"Journal Mode: {str(res.get('journal_mode', '')).upper()}\n"
+                    f"Integrity: {res.get('integrity')}\n"
+                    f"Conflict Copies Archived: {moved_n}{m_msg}",
+                    parent=dlg,
+                )
+            else:
+                messagebox.showerror("DB Sync Failed", res.get("error") or "Unknown error", parent=dlg)
+
+        def _save_mirror_only() -> None:
+            saved = set_mirror_db_setting(mirror_var.get().strip())
+            messagebox.showinfo("Saved", f"Mirror DB folder saved:\n{saved or '(Disabled)'}", parent=dlg)
+
+        btn_row = ttk.Frame(frm, style="Card.TFrame")
+        btn_row.grid(row=4, column=0, columnspan=3, sticky="e", pady=(4, 0))
+        ttk.Button(btn_row, text="Save Mirror Path", style="Secondary.TButton", command=_save_mirror_only).pack(side="left", padx=(0, 8))
+        ttk.Button(btn_row, text="Sync & Clean Conflicts Now", style="Accent.TButton", command=_run_sync).pack(side="left", padx=(0, 8))
+        ttk.Button(btn_row, text="Close", style="Secondary.TButton", command=dlg.destroy).pack(side="left")
+        _refresh_status()
 
     def _open_push_update_dialog(self) -> None:
         if self.current_user and str(self.current_user.get("role", "")) != "Admin":
