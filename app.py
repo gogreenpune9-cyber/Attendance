@@ -1844,6 +1844,13 @@ class AttendanceApp(tk.Tk):
         self._log(f"--- Updating finalised file for {mo:02d}/{yr} days {lo}..{hi} ({scope_txt}) ---")
 
         def worker() -> None:
+            _com_init = False
+            try:
+                import pythoncom
+                pythoncom.CoInitialize()
+                _com_init = True
+            except Exception:
+                pass
             try:
                 res = update_finalised_attendance(
                     src, fin, lo, hi, self.policy, log_cb=self._log, month=mo, year=yr,
@@ -1872,6 +1879,12 @@ class AttendanceApp(tk.Tk):
                 err_msg = self._friendly_error(exc)
                 self.after(0, lambda m=err_msg: messagebox.showerror("Error", m))
             finally:
+                if _com_init:
+                    try:
+                        import pythoncom
+                        pythoncom.CoUninitialize()
+                    except Exception:
+                        pass
                 self._set_busy(False, "Ready")
                 self.after(0, lambda: self.upd_btn.configure(state="normal"))
 

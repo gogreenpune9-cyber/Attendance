@@ -24,6 +24,11 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
 
+try:
+    import xlrd  # type: ignore
+except ImportError:
+    xlrd = None
+
 from attendance_db import (
     add_comp_off,
     assign_company_in_master_db,
@@ -544,10 +549,39 @@ def names_share_word(a: str, b: str) -> bool:
 
 
 def _open_workbook_with_xls_support(path: str, data_only: bool = True) -> tuple[openpyxl.Workbook, str | None]:
-    """Open .xlsx/.xlsm directly, or convert .xls via Excel COM to a temporary .xlsx."""
+    """Open .xlsx/.xlsm directly, or read .xls via xlrd (fast pure-Python) with Excel COM fallback."""
     ext = Path(path).suffix.lower()
     if ext != ".xls":
         return openpyxl.load_workbook(path, data_only=data_only), None
+
+    if xlrd is not None:
+        try:
+            book = xlrd.open_workbook(path, formatting_info=False)
+            out_wb = openpyxl.Workbook()
+            out_wb.remove(out_wb.active)
+            for sh_name in book.sheet_names():
+                src_sh = book.sheet_by_name(sh_name)
+                dst_sh = out_wb.create_sheet(title=sh_name)
+                for r in range(src_sh.nrows):
+                    row_vals: list[object] = []
+                    for c in range(src_sh.ncols):
+                        ctype = src_sh.cell_type(r, c)
+                        val = src_sh.cell_value(r, c)
+                        if ctype == xlrd.XL_CELL_EMPTY:
+                            row_vals.append(None)
+                        elif ctype == xlrd.XL_CELL_DATE:
+                            try:
+                                row_vals.append(xlrd.xldate_as_datetime(val, book.datemode))
+                            except Exception:
+                                row_vals.append(val)
+                        elif ctype == xlrd.XL_CELL_BOOLEAN:
+                            row_vals.append(bool(val))
+                        else:
+                            row_vals.append(val)
+                    dst_sh.append(row_vals)
+            return out_wb, None
+        except Exception:
+            pass
 
     try:
         import pythoncom  # type: ignore
