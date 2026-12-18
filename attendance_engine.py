@@ -3634,6 +3634,30 @@ def _open_outlook_app():
     return outlook
 
 
+def _outlook_send_mail(outlook, mail) -> None:
+    """Resolve recipients, bind default account (important for IMAP/Office 365), save, send, and flush Outbox."""
+    try:
+        ns = outlook.GetNamespace("MAPI")
+        if getattr(mail, "SendUsingAccount", None) is None and ns.Accounts.Count >= 1:
+            mail.SendUsingAccount = ns.Accounts.Item(1)
+    except Exception:
+        ns = None
+    try:
+        mail.Recipients.ResolveAll()
+    except Exception:
+        pass
+    try:
+        mail.Save()
+    except Exception:
+        pass
+    mail.Send()
+    if ns is not None:
+        try:
+            ns.SendAndReceive(False)
+        except Exception:
+            pass
+
+
 def send_attendance_emails(
     recipients: list[dict[str, object]],
     month_label: str,
@@ -3713,7 +3737,7 @@ def send_attendance_emails(
                         att_path = _make_attachment(rec)
                         if att_path:
                             mail.Attachments.Add(os.path.abspath(att_path))
-                        mail.Send()
+                        _outlook_send_mail(outlook, mail)
                         sent += 1
                         log(f"Outlook sent -> {to_ol} ({rec.get('name')})")
                     except Exception as exc:
@@ -6147,7 +6171,7 @@ def send_hr_digest_email(
                 mail.HTMLBody = html_body
                 for ap in all_atts:
                     mail.Attachments.Add(os.path.abspath(ap))
-                mail.Send()
+                _outlook_send_mail(outlook, mail)
             finally:
                 pythoncom.CoUninitialize()
         elif mode_norm == "smtp":
