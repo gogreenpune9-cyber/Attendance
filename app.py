@@ -9197,6 +9197,35 @@ class AttendanceApp(tk.Tk):
             txt.insert("1.0", plain)
             txt.configure(state="disabled")
 
+        def _collect_db_form_attachments(rows_items: list[dict], tmp_dir: str) -> list[str]:
+            out_paths: list[str] = []
+            seen_fids: set[int] = set()
+            for r_item in rows_items:
+                eid_r = str(r_item.get("emp_id") or "").strip()
+                if not eid_r:
+                    continue
+                rt_r = str(r_item.get("review_type") or ("Confirmation" if kind_default(r_item) else "")).strip()
+                forms_m = list_hr_review_forms(emp_id=eid_r, review_type=rt_r) if rt_r else []
+                if not forms_m:
+                    forms_m = list_hr_review_forms(emp_id=eid_r)
+                for fr in forms_m:
+                    fid = int(fr["id"])
+                    if fid in seen_fids:
+                        continue
+                    seen_fids.add(fid)
+                    blob_row = get_hr_review_form_blob(fid)
+                    if not blob_row or not blob_row.get("file_blob"):
+                        continue
+                    safe_eid = re.sub(r"[^A-Za-z0-9_-]", "_", str(r_item.get("raw_emp_id") or eid_r))
+                    safe_fn = re.sub(r"[^\w.\- ()]", "_", str(blob_row.get("file_name") or f"form_{fid}.pdf"))
+                    dst_p = os.path.join(tmp_dir, f"{safe_eid}_{fid}_{safe_fn}")
+                    Path(dst_p).write_bytes(bytes(blob_row["file_blob"]))
+                    out_paths.append(dst_p)
+            return out_paths
+
+        def kind_default(r_item: dict) -> bool:
+            return not bool(r_item.get("review_type"))
+
         def _send_mail(kind: str) -> None:
             _save_mail_prefs()
             to_s = v_to.get().strip()
@@ -9218,16 +9247,20 @@ class AttendanceApp(tk.Tk):
                 fname = f"Due_Confirmations_{ym_str}.xlsx"
             if not messagebox.askyesno("Confirm Send", f"Send email for {len(rows_d)} employee(s) to: {to_s}\nSubject: {subj}", parent=dlg):
                 return
+            db_tmp = tempfile.mkdtemp(prefix="hr_db_att_")
             try:
+                db_atts = _collect_db_form_attachments(rows_d, db_tmp)
                 send_hr_digest_email(
                     to_emails=to_s, cc_emails=cc_s, subject=subj, plain_body=plain, html_body=html,
-                    rows_for_excel=rows_d, excel_filename=fname, mode=v_mode.get(),
+                    rows_for_excel=rows_d, excel_filename=fname, extra_attachments=db_atts, mode=v_mode.get(),
                     smtp_cfg=self.policy.mail_settings, action_key=a_key, mail_kind=kind, actioned_by=uname,
                 )
-                self._audit("SENT", "HR Digest Mail", kind, f"to={to_s}, count={len(rows_d)}")
+                self._audit("SENT", "HR Digest Mail", kind, f"to={to_s}, count={len(rows_d)}, atts={len(db_atts)}")
                 messagebox.showinfo("Sent", "Email sent to internal team successfully!", parent=dlg)
             except Exception as exc:
                 messagebox.showerror("Mail Error", self._friendly_error(exc), parent=dlg)
+            finally:
+                shutil.rmtree(db_tmp, ignore_errors=True)
 
         def _open_hr_targeted_mail_dialog(kind: str) -> None:
             _save_mail_prefs()
@@ -9332,9 +9365,26 @@ class AttendanceApp(tk.Tk):
             batches: list[dict[str, object]] = []
             checked_batches: set[int] = set()
 
+            def _db_form_names(b_rows_in: list[dict]) -> list[str]:
+                names_out: list[str] = []
+                for r_i in b_rows_in:
+                    eid_i = str(r_i.get("emp_id") or "").strip()
+                    if not eid_i:
+                        continue
+                    rt_i = str(r_i.get("review_type") or ("Confirmation" if kind == "confirmation_monthly" else "")).strip()
+                    f_list = list_hr_review_forms(emp_id=eid_i, review_type=rt_i) if rt_i else []
+                    if not f_list:
+                        f_list = list_hr_review_forms(emp_id=eid_i)
+                    for fr in f_list:
+                        fn = str(fr.get("file_name") or "").strip()
+                        if fn and fn not in names_out:
+                            names_out.append(fn)
+                return names_out
+
             def _att_label(b: dict[str, object]) -> str:
                 custom = [Path(str(p)).name for p in (b.get("files") or [])]  # type: ignore[arg-type]
-                parts = (["Review PDF"] if v_auto_pdf.get() else []) + custom
+                db_nms = [f"DB:{fn}" for fn in (b.get("db_forms") or [])]  # type: ignore[arg-type]
+                parts = (["Review PDF"] if v_auto_pdf.get() else []) + db_nms + custom
                 return ", ".join(parts) if parts else "-"
 
             def _refresh_batch_row(idx_b: int) -> None:
@@ -9364,7 +9414,8 @@ class AttendanceApp(tk.Tk):
                         emp_lbl = ", ".join(f"{x.get('emp_name_aadhar')} ({x.get('raw_emp_id') or x.get('emp_id')})" for x in grp)
                         batches.append({
                             "label": mgr_nm, "mgr_name": mgr_nm, "rows": grp,
-                            "mgr_email": m_em, "to": to_em, "emp_lbl": emp_lbl, "files": [],
+                            "mgr_email": m_em, "to": to_em, "emp_lbl": emp_lbl,
+                            "files": [], "db_forms": _db_form_names(grp),
                         })
                 else:
                     for r in rows_sel:
@@ -9375,7 +9426,8 @@ class AttendanceApp(tk.Tk):
                         batches.append({
                             "label": nm_e, "mgr_name": mgr_nm, "rows": [r],
                             "mgr_email": m_em, "to": em_e,
-                            "emp_lbl": f"{nm_e} ({r.get('raw_emp_id') or r.get('emp_id')})", "files": [],
+                            "emp_lbl": f"{nm_e} ({r.get('raw_emp_id') or r.get('emp_id')})",
+                            "files": [], "db_forms": _db_form_names([r]),
                         })
                 for idx_b, b in enumerate(batches):
                     checked_batches.add(idx_b)
@@ -9523,6 +9575,7 @@ class AttendanceApp(tk.Tk):
                     for b in sel_batches:
                         b_rows: list[dict] = list(b["rows"])  # type: ignore[arg-type]
                         extra_atts: list[str] = [str(p) for p in (b.get("files") or []) if os.path.exists(str(p))]  # type: ignore[arg-type]
+                        extra_atts.extend(_collect_db_form_attachments(b_rows, pdf_tmp))
                         if v_auto_pdf.get():
                             for r_item in b_rows:
                                 safe_eid = re.sub(r"[^A-Za-z0-9_-]", "_", str(r_item.get("raw_emp_id") or r_item.get("emp_id") or "emp"))
