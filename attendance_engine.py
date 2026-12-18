@@ -3696,14 +3696,16 @@ def send_attendance_emails(
             try:
                 outlook = _open_outlook_app()
                 for rec in recipients:
-                    to_addr = str(rec.get("email", "")).strip()
-                    if not to_addr:
+                    raw_to = str(rec.get("email", "")).strip()
+                    to_list = [x.strip() for x in re.split(r"[;,]", raw_to) if x.strip()]
+                    if not to_list:
                         errors.append(f"{rec.get('emp_id')} ({rec.get('name')}): Missing E-mail.")
                         continue
+                    to_ol = "; ".join(to_list)
                     subj, body = _render(rec)
                     try:
                         mail = outlook.CreateItem(0)
-                        mail.To = to_addr
+                        mail.To = to_ol
                         if cc_clean:
                             mail.CC = cc_clean
                         mail.Subject = subj
@@ -3713,9 +3715,9 @@ def send_attendance_emails(
                             mail.Attachments.Add(os.path.abspath(att_path))
                         mail.Send()
                         sent += 1
-                        log(f"Outlook sent -> {to_addr} ({rec.get('name')})")
+                        log(f"Outlook sent -> {to_ol} ({rec.get('name')})")
                     except Exception as exc:
-                        errors.append(f"{to_addr}: {exc}")
+                        errors.append(f"{to_ol}: {exc}")
             finally:
                 pythoncom.CoUninitialize()
         elif mode_norm == "smtp":
@@ -3742,14 +3744,16 @@ def send_attendance_emails(
                 if user and password:
                     server.login(user, password)
                 for rec in recipients:
-                    to_addr = str(rec.get("email", "")).strip()
-                    if not to_addr:
+                    raw_to = str(rec.get("email", "")).strip()
+                    to_list = [x.strip() for x in re.split(r"[;,]", raw_to) if x.strip()]
+                    if not to_list:
                         errors.append(f"{rec.get('emp_id')} ({rec.get('name')}): Missing E-mail.")
                         continue
+                    to_smtp = ", ".join(to_list)
                     subj, body = _render(rec)
                     msg = EmailMessage()
                     msg["From"] = from_addr
-                    msg["To"] = to_addr
+                    msg["To"] = to_smtp
                     if cc_list:
                         msg["Cc"] = ", ".join(cc_list)
                     msg["Subject"] = subj
@@ -3766,9 +3770,9 @@ def send_attendance_emails(
                     try:
                         server.send_message(msg)
                         sent += 1
-                        log(f"SMTP sent -> {to_addr} ({rec.get('name')})")
+                        log(f"SMTP sent -> {to_smtp} ({rec.get('name')})")
                     except Exception as exc:
-                        errors.append(f"{to_addr}: {exc}")
+                        errors.append(f"{to_smtp}: {exc}")
             finally:
                 try:
                     server.quit()

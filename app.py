@@ -4224,9 +4224,14 @@ class AttendanceApp(tk.Tk):
         ttk.Entry(flt2, textvariable=self.mail_day_from_var, width=4).pack(side="left", padx=2)
         ttk.Label(flt2, text="to", style="Card.TLabel").pack(side="left")
         ttk.Entry(flt2, textvariable=self.mail_day_to_var, width=4).pack(side="left", padx=2)
-        ttk.Label(flt2, text="Search:", style="Card.TLabel").pack(side="left", padx=(10, 4))
+        ttk.Label(flt2, text="Reporting Mgr:", style="Card.TLabel").pack(side="left", padx=(8, 4))
+        self.mail_mgr_flt = tk.StringVar(value="ALL")
+        self.mail_mgr_cb = ttk.Combobox(flt2, textvariable=self.mail_mgr_flt, values=["ALL"], state="readonly", width=18)
+        self.mail_mgr_cb.pack(side="left", padx=(0, 6))
+        self.mail_mgr_cb.bind("<<ComboboxSelected>>", lambda _e: self._populate_mail_tree())
+        ttk.Label(flt2, text="Search:", style="Card.TLabel").pack(side="left", padx=(4, 4))
         self.mail_search_var = tk.StringVar()
-        ttk.Entry(flt2, textvariable=self.mail_search_var, width=22).pack(side="left", padx=(0, 6))
+        ttk.Entry(flt2, textvariable=self.mail_search_var, width=20).pack(side="left", padx=(0, 6))
         self.mail_search_var.trace_add("write", lambda *_: self._schedule_mail_filter())
         ttk.Button(flt2, text="Edit Selected E-mail", style="Secondary.TButton", command=self._edit_mail_recipient_email).pack(side="right")
         ttk.Button(flt2, text="Sent History...", style="Secondary.TButton", command=self._open_email_history_dialog).pack(side="right", padx=(0, 6))
@@ -4258,12 +4263,15 @@ class AttendanceApp(tk.Tk):
         ttk.Label(bot, text="Send Via:", style="Card.TLabel").grid(row=0, column=0, sticky="w")
         ttk.Radiobutton(bot, text="Outlook", variable=self.mail_mode_var, value="outlook").grid(row=0, column=1, sticky="w", padx=4)
         ttk.Radiobutton(bot, text="SMTP", variable=self.mail_mode_var, value="smtp").grid(row=0, column=2, sticky="w", padx=4)
-        ttk.Label(bot, text="CC:", style="Card.TLabel").grid(row=0, column=3, sticky="e", padx=(8, 4))
-        ttk.Entry(bot, textvariable=self.mail_cc_var, width=28).grid(row=0, column=4, sticky="ew", padx=(0, 6))
-        ttk.Button(bot, text="SMTP Settings...", style="Secondary.TButton", command=self._open_smtp_settings_dialog).grid(row=0, column=5, padx=2)
-        ttk.Button(bot, text="Template / Preview...", style="Secondary.TButton", command=self._open_mail_template_dialog).grid(row=0, column=6, padx=2)
+        self.mail_group_mgr_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(bot, text="Group by Reporting Mgr", variable=self.mail_group_mgr_var, style="Card.TCheckbutton").grid(row=0, column=3, sticky="w", padx=(8, 4))
+        ttk.Label(bot, text="CC:", style="Card.TLabel").grid(row=0, column=4, sticky="e", padx=(8, 4))
+        ttk.Entry(bot, textvariable=self.mail_cc_var, width=26).grid(row=0, column=5, sticky="ew", padx=(0, 6))
+        ttk.Button(bot, text="SMTP Settings...", style="Secondary.TButton", command=self._open_smtp_settings_dialog).grid(row=0, column=6, padx=2)
+        ttk.Button(bot, text="Template / Preview...", style="Secondary.TButton", command=self._open_mail_template_dialog).grid(row=0, column=7, padx=2)
+        bot.columnconfigure(5, weight=1)
 
-        cols = ("sel", "id", "name", "dept", "scheme", "email", "issues")
+        cols = ("sel", "id", "name", "dept", "mgr", "scheme", "email", "issues")
         tree_frm = ttk.Frame(wrap, style="Card.TFrame")
         tree_frm.pack(fill="both", expand=True, pady=4)
         tree_frm.rowconfigure(0, weight=1)
@@ -4274,9 +4282,10 @@ class AttendanceApp(tk.Tk):
         for col, title, w, anc in (
             ("sel", CHECK_OFF, 36, "center"),
             ("id", "Emp ID", 72, "w"),
-            ("name", "Name", 165, "w"),
-            ("dept", "Department", 115, "w"),
-            ("scheme", "Scheme", 72, "center"),
+            ("name", "Name", 160, "w"),
+            ("dept", "Department", 110, "w"),
+            ("mgr", "Reporting Manager", 130, "w"),
+            ("scheme", "Scheme", 70, "center"),
             ("email", "E-mail", 180, "w"),
             ("issues", "Matched Issues", 200, "w"),
         ):
@@ -4408,17 +4417,29 @@ class AttendanceApp(tk.Tk):
             self.mail_tree.delete(item)
         self.mail_tree.heading("sel", text=CHECK_OFF)
         term = self.mail_search_var.get().strip().lower().split()
+        mgr_flt = self.mail_mgr_flt.get().strip() if hasattr(self, "mail_mgr_flt") else "ALL"
         mst = merged_master(self.policy)
+        hr_map = {str(r["emp_id"]): r for r in list_hr_master_details(include_left=True)}
+        mgr_names: set[str] = set()
         for row in self.mail_scan_rows:
-            rec_m = mst.get(norm_id(row.get("emp_id", "")))
+            nid_r = norm_id(row.get("emp_id", ""))
+            rec_m = mst.get(nid_r)
             scheme = (rec_m[9] if rec_m else "") or ""
-            hay = f"{row.get('emp_id', '')} {row.get('name', '')} {row.get('dept', '')} {row.get('company', '')} {scheme} {row.get('email', '')}".lower()
+            mgr = str((hr_map.get(nid_r) or {}).get("reporting_manager") or "").strip()
+            row["reporting_manager"] = mgr
+            if mgr:
+                mgr_names.add(mgr)
+            if mgr_flt and mgr_flt != "ALL" and mgr != mgr_flt:
+                continue
+            hay = f"{row.get('emp_id', '')} {row.get('name', '')} {row.get('dept', '')} {mgr} {row.get('company', '')} {scheme} {row.get('email', '')}".lower()
             if all(w in hay for w in term):
                 chk = CHECK_ON if str(row["emp_id"]) in checked_ids else CHECK_OFF
                 self.mail_tree.insert(
                     "", "end",
-                    values=(chk, row["emp_id"], row["name"], row["dept"], scheme or "-", row["email"], row["summary"]),
+                    values=(chk, row["emp_id"], row["name"], row["dept"], mgr or "-", scheme or "-", row["email"], row["summary"]),
                 )
+        if hasattr(self, "mail_mgr_cb"):
+            self.mail_mgr_cb["values"] = ["ALL", *sorted(mgr_names, key=str.lower)]
         self._autofit_tree_columns(self.mail_tree, max_col_width=420)
 
     def _scan_mail_register(self) -> None:
@@ -4457,7 +4478,8 @@ class AttendanceApp(tk.Tk):
         vals = list(self.mail_tree.item(iid, "values"))
         eid = str(vals[1])
         nm = str(vals[2])
-        cur_em = str(vals[4])
+        em_idx = list(self.mail_tree["columns"]).index("email")
+        cur_em = str(vals[em_idx])
 
         dlg = tk.Toplevel(self)
         dlg.title(f"Edit E-mail - {eid}")
@@ -4466,8 +4488,8 @@ class AttendanceApp(tk.Tk):
         v_em = tk.StringVar(value=cur_em)
         frm = ttk.Frame(dlg, style="Card.TFrame", padding=14)
         frm.pack(fill="both", expand=True)
-        ttk.Label(frm, text=f"{eid} - {nm}", style="Card.TLabel").pack(anchor="w", pady=(0, 6))
-        ent = ttk.Entry(frm, textvariable=v_em, width=40)
+        ttk.Label(frm, text=f"{eid} - {nm}\n(Separate multiple E-mail IDs with ; or ,)", style="Card.TLabel").pack(anchor="w", pady=(0, 6))
+        ent = ttk.Entry(frm, textvariable=v_em, width=48)
         ent.pack(fill="x", pady=4)
         ent.focus_set()
 
@@ -4479,7 +4501,7 @@ class AttendanceApp(tk.Tk):
             else:
                 self.policy.emp_emails.pop(nid, None)
             save_config(self.policy)
-            vals[4] = new_em
+            vals[em_idx] = new_em
             if new_em:
                 vals[0] = CHECK_ON
             self.mail_tree.item(iid, values=vals)
@@ -4583,6 +4605,7 @@ class AttendanceApp(tk.Tk):
                 "emp_id": str(r["emp_id"]),
                 "name": str(r["name"]),
                 "dept": str(r["dept"]),
+                "reporting_manager": str(r.get("reporting_manager") or "").strip(),
                 "email": str(r["email"]),
                 "summary": str(r["summary"]),
                 "details": str(r["details"]),
@@ -4591,6 +4614,35 @@ class AttendanceApp(tk.Tk):
             for r in self.mail_scan_rows
             if str(r["emp_id"]) in checked_ids
         ]
+        if hasattr(self, "mail_group_mgr_var") and self.mail_group_mgr_var.get() and len(recs) > 1:
+            grouped: dict[str, list[dict[str, object]]] = {}
+            for r in recs:
+                mgr_key = str(r.get("reporting_manager") or "Unassigned Manager").strip() or "Unassigned Manager"
+                grouped.setdefault(mgr_key, []).append(r)
+            grouped_recs: list[dict[str, object]] = []
+            for mgr_nm, items in grouped.items():
+                if len(items) == 1:
+                    grouped_recs.append(items[0])
+                    continue
+                uniq_emails: list[str] = []
+                seen_em: set[str] = set()
+                for it in items:
+                    for part in re.split(r"[;,]", str(it.get("email") or "")):
+                        em = part.strip()
+                        if em and em.lower() not in seen_em:
+                            seen_em.add(em.lower())
+                            uniq_emails.append(em)
+                grouped_recs.append({
+                    "emp_id": ", ".join(str(x["emp_id"]) for x in items),
+                    "name": f"{mgr_nm} ({len(items)} employees)",
+                    "dept": ", ".join(sorted({str(x["dept"]) for x in items if str(x["dept"]).strip()})),
+                    "reporting_manager": mgr_nm,
+                    "email": "; ".join(uniq_emails),
+                    "summary": " | ".join(f"{x['emp_id']} ({x['name']}): {x['summary']}" for x in items),
+                    "details": "\n\n".join(f"[{x['emp_id']} - {x['name']}]\n{x['details']}" for x in items),
+                    "proof_rows": [pr for x in items for pr in (x.get("proof_rows") or [])],
+                })
+            recs = grouped_recs
         mode = self.mail_mode_var.get().strip().lower()
         cc_s = self.mail_cc_var.get().strip()
         subj = self.mail_subj_var.get().strip()
@@ -8734,20 +8786,37 @@ class AttendanceApp(tk.Tk):
         # ── Tab 1: 3M & 6M Reviews Due ──
         t_rev = ttk.Frame(nb, style="Card.TFrame", padding=8)
         nb.add(t_rev, text="1. 3M & 6M Reviews Due")
-        rev_cols = ("emp_id", "name", "comp", "dept", "desig", "mgr", "doj", "rtype", "due", "ovd", "cond", "form")
+        rev_flt = ttk.Frame(t_rev, style="Card.TFrame")
+        rev_flt.pack(fill="x", pady=(0, 6))
+        v_rev_mgr = tk.StringVar(value="ALL")
+        v_rev_q = tk.StringVar()
+        v_rev_cnt = tk.StringVar(value="Checked: 0")
+        ttk.Label(rev_flt, text="Reporting Mgr:", style="Card.TLabel").pack(side="left")
+        cb_rev_mgr = ttk.Combobox(rev_flt, textvariable=v_rev_mgr, values=["ALL"], state="readonly", width=22)
+        cb_rev_mgr.pack(side="left", padx=(4, 8))
+        ttk.Label(rev_flt, text="Search:", style="Card.TLabel").pack(side="left")
+        ttk.Entry(rev_flt, textvariable=v_rev_q, width=22).pack(side="left", padx=(4, 8))
+        ttk.Label(rev_flt, textvariable=v_rev_cnt, style="Muted.TLabel").pack(side="left", padx=(0, 8))
+        rev_sel_all_btn = ttk.Button(rev_flt, text="Select All", style="Secondary.TButton")
+        rev_sel_all_btn.pack(side="right", padx=(4, 0))
+        rev_clr_btn = ttk.Button(rev_flt, text="Clear", style="Secondary.TButton")
+        rev_clr_btn.pack(side="right")
+
+        rev_cols = ("sel", "emp_id", "name", "comp", "dept", "desig", "mgr", "doj", "rtype", "due", "ovd", "cond", "form")
         rev_tf = ttk.Frame(t_rev, style="Card.TFrame")
         rev_tf.pack(side="top", fill="both", expand=True)
         rev_tf.rowconfigure(0, weight=1)
         rev_tf.columnconfigure(0, weight=1)
         rev_tree = ttk.Treeview(rev_tf, columns=rev_cols, show="headings", selectmode="extended", style="Modern.Treeview")
         for c, h, w in (
-            ("emp_id", "Emp ID", 68), ("name", "Employee Name", 160), ("comp", "Company", 68),
+            ("sel", CHECK_OFF, 34),
+            ("emp_id", "Emp ID", 68), ("name", "Employee Name", 155), ("comp", "Company", 65),
             ("dept", "Department", 100), ("desig", "Designation", 110), ("mgr", "Reporting Manager", 120),
             ("doj", "DOJ", 85), ("rtype", "Review Type", 105), ("due", "Due Date", 85),
             ("ovd", "Overdue", 60), ("cond", "Conducted", 75), ("form", "Form Attached", 90),
         ):
             rev_tree.heading(c, text=h)
-            rev_tree.column(c, width=w, minwidth=w, anchor="center" if c in ("emp_id", "comp", "doj", "due", "ovd", "cond", "form") else "w")
+            rev_tree.column(c, width=w, minwidth=w, anchor="center" if c in ("sel", "emp_id", "comp", "doj", "due", "ovd", "cond", "form") else "w")
         sb_r = ttk.Scrollbar(rev_tf, orient="vertical", command=rev_tree.yview)
         sb_rx = ttk.Scrollbar(rev_tf, orient="horizontal", command=rev_tree.xview)
         rev_tree.configure(yscrollcommand=sb_r.set, xscrollcommand=sb_rx.set)
@@ -8760,19 +8829,36 @@ class AttendanceApp(tk.Tk):
         # ── Tab 2: Current-Month Due Confirmation List ──
         t_conf = ttk.Frame(nb, style="Card.TFrame", padding=8)
         nb.add(t_conf, text=f"2. Due Confirmations ({today.strftime('%b %Y')})")
-        conf_cols = ("emp_id", "name", "comp", "dept", "desig", "mgr", "doj", "cdate", "r3", "r6", "form")
+        conf_flt = ttk.Frame(t_conf, style="Card.TFrame")
+        conf_flt.pack(fill="x", pady=(0, 6))
+        v_conf_mgr = tk.StringVar(value="ALL")
+        v_conf_q = tk.StringVar()
+        v_conf_cnt = tk.StringVar(value="Checked: 0")
+        ttk.Label(conf_flt, text="Reporting Mgr:", style="Card.TLabel").pack(side="left")
+        cb_conf_mgr = ttk.Combobox(conf_flt, textvariable=v_conf_mgr, values=["ALL"], state="readonly", width=22)
+        cb_conf_mgr.pack(side="left", padx=(4, 8))
+        ttk.Label(conf_flt, text="Search:", style="Card.TLabel").pack(side="left")
+        ttk.Entry(conf_flt, textvariable=v_conf_q, width=22).pack(side="left", padx=(4, 8))
+        ttk.Label(conf_flt, textvariable=v_conf_cnt, style="Muted.TLabel").pack(side="left", padx=(0, 8))
+        conf_sel_all_btn = ttk.Button(conf_flt, text="Select All", style="Secondary.TButton")
+        conf_sel_all_btn.pack(side="right", padx=(4, 0))
+        conf_clr_btn = ttk.Button(conf_flt, text="Clear", style="Secondary.TButton")
+        conf_clr_btn.pack(side="right")
+
+        conf_cols = ("sel", "emp_id", "name", "comp", "dept", "desig", "mgr", "doj", "cdate", "r3", "r6", "form")
         conf_tf = ttk.Frame(t_conf, style="Card.TFrame")
         conf_tf.pack(side="top", fill="both", expand=True)
         conf_tf.rowconfigure(0, weight=1)
         conf_tf.columnconfigure(0, weight=1)
         conf_tree = ttk.Treeview(conf_tf, columns=conf_cols, show="headings", selectmode="extended", style="Modern.Treeview")
         for c, h, w in (
-            ("emp_id", "Emp ID", 68), ("name", "Employee Name", 165), ("comp", "Company", 68),
+            ("sel", CHECK_OFF, 34),
+            ("emp_id", "Emp ID", 68), ("name", "Employee Name", 160), ("comp", "Company", 65),
             ("dept", "Department", 105), ("desig", "Designation", 115), ("mgr", "Reporting Manager", 125),
             ("doj", "DOJ", 86), ("cdate", "Confirmation Date", 110), ("r3", "3M Review", 80), ("r6", "6M Review", 80), ("form", "Form Attached", 90),
         ):
             conf_tree.heading(c, text=h)
-            conf_tree.column(c, width=w, minwidth=w, anchor="center" if c in ("emp_id", "comp", "doj", "cdate", "r3", "r6", "form") else "w")
+            conf_tree.column(c, width=w, minwidth=w, anchor="center" if c in ("sel", "emp_id", "comp", "doj", "cdate", "r3", "r6", "form") else "w")
         sb_c = ttk.Scrollbar(conf_tf, orient="vertical", command=conf_tree.yview)
         sb_cx = ttk.Scrollbar(conf_tf, orient="horizontal", command=conf_tree.xview)
         conf_tree.configure(yscrollcommand=sb_c.set, xscrollcommand=sb_cx.set)
@@ -8887,32 +8973,138 @@ class AttendanceApp(tk.Tk):
         cb_ft.bind("<<ComboboxSelected>>", _reload_forms)
         v_frm_q.trace_add("write", lambda *_: _reload_forms())
 
+        checked_rev: set[int] = set()
+        checked_conf: set[int] = set()
+        fcounts_cache: dict[tuple[str, str], int] = {}
+
+        def _render_due_tree(
+            tree: ttk.Treeview,
+            rows_all: list[dict],
+            prefix: str,
+            checked_set: set[int],
+            cnt_var: tk.StringVar,
+            mgr_cb: ttk.Combobox,
+            mgr_var: tk.StringVar,
+            q_var: tk.StringVar,
+        ) -> None:
+            for iid in tree.get_children():
+                tree.delete(iid)
+            mgrs = sorted({str(r.get("reporting_manager") or "").strip() for r in rows_all if str(r.get("reporting_manager") or "").strip()}, key=str.lower)
+            mgr_cb["values"] = ["ALL", *mgrs]
+            m_flt = mgr_var.get().strip()
+            terms = q_var.get().strip().lower().split()
+            for idx, r in enumerate(rows_all):
+                rmgr = str(r.get("reporting_manager") or "").strip()
+                if m_flt and m_flt != "ALL" and rmgr != m_flt:
+                    continue
+                hay = f"{r.get('raw_emp_id') or r.get('emp_id', '')} {r.get('emp_name_aadhar', '')} {r.get('company', '')} {r.get('department', '')} {r.get('designation', '')} {rmgr}".lower()
+                if not all(t in hay for t in terms):
+                    continue
+                chk = CHECK_ON if idx in checked_set else CHECK_OFF
+                if prefix == "rev":
+                    fc = fcounts_cache.get((str(r.get("emp_id", "")), str(r.get("review_type", ""))), 0)
+                    vals = (
+                        chk, r.get("raw_emp_id") or r.get("emp_id"), r.get("emp_name_aadhar"), r.get("company"),
+                        r.get("department"), r.get("designation"), rmgr,
+                        fmt_dmy(r.get("doj")), r.get("review_type"), fmt_dmy(r.get("due_date")), f"{r.get('days_overdue', 0)}d",
+                        r.get("conducted_status"), f"Yes ({fc})" if fc else "No",
+                    )
+                else:
+                    fc = fcounts_cache.get((str(r.get("emp_id", "")), "Confirmation"), 0)
+                    vals = (
+                        chk, r.get("raw_emp_id") or r.get("emp_id"), r.get("emp_name_aadhar"), r.get("company"),
+                        r.get("department"), r.get("designation"), rmgr,
+                        fmt_dmy(r.get("doj")), fmt_dmy(r.get("confirmation_date")),
+                        r.get("review_3m_conducted") or "Pending", r.get("review_6m_conducted") or "Pending",
+                        f"Yes ({fc})" if fc else "No",
+                    )
+                tree.insert("", "end", iid=f"{prefix}_{idx}", values=vals)
+            cnt_var.set(f"Checked: {len(checked_set)}")
+            vis = tree.get_children()
+            all_vis_chk = bool(vis) and all(int(i.split("_")[1]) in checked_set for i in vis)
+            tree.heading("sel", text=CHECK_ON if all_vis_chk else CHECK_OFF)
+
+        def _toggle_due_click(event, tree: ttk.Treeview, checked_set: set[int], cnt_var: tk.StringVar) -> None:
+            region = tree.identify_region(event.x, event.y)
+            col = tree.identify_column(event.x)
+            if col != "#1":
+                return
+            if region == "heading":
+                vis_idxs = [int(i.split("_")[1]) for i in tree.get_children()]
+                all_on = bool(vis_idxs) and all(idx in checked_set for idx in vis_idxs)
+                for i in tree.get_children():
+                    idx = int(i.split("_")[1])
+                    vals = list(tree.item(i, "values"))
+                    if all_on:
+                        checked_set.discard(idx)
+                        vals[0] = CHECK_OFF
+                    else:
+                        checked_set.add(idx)
+                        vals[0] = CHECK_ON
+                    tree.item(i, values=vals)
+                tree.heading("sel", text=CHECK_OFF if all_on else CHECK_ON)
+                cnt_var.set(f"Checked: {len(checked_set)}")
+                return "break"
+            if region == "cell":
+                iid = tree.identify_row(event.y)
+                if not iid:
+                    return
+                idx = int(iid.split("_")[1])
+                vals = list(tree.item(iid, "values"))
+                if idx in checked_set:
+                    checked_set.discard(idx)
+                    vals[0] = CHECK_OFF
+                else:
+                    checked_set.add(idx)
+                    vals[0] = CHECK_ON
+                tree.item(iid, values=vals)
+                cnt_var.set(f"Checked: {len(checked_set)}")
+                return "break"
+
+        def _select_all_vis(tree: ttk.Treeview, checked_set: set[int], cnt_var: tk.StringVar, check: bool) -> None:
+            for i in tree.get_children():
+                idx = int(i.split("_")[1])
+                vals = list(tree.item(i, "values"))
+                if check:
+                    checked_set.add(idx)
+                    vals[0] = CHECK_ON
+                else:
+                    checked_set.discard(idx)
+                    vals[0] = CHECK_OFF
+                tree.item(i, values=vals)
+            if not check:
+                checked_set.clear()
+            tree.heading("sel", text=CHECK_ON if (check and tree.get_children()) else CHECK_OFF)
+            cnt_var.set(f"Checked: {len(checked_set)}")
+
+        rev_tree.bind("<Button-1>", lambda e: _toggle_due_click(e, rev_tree, checked_rev, v_rev_cnt))
+        conf_tree.bind("<Button-1>", lambda e: _toggle_due_click(e, conf_tree, checked_conf, v_conf_cnt))
+        rev_sel_all_btn.configure(command=lambda: _select_all_vis(rev_tree, checked_rev, v_rev_cnt, True))
+        rev_clr_btn.configure(command=lambda: _select_all_vis(rev_tree, checked_rev, v_rev_cnt, False))
+        conf_sel_all_btn.configure(command=lambda: _select_all_vis(conf_tree, checked_conf, v_conf_cnt, True))
+        conf_clr_btn.configure(command=lambda: _select_all_vis(conf_tree, checked_conf, v_conf_cnt, False))
+
+        def _render_rev(*_a) -> None:
+            _render_due_tree(rev_tree, state_holder["reviews"], "rev", checked_rev, v_rev_cnt, cb_rev_mgr, v_rev_mgr, v_rev_q)
+
+        def _render_conf(*_a) -> None:
+            _render_due_tree(conf_tree, state_holder["confirmations"], "conf", checked_conf, v_conf_cnt, cb_conf_mgr, v_conf_mgr, v_conf_q)
+
+        cb_rev_mgr.bind("<<ComboboxSelected>>", _render_rev)
+        v_rev_q.trace_add("write", lambda *_: _render_rev())
+        cb_conf_mgr.bind("<<ComboboxSelected>>", _render_conf)
+        v_conf_q.trace_add("write", lambda *_: _render_conf())
+
         def _reload_all() -> None:
             due = get_due_reviews_and_confirmations(today)
-            fcounts = get_hr_review_form_counts()
+            fcounts_cache.clear()
+            fcounts_cache.update(get_hr_review_form_counts())
             state_holder["reviews"] = due["reviews_due"]
             state_holder["confirmations"] = due["confirmations_due"]
-            for iid in rev_tree.get_children():
-                rev_tree.delete(iid)
-            for idx, r in enumerate(due["reviews_due"]):
-                fc = fcounts.get((str(r.get("emp_id", "")), str(r.get("review_type", ""))), 0)
-                rev_tree.insert("", "end", iid=f"rev_{idx}", values=(
-                    r.get("raw_emp_id") or r.get("emp_id"), r.get("emp_name_aadhar"), r.get("company"),
-                    r.get("department"), r.get("designation"), r.get("reporting_manager"),
-                    fmt_dmy(r.get("doj")), r.get("review_type"), fmt_dmy(r.get("due_date")), f"{r.get('days_overdue', 0)}d",
-                    r.get("conducted_status"), f"Yes ({fc})" if fc else "No",
-                ))
-            for iid in conf_tree.get_children():
-                conf_tree.delete(iid)
-            for idx, r in enumerate(due["confirmations_due"]):
-                fc = fcounts.get((str(r.get("emp_id", "")), "Confirmation"), 0)
-                conf_tree.insert("", "end", iid=f"conf_{idx}", values=(
-                    r.get("raw_emp_id") or r.get("emp_id"), r.get("emp_name_aadhar"), r.get("company"),
-                    r.get("department"), r.get("designation"), r.get("reporting_manager"),
-                    fmt_dmy(r.get("doj")), fmt_dmy(r.get("confirmation_date")),
-                    r.get("review_3m_conducted") or "Pending", r.get("review_6m_conducted") or "Pending",
-                    f"Yes ({fc})" if fc else "No",
-                ))
+            checked_rev.clear()
+            checked_conf.clear()
+            _render_rev()
+            _render_conf()
             _reload_hr_comp()
             _reload_forms()
             self._autofit_tree_columns(rev_tree)
@@ -8952,14 +9144,28 @@ class AttendanceApp(tk.Tk):
         cb_hr.bind("<<ComboboxSelected>>", _reload_hr_comp)
         v_hr_q.trace_add("write", lambda *_: _reload_hr_comp())
 
+        def _get_due_target_rows(kind: str, require_checked: bool = False) -> list[dict]:
+            is_rev = kind == "review_due"
+            rows_all = state_holder["reviews"] if is_rev else state_holder["confirmations"]
+            checked_set = checked_rev if is_rev else checked_conf
+            tree = rev_tree if is_rev else conf_tree
+            if checked_set:
+                return [rows_all[i] for i in sorted(checked_set) if 0 <= i < len(rows_all)]
+            if require_checked:
+                sel = tree.selection()
+                if sel:
+                    return [rows_all[int(s.split("_")[1])] for s in sel]
+                return []
+            vis = [int(i.split("_")[1]) for i in tree.get_children()]
+            return [rows_all[i] for i in vis if 0 <= i < len(rows_all)] if vis else rows_all
+
         def _mark_rev_conducted() -> None:
-            sel = rev_tree.selection()
-            if not sel:
-                messagebox.showwarning("Select Rows", "Select one or more due review rows first.", parent=dlg)
+            sel_idxs = sorted(checked_rev) if checked_rev else [int(i.split("_")[1]) for i in rev_tree.selection()]
+            if not sel_idxs:
+                messagebox.showwarning("Select Rows", "Check (or select) one or more due review rows first.", parent=dlg)
                 return
             cnt = 0
-            for iid in sel:
-                idx = int(iid.split("_")[1])
+            for idx in sel_idxs:
                 rec = state_holder["reviews"][idx]
                 fld = "review_3m_conducted" if rec.get("review_type") == "3-Month Review" else "review_6m_conducted"
                 if update_hr_review_status(str(rec["emp_id"]), fld, f"Yes ({today_iso})", updated_by=uname):
@@ -8968,17 +9174,17 @@ class AttendanceApp(tk.Tk):
             _reload_all()
 
         def _preview_mail(kind: str) -> None:
+            rows_d = _get_due_target_rows(kind)
+            if not rows_d:
+                messagebox.showinfo(
+                    "No Due Records",
+                    "No 3-Month or 6-Month reviews are currently due." if kind == "review_due" else "No confirmations are due in the current month.",
+                    parent=dlg,
+                )
+                return
             if kind == "review_due":
-                rows_d = state_holder["reviews"]
-                if not rows_d:
-                    messagebox.showinfo("No Due Reviews", "No 3-Month or 6-Month reviews are currently due.", parent=dlg)
-                    return
                 subj, plain, _html = build_review_due_email(rows_d, today)
             else:
-                rows_d = state_holder["confirmations"]
-                if not rows_d:
-                    messagebox.showinfo("No Due Confirmations", "No confirmations are due in the current month.", parent=dlg)
-                    return
                 subj, plain, _html = build_confirmation_list_email(rows_d, today)
             pv = tk.Toplevel(dlg)
             pv.title("Email Preview")
@@ -8997,23 +9203,19 @@ class AttendanceApp(tk.Tk):
             if not to_s:
                 messagebox.showwarning("Recipient Required", "Enter Internal Team 'To' email address(es).", parent=dlg)
                 return
+            rows_d = _get_due_target_rows(kind)
+            if not rows_d:
+                messagebox.showinfo("No Records", "No due records selected/visible.", parent=dlg)
+                return
             if kind == "review_due":
-                rows_d = state_holder["reviews"]
-                if not rows_d:
-                    messagebox.showinfo("No Due Reviews", "No 3M/6M reviews due.", parent=dlg)
-                    return
                 subj, plain, html = build_review_due_email(rows_d, today)
                 a_key = rev_key
                 fname = f"Reviews_Due_{today_iso}.xlsx"
             else:
-                rows_d = state_holder["confirmations"]
-                if not rows_d:
-                    messagebox.showinfo("No Confirmations", "No confirmations due for current month.", parent=dlg)
-                    return
                 subj, plain, html = build_confirmation_list_email(rows_d, today)
                 a_key = conf_key
                 fname = f"Due_Confirmations_{ym_str}.xlsx"
-            if not messagebox.askyesno("Confirm Send", f"Send email to: {to_s}\nSubject: {subj}", parent=dlg):
+            if not messagebox.askyesno("Confirm Send", f"Send email for {len(rows_d)} employee(s) to: {to_s}\nSubject: {subj}", parent=dlg):
                 return
             try:
                 send_hr_digest_email(
@@ -9025,6 +9227,160 @@ class AttendanceApp(tk.Tk):
                 messagebox.showinfo("Sent", "Email sent to internal team successfully!", parent=dlg)
             except Exception as exc:
                 messagebox.showerror("Mail Error", self._friendly_error(exc), parent=dlg)
+
+        def _open_hr_targeted_mail_dialog(kind: str) -> None:
+            _save_mail_prefs()
+            rows_sel = _get_due_target_rows(kind, require_checked=True)
+            if not rows_sel:
+                messagebox.showwarning("No Employees Marked", "Check (☑) or select one or more employees first.", parent=dlg)
+                return
+
+            hr_all = list_hr_master_details(include_left=False)
+            name_to_email: dict[str, str] = {}
+            for h in hr_all:
+                nm_h = str(h.get("emp_name_aadhar") or "").strip().lower()
+                em_h = str(h.get("email_official") or h.get("email_personal") or get_employee_email(str(h.get("emp_id", "")), self.policy) or "").strip()
+                if nm_h and em_h:
+                    name_to_email[nm_h] = em_h
+
+            def _emp_email(rec: dict) -> str:
+                return str(
+                    rec.get("email_official")
+                    or rec.get("email_personal")
+                    or get_employee_email(str(rec.get("emp_id", "")), self.policy)
+                    or ""
+                ).strip()
+
+            def _mgr_email(mgr_name: str) -> str:
+                k = mgr_name.strip().lower()
+                if not k:
+                    return ""
+                if k in name_to_email:
+                    return name_to_email[k]
+                for nm_k, em_v in name_to_email.items():
+                    if k in nm_k or nm_k in k:
+                        return em_v
+                return ""
+
+            td = tk.Toplevel(dlg)
+            td.title("Send Individual / Reporting-Manager Mails")
+            self._setup_modal_dialog(td, width=820, height=500, allow_minmax=True)
+            tfrm = ttk.Frame(td, style="Card.TFrame", padding=12)
+            tfrm.pack(fill="both", expand=True)
+
+            top_opt = ttk.Frame(tfrm, style="Card.TFrame")
+            top_opt.pack(fill="x", pady=(0, 8))
+            v_grp = tk.StringVar(value="manager")
+            v_tcc = tk.StringVar(value=v_cc.get().strip())
+            ttk.Label(top_opt, text="Send Mode:", style="Card.TLabel").pack(side="left")
+            ttk.Radiobutton(top_opt, text="Group by Reporting Manager", variable=v_grp, value="manager").pack(side="left", padx=(6, 10))
+            ttk.Radiobutton(top_opt, text="Individual Email per Employee", variable=v_grp, value="individual").pack(side="left", padx=(0, 12))
+            ttk.Label(top_opt, text="CC:", style="Card.TLabel").pack(side="left")
+            ttk.Entry(top_opt, textvariable=v_tcc, width=28).pack(side="left", fill="x", expand=True, padx=(4, 0))
+
+            ttk.Label(
+                tfrm,
+                text="Double-click any row to edit To E-mail(s). Separate multiple mail IDs with ; or ,",
+                style="Muted.TLabel",
+            ).pack(anchor="w", pady=(0, 4))
+
+            t_cols = ("target", "emps", "to_emails")
+            ttree = ttk.Treeview(tfrm, columns=t_cols, show="headings", style="Modern.Treeview", selectmode="browse")
+            for c, h, w in (("target", "Recipient / Manager", 190), ("emps", "Employees Included", 290), ("to_emails", "To E-mail(s)", 290)):
+                ttree.heading(c, text=h)
+                ttree.column(c, width=w, minwidth=w, anchor="w")
+            ttree.pack(fill="both", expand=True)
+
+            batches: list[dict[str, object]] = []
+
+            def _rebuild_batches(*_a) -> None:
+                batches.clear()
+                for iid in ttree.get_children():
+                    ttree.delete(iid)
+                if v_grp.get() == "manager":
+                    by_mgr: dict[str, list[dict]] = {}
+                    for r in rows_sel:
+                        m = str(r.get("reporting_manager") or "Unassigned Manager").strip() or "Unassigned Manager"
+                        by_mgr.setdefault(m, []).append(r)
+                    for mgr_nm, grp in by_mgr.items():
+                        m_em = _mgr_email(mgr_nm)
+                        if not m_em:
+                            emp_ems = [e for e in (_emp_email(x) for x in grp) if e]
+                            m_em = "; ".join(dict.fromkeys(emp_ems))
+                        emp_lbl = ", ".join(f"{x.get('emp_name_aadhar')} ({x.get('raw_emp_id') or x.get('emp_id')})" for x in grp)
+                        batches.append({"label": mgr_nm, "rows": grp, "to": m_em, "emp_lbl": emp_lbl})
+                else:
+                    for r in rows_sel:
+                        nm_e = str(r.get("emp_name_aadhar") or r.get("emp_id"))
+                        em_e = _emp_email(r)
+                        batches.append({"label": nm_e, "rows": [r], "to": em_e, "emp_lbl": f"{nm_e} ({r.get('raw_emp_id') or r.get('emp_id')})"})
+                for idx_b, b in enumerate(batches):
+                    ttree.insert("", "end", iid=f"b_{idx_b}", values=(b["label"], b["emp_lbl"], b["to"]))
+
+            def _edit_batch_email(_e=None) -> None:
+                sel_b = ttree.selection()
+                if not sel_b:
+                    return
+                idx_b = int(sel_b[0].split("_")[1])
+                b = batches[idx_b]
+                new_val = simpledialog.askstring(
+                    "Edit To E-mail(s)",
+                    f"Recipient: {b['label']}\nEnter one or more E-mail IDs (separate with ; or ,):",
+                    initialvalue=str(b["to"]),
+                    parent=td,
+                )
+                if new_val is not None:
+                    b["to"] = new_val.strip()
+                    ttree.item(sel_b[0], values=(b["label"], b["emp_lbl"], b["to"]))
+
+            ttree.bind("<Double-1>", _edit_batch_email)
+            v_grp.trace_add("write", _rebuild_batches)
+            _rebuild_batches()
+
+            def _send_targeted_now() -> None:
+                missing = [str(b["label"]) for b in batches if not str(b["to"]).strip()]
+                if missing:
+                    messagebox.showwarning(
+                        "Missing E-mail(s)",
+                        "Double-click to enter To E-mail(s) for:\n• " + "\n• ".join(missing[:8]),
+                        parent=td,
+                    )
+                    return
+                if not messagebox.askyesno("Confirm Send", f"Send {len(batches)} email(s) via {v_mode.get().upper()}?", parent=td):
+                    return
+                sent_n = 0
+                errs: list[str] = []
+                cc_val = v_tcc.get().strip()
+                for b in batches:
+                    b_rows = list(b["rows"])  # type: ignore[arg-type]
+                    if kind == "review_due":
+                        subj, plain, html = build_review_due_email(b_rows, today)
+                        fname = f"Reviews_Due_{today_iso}.xlsx"
+                    else:
+                        subj, plain, html = build_confirmation_list_email(b_rows, today)
+                        fname = f"Due_Confirmations_{ym_str}.xlsx"
+                    subj = f"[{b['label']}] {subj}"
+                    try:
+                        send_hr_digest_email(
+                            to_emails=str(b["to"]), cc_emails=cc_val, subject=subj, plain_body=plain, html_body=html,
+                            rows_for_excel=b_rows, excel_filename=fname, mode=v_mode.get(),
+                            smtp_cfg=self.policy.mail_settings, action_key="", mail_kind=kind, actioned_by=uname,
+                        )
+                        sent_n += 1
+                    except Exception as exc:
+                        errs.append(f"{b['label']}: {exc}")
+                self._audit("SENT", "HR Targeted Mail", kind, f"batches={sent_n}/{len(batches)}")
+                if errs:
+                    messagebox.showwarning("Partial Send", f"Sent {sent_n}/{len(batches)}.\n\nErrors:\n" + "\n".join(errs[:5]), parent=td)
+                else:
+                    messagebox.showinfo("Sent", f"Successfully sent {sent_n} email(s)!", parent=td)
+                    td.destroy()
+
+            bf_t = ttk.Frame(tfrm, style="Card.TFrame")
+            bf_t.pack(fill="x", pady=(8, 0))
+            ttk.Button(bf_t, text="Edit Selected E-mail(s)", style="Secondary.TButton", command=_edit_batch_email).pack(side="left")
+            ttk.Button(bf_t, text="Cancel", style="Secondary.TButton", command=td.destroy).pack(side="right", padx=(6, 0))
+            ttk.Button(bf_t, text="Send Mails Now", style="Primary.TButton", command=_send_targeted_now).pack(side="right")
 
         def _hold_mail(kind: str, days: int) -> None:
             until_s = (today + dt_mod.timedelta(days=days)).isoformat()
@@ -9151,7 +9507,7 @@ class AttendanceApp(tk.Tk):
 
         def _export_due_excel(kind: str) -> None:
             is_rev = kind == "review_due"
-            rows_d = state_holder["reviews"] if is_rev else state_holder["confirmations"]
+            rows_d = _get_due_target_rows(kind)
             if not rows_d:
                 messagebox.showinfo(
                     "Nothing to Export",
@@ -9186,12 +9542,14 @@ class AttendanceApp(tk.Tk):
         ttk.Button(rev_btn_f, text="Preview Mail", style="Secondary.TButton", command=lambda: _preview_mail("review_due")).pack(side="left", padx=(0, 6))
         ttk.Button(rev_btn_f, text="Hold 1 Day", style="Secondary.TButton", command=lambda: _hold_mail("review_due", 1)).pack(side="left", padx=(0, 6))
         ttk.Button(rev_btn_f, text="Send 3M/6M Review Mail", style="Primary.TButton", command=lambda: _send_mail("review_due")).pack(side="right")
+        ttk.Button(rev_btn_f, text="Send Individual / Mgr Mails...", style="Secondary.TButton", command=lambda: _open_hr_targeted_mail_dialog("review_due")).pack(side="right", padx=(0, 6))
 
         ttk.Button(conf_btn_f, text="Attach Confirmation Form...", style="Secondary.TButton", command=_attach_from_conf_sel).pack(side="left", padx=(0, 6))
         ttk.Button(conf_btn_f, text="Export Excel...", style="Secondary.TButton", command=lambda: _export_due_excel("confirmation_monthly")).pack(side="left", padx=(0, 6))
         ttk.Button(conf_btn_f, text="Preview Mail", style="Secondary.TButton", command=lambda: _preview_mail("confirmation_monthly")).pack(side="left", padx=(0, 6))
         ttk.Button(conf_btn_f, text="Hold 7 Days", style="Secondary.TButton", command=lambda: _hold_mail("confirmation_monthly", 7)).pack(side="left", padx=(0, 6))
         ttk.Button(conf_btn_f, text="Publish Confirmation List via Mail", style="Primary.TButton", command=lambda: _send_mail("confirmation_monthly")).pack(side="right")
+        ttk.Button(conf_btn_f, text="Send Individual / Mgr Mails...", style="Secondary.TButton", command=lambda: _open_hr_targeted_mail_dialog("confirmation_monthly")).pack(side="right", padx=(0, 6))
 
         ttk.Button(frm_btn_f, text="+ Attach Form...", style="Primary.TButton", command=lambda: _attach_form_dialog()).pack(side="left", padx=(0, 6))
         ttk.Button(frm_btn_f, text="Download / Open Selected...", style="Secondary.TButton", command=_open_selected_form).pack(side="left", padx=(0, 6))
