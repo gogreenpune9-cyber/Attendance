@@ -13,6 +13,7 @@ import shutil
 import sqlite3
 import sys
 import threading
+import time
 import zipfile
 from pathlib import Path
 
@@ -4629,8 +4630,10 @@ def sync_db_safe(
     source_db: Path | None = None,
     mirror_dir: Path | str | None = None,
     archive_conflicts: bool = True,
+    wait_seconds: float = 30.0,
 ) -> dict:
-    """Ensure cloud DB uses DELETE journal mode, archive conflict copies, check integrity, and safely backup to mirror DB."""
+    """Ensure cloud DB uses DELETE journal mode, archive conflict copies, check integrity, and safely backup to mirror DB.
+    If DB or sync lock is currently in use, waits up to wait_seconds for it to finish."""
     src = Path(source_db) if source_db else db_path()
     result: dict = {
         "ok": False,
@@ -4648,15 +4651,24 @@ def sync_db_safe(
         return result
 
     lock_file = src.parent / f"{src.stem}.synclock"
-    try:
-        if lock_file.exists():
-            age = dt_mod.datetime.now().timestamp() - lock_file.stat().st_mtime
-            if age < 120:
-                result["error"] = "Another DB sync is currently in progress."
-                return result
-        lock_file.write_text(f"{os.getpid()}|{dt_mod.datetime.now().isoformat()}", encoding="utf-8")
-    except Exception:
-        pass
+    deadline = time.monotonic() + max(0.0, float(wait_seconds))
+    while True:
+        try:
+            if lock_file.exists():
+                age = dt_mod.datetime.now().timestamp() - lock_file.stat().st_mtime
+                if age < 120:
+                    if time.monotonic() < deadline:
+                        time.sleep(0.5)
+                        continue
+                    result["error"] = "Another DB sync is currently in progress (timed out waiting)."
+                    return result
+            lock_file.write_text(f"{os.getpid()}|{dt_mod.datetime.now().isoformat()}", encoding="utf-8")
+            break
+        except Exception:
+            if time.monotonic() < deadline:
+                time.sleep(0.5)
+                continue
+            break
 
     try:
         conn = _open_tuned_conn(src)

@@ -284,8 +284,11 @@ class AttendanceApp(tk.Tk):
                 return
             self.deiconify()
         self._build_ui()
+        self._is_busy = False
+        self._dismissed_update_sig: tuple[str, str] | None = None
         self.protocol("WM_DELETE_WINDOW", self._on_app_close)
         self.after(2500, self._startup_archive_db_conflicts)
+        self.after(180000, self._periodic_update_sync_poll)
 
     def _cur_theme(self) -> dict[str, str]:
         return THEMES.get(self.theme_mode, THEMES["light"])
@@ -1106,6 +1109,7 @@ class AttendanceApp(tk.Tk):
         return f"Master: {total_mst}  |  Left: {total_left}"
 
     def _set_busy(self, busy: bool, status: str) -> None:
+        self._is_busy = bool(busy)
         def _apply() -> None:
             self.status_var.set(status)
             if busy:
@@ -7777,7 +7781,7 @@ class AttendanceApp(tk.Tk):
 
         def _run_sync() -> None:
             set_mirror_db_setting(mirror_var.get().strip())
-            res = sync_db_safe(source_db=src, mirror_dir=mirror_var.get().strip(), archive_conflicts=True)
+            res = sync_db_safe(source_db=src, mirror_dir=mirror_var.get().strip(), archive_conflicts=True, wait_seconds=30.0)
             _refresh_status()
             if res.get("ok"):
                 moved_n = len(res.get("conflicts_archived") or [])
@@ -7789,6 +7793,7 @@ class AttendanceApp(tk.Tk):
                     f"Conflict Copies Archived: {moved_n}{m_msg}",
                     parent=dlg,
                 )
+                self.after(200, lambda: self._check_for_updates(silent_if_latest=True))
             else:
                 messagebox.showerror("DB Sync Failed", res.get("error") or "Unknown error", parent=dlg)
 
@@ -7846,26 +7851,61 @@ class AttendanceApp(tk.Tk):
             if not ep or not os.path.exists(ep):
                 messagebox.showwarning("Missing File", "Select a valid .exe file first.", parent=dlg)
                 return
-            try:
-                pub_by = str(self.current_user["username"]) if self.current_user else os.environ.get("USERNAME", "Admin")
-                res = publish_app_release_to_db(ver_var.get(), Path(ep), notes_var.get(), published_by=pub_by)
-                self._audit("PUBLISHED_UPDATE", "App Release", f"v{res['version']}", f"{res['exe_name']} ({res['file_size']} bytes)")
-                messagebox.showinfo(
-                    "Update Pushed to DB",
-                    f"Published v{res['version']} to database!\nSize: {int(res['file_size']):,} bytes\nUsers will now auto-update from DB.",
-                    parent=dlg,
-                )
-                dlg.destroy()
-            except Exception as exc:
-                messagebox.showerror("Push Error", str(exc), parent=dlg)
+            push_btn.configure(state="disabled")
+            self._set_busy(True, "Waiting for DB sync & pushing update...")
+
+            def _push_worker() -> None:
+                try:
+                    # Wait for any active DB sync before & after publishing so DB stays cleanly synced
+                    sync_db_safe(archive_conflicts=True, wait_seconds=30.0)
+                    pub_by = str(self.current_user["username"]) if self.current_user else os.environ.get("USERNAME", "Admin")
+                    res = publish_app_release_to_db(ver_var.get(), Path(ep), notes_var.get(), published_by=pub_by)
+                    sync_res = sync_db_safe(archive_conflicts=True, wait_seconds=30.0)
+                    self._audit("PUBLISHED_UPDATE", "App Release", f"v{res['version']}", f"{res['exe_name']} ({res['file_size']} bytes)")
+
+                    def _ok_ui() -> None:
+                        messagebox.showinfo(
+                            "Update Pushed to DB",
+                            f"Published v{res['version']} to database & synced!\n"
+                            f"Size: {int(res['file_size']):,} bytes\n"
+                            f"DB Integrity: {sync_res.get('integrity', 'ok')}\n"
+                            "Users will automatically detect and install this update once synced.",
+                            parent=dlg,
+                        )
+                        dlg.destroy()
+
+                    self.after(0, _ok_ui)
+                except Exception as exc:
+                    self.after(0, lambda m=str(exc): (push_btn.configure(state="normal"), messagebox.showerror("Push Error", m, parent=dlg)))
+                finally:
+                    self._set_busy(False, "Ready")
+
+            threading.Thread(target=_push_worker, daemon=True).start()
 
         btns = ttk.Frame(frm, style="Card.TFrame")
         btns.grid(row=5, column=0, columnspan=3, sticky="ew")
         ttk.Button(btns, text="Close", style="Secondary.TButton", command=dlg.destroy).pack(side="left")
-        ttk.Button(btns, text="Push Update to Database", style="Primary.TButton", command=_push).pack(side="right")
+        push_btn = ttk.Button(btns, text="Push Update to Database", style="Primary.TButton", command=_push)
+        push_btn.pack(side="right")
 
-    def _apply_db_update(self, meta: dict[str, object]) -> None:
+    def _periodic_update_sync_poll(self) -> None:
+        """Periodically check if a synced DB update arrived so open clients auto-detect it after DB sync finishes."""
+        try:
+            if not getattr(self, "_is_busy", False):
+                self._check_for_updates(silent_if_latest=True)
+        except Exception:
+            pass
+        self.after(180000, self._periodic_update_sync_poll)
+
+    def _apply_db_update(self, meta: dict[str, object], from_auto: bool = False) -> None:
+        if getattr(self, "_is_busy", False):
+            # Wait until active operation finishes before prompting/restarting for update
+            self.after(3000, lambda m=meta, fa=from_auto: self._apply_db_update(m, from_auto=fa))
+            return
         nv = str(meta["version"])
+        sig = (nv, str(meta.get("sha256") or ""))
+        if from_auto and self._dismissed_update_sig == sig:
+            return
         notes = str(meta.get("release_notes") or "").strip()
         prompt = (
             f"A new version v{nv} is available in the database!\n"
@@ -7874,6 +7914,7 @@ class AttendanceApp(tk.Tk):
             + "\n\nInstall update from database and restart now?"
         )
         if not messagebox.askyesno("Update Available", prompt):
+            self._dismissed_update_sig = sig
             return
         try:
             if getattr(sys, "frozen", False):
@@ -7958,7 +7999,7 @@ class AttendanceApp(tk.Tk):
                         cur_sha = _hl.sha256(Path(sys.executable).read_bytes()).hexdigest()
                         same_ver_new_hash = (cur_sha != str(meta["sha256"]))
                     if ver_newer or same_ver_new_hash:
-                        self.after(0, lambda m=meta: self._apply_db_update(m))
+                        self.after(0, lambda m=meta, s=silent_if_latest: self._apply_db_update(m, from_auto=s))
                         return
             except Exception:
                 pass
