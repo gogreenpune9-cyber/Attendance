@@ -3603,6 +3603,37 @@ def _build_proof_excel(rec: dict[str, object], out_path: str) -> str:
     return out_path
 
 
+def _open_outlook_app():
+    """Connect to desktop Outlook (Office 2016 / Outlook 365 Classic) via COM and initialize MAPI."""
+    try:
+        import win32com.client  # type: ignore
+    except ImportError as exc:
+        raise RuntimeError("Outlook sending requires pywin32.") from exc
+
+    outlook = None
+    try:
+        outlook = win32com.client.GetActiveObject("Outlook.Application")
+    except Exception:
+        outlook = None
+    if outlook is None:
+        try:
+            outlook = win32com.client.Dispatch("Outlook.Application")
+        except Exception as exc:
+            try:
+                outlook = win32com.client.DispatchEx("Outlook.Application")
+            except Exception:
+                raise RuntimeError(
+                    "Could not connect to Desktop Outlook (Office 2016 / Outlook 365). "
+                    "Make sure Classic Desktop Outlook is installed and signed in."
+                ) from exc
+    try:
+        ns = outlook.GetNamespace("MAPI")
+        ns.Logon("", "", False, False)
+    except Exception:
+        pass
+    return outlook
+
+
 def send_attendance_emails(
     recipients: list[dict[str, object]],
     month_label: str,
@@ -3658,13 +3689,12 @@ def send_attendance_emails(
         if mode_norm == "outlook":
             try:
                 import pythoncom
-                import win32com.client
             except ImportError as exc:
                 raise RuntimeError("Outlook sending requires pywin32.") from exc
 
             pythoncom.CoInitialize()
             try:
-                outlook = win32com.client.Dispatch("Outlook.Application")
+                outlook = _open_outlook_app()
                 for rec in recipients:
                     to_addr = str(rec.get("email", "")).strip()
                     if not to_addr:
@@ -3680,7 +3710,7 @@ def send_attendance_emails(
                         mail.Body = body
                         att_path = _make_attachment(rec)
                         if att_path:
-                            mail.Attachments.Add(att_path)
+                            mail.Attachments.Add(os.path.abspath(att_path))
                         mail.Send()
                         sent += 1
                         log(f"Outlook sent -> {to_addr} ({rec.get('name')})")
@@ -5959,12 +5989,11 @@ def send_hr_digest_email(
         if mode_norm == "outlook":
             try:
                 import pythoncom
-                import win32com.client as win32
             except ImportError as exc:
                 raise RuntimeError("pywin32 is required for Outlook sending. Use SMTP mode or install pywin32.") from exc
             pythoncom.CoInitialize()
             try:
-                outlook = win32.Dispatch("Outlook.Application")
+                outlook = _open_outlook_app()
                 mail = outlook.CreateItem(0)
                 mail.To = "; ".join(to_list)
                 if cc_list:
@@ -5972,7 +6001,7 @@ def send_hr_digest_email(
                 mail.Subject = subject
                 mail.HTMLBody = html_body
                 if att_path:
-                    mail.Attachments.Add(att_path)
+                    mail.Attachments.Add(os.path.abspath(att_path))
                 mail.Send()
             finally:
                 pythoncom.CoUninitialize()

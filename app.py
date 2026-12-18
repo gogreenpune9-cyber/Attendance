@@ -155,6 +155,7 @@ from attendance_engine import (
     scan_form_j_unassigned,
     scan_pending_comp_off_targets,
     send_attendance_emails,
+    send_hr_digest_email,
     sync_master_to_db,
     update_employee_details,
     update_finalised_attendance,
