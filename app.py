@@ -6480,8 +6480,10 @@ class AttendanceApp(tk.Tk):
         tree_frm.rowconfigure(0, weight=1)
         tree_frm.columnconfigure(0, weight=1)
 
+        day_cols = tuple(f"d{d}" for d in range(1, 32))
         cols = (
             "emp_id", "name", "company", "department", "type",
+            *day_cols,
             "P", "A", "L", "WO", "PH", "CO", "LM", "EG", "HD", "WFH", "OT", "payable",
         )
         self.final_tree = ttk.Treeview(tree_frm, columns=cols, show="headings", selectmode="browse")
@@ -6491,6 +6493,7 @@ class AttendanceApp(tk.Tk):
             ("company", "Company", 75, "center"),
             ("department", "Department", 120, "w"),
             ("type", "Type", 90, "center"),
+            *[(f"d{d}", str(d), 36, "center") for d in range(1, 32)],
             ("P", "P", 48, "center"),
             ("A", "A", 48, "center"),
             ("L", "L", 48, "center"),
@@ -6512,6 +6515,7 @@ class AttendanceApp(tk.Tk):
         hsb = ttk.Scrollbar(tree_frm, orient="horizontal", command=self.final_tree.xview)
         self.final_tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
         self.final_tree.grid(row=0, column=0, sticky="nsew")
+        self.final_tree.bind("<Double-1>", lambda _e: self._open_final_emp_detail_dialog())
         vsb.grid(row=0, column=1, sticky="ns")
         hsb.grid(row=1, column=0, sticky="ew")
 
@@ -6572,21 +6576,26 @@ class AttendanceApp(tk.Tk):
             self._final_cache_rows = query_final_attendance_summary(year, month, company=comp)
             self._final_cache_key = cache_key
 
+        days_in_mo = calendar.monthrange(year, month)[1]
         for item in self.final_tree.get_children():
             self.final_tree.delete(item)
 
         rows = self._final_cache_rows
+        q_terms = q.split()
         shown = 0
         for r in rows:
             hay = f"{r.get('emp_id', '')} {r.get('name', '')} {r.get('department', '')} {r.get('company', '')}".lower()
-            if q and q not in hay:
+            if q_terms and not all(t in hay for t in q_terms):
                 continue
+            d_map = r.get("days") or {}
+            day_vals = tuple(d_map.get(d, "") if d <= days_in_mo else "" for d in range(1, 32))
             self.final_tree.insert("", "end", values=(
                 r.get("emp_id", ""),
                 r.get("name", ""),
                 r.get("company", ""),
                 r.get("department", ""),
                 r.get("type", ""),
+                *day_vals,
                 r.get("P", 0),
                 r.get("A", 0),
                 r.get("L", 0),
@@ -6604,6 +6613,46 @@ class AttendanceApp(tk.Tk):
         if not use_cache:
             self._autofit_tree_columns(self.final_tree)
             self._log(f"Final Attendance refreshed for {month:02d}/{year} ({comp}): {shown} employees.")
+        for d in range(1, 32):
+            w_d = 38 if d <= days_in_mo else 0
+            self.final_tree.column(f"d{d}", width=w_d, minwidth=w_d)
+
+    def _open_final_emp_detail_dialog(self) -> None:
+        sel = self.final_tree.selection()
+        if not sel:
+            return
+        vals = self.final_tree.item(sel[0], "values")
+        if not vals:
+            return
+        eid = str(vals[0])
+        year, month = self._get_final_period()
+        days_in_mo = calendar.monthrange(year, month)[1]
+        rec = next((r for r in getattr(self, "_final_cache_rows", []) if str(r.get("emp_id", "")) == eid), None)
+        if not rec:
+            return
+        d_map = rec.get("days") or {}
+        dlg = tk.Toplevel(self)
+        dlg.title(f"Full Attendance — {eid} ({rec.get('name', '')}) — {month:02d}/{year}")
+        self._setup_modal_dialog(dlg, width=540, height=560, allow_minmax=True)
+        frm = ttk.Frame(dlg, style="Card.TFrame", padding=12)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(
+            frm,
+            text=f"{eid} - {rec.get('name', '')}  |  {rec.get('company', '')} / {rec.get('department', '')}  |  Payable: {rec.get('payable_days', 0.0)}",
+            style="Card.TLabel",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(anchor="w", pady=(0, 6))
+        tr = ttk.Treeview(frm, columns=("date", "day", "status"), show="headings", style="Modern.Treeview")
+        for c, h, w in (("date", "Date", 120), ("day", "Weekday", 110), ("status", "Status", 120)):
+            tr.heading(c, text=h)
+            tr.column(c, width=w, anchor="center")
+        sb = ttk.Scrollbar(frm, orient="vertical", command=tr.yview)
+        tr.configure(yscrollcommand=sb.set)
+        tr.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        for d in range(1, days_in_mo + 1):
+            dt_d = dt_mod.date(year, month, d)
+            tr.insert("", "end", values=(dt_d.strftime("%d-%b-%Y"), dt_d.strftime("%A"), d_map.get(d, "-")))
 
     def _upload_final_attendance(self) -> None:
         year, month = self._get_final_period()

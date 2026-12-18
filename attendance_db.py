@@ -3076,12 +3076,19 @@ def query_final_attendance_summary(
                     "type": resolved_type,
                     "scheme": resolved_scheme,
                     "updated_at": str(r["updated_at"]),
+                    "days": {},
                     **{c: 0 for c in codes},
                     "payable": 0.0,
                     "payable_days": 0.0,
                 },
             )
             st = str(r["status"] or "").strip().upper()
+            try:
+                day_num = int(r["day"])
+                if 1 <= day_num <= 31:
+                    entry["days"][day_num] = st
+            except Exception:
+                pass
             if st in codes:
                 entry[st] = int(entry[st]) + 1
             if st in ("P", "LM", "EG", "WFH", "CO", "WO", "PH", "PW", "HW"):
