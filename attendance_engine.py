@@ -5931,6 +5931,42 @@ def build_confirmation_list_email(
     return subject, "\n".join(lines), html
 
 
+def export_hr_due_list_excel(
+    rows_for_excel: list[dict],
+    out_path: str,
+    sheet_title: str = "Due List",
+) -> str:
+    """Export HR 3M/6M due reviews or due confirmations list to an Excel workbook."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = sheet_title[:31] or "Due List"
+    cols = [
+        ("Emp ID", "raw_emp_id"), ("Employee Name", "emp_name_aadhar"),
+        ("Company", "company"), ("Department", "department"),
+        ("Designation", "designation"), ("Reporting Manager", "reporting_manager"),
+        ("Location", "location"), ("DOJ", "doj"),
+        ("Review / Type", "review_type"), ("Due Date", "due_date"),
+        ("Confirmation Date", "confirmation_date"),
+        ("3M Conducted", "review_3m_conducted"), ("6M Conducted", "review_6m_conducted"),
+    ]
+    for ci, (hdr, _) in enumerate(cols, start=1):
+        c = ws.cell(row=1, column=ci, value=hdr)
+        c.font = Font(bold=True, color="FFFFFF")
+        c.fill = PatternFill("solid", fgColor="1E3A8A")
+    for ri, rec in enumerate(rows_for_excel, start=2):
+        for ci, (_, key) in enumerate(cols, start=1):
+            v = rec.get(key, "")
+            if key == "raw_emp_id" and not v:
+                v = rec.get("emp_id", "")
+            elif key in ("doj", "due_date", "confirmation_date"):
+                v = fmt_dmy(v)
+            ws.cell(row=ri, column=ci, value=v)
+    for ci in range(1, len(cols) + 1):
+        ws.column_dimensions[get_column_letter(ci)].width = 18
+    wb.save(out_path)
+    return out_path
+
+
 def send_hr_digest_email(
     to_emails: str,
     cc_emails: str,
@@ -5956,34 +5992,11 @@ def send_hr_digest_email(
     att_path = ""
     try:
         if rows_for_excel:
-            att_path = os.path.join(tmp_dir, excel_filename)
-            wb = openpyxl.Workbook()
-            ws = wb.active
-            ws.title = "Due List"
-            cols = [
-                ("Emp ID", "raw_emp_id"), ("Employee Name", "emp_name_aadhar"),
-                ("Company", "company"), ("Department", "department"),
-                ("Designation", "designation"), ("Reporting Manager", "reporting_manager"),
-                ("Location", "location"), ("DOJ", "doj"),
-                ("Review / Type", "review_type"), ("Due Date", "due_date"),
-                ("Confirmation Date", "confirmation_date"),
-                ("3M Conducted", "review_3m_conducted"), ("6M Conducted", "review_6m_conducted"),
-            ]
-            for ci, (hdr, _) in enumerate(cols, start=1):
-                c = ws.cell(row=1, column=ci, value=hdr)
-                c.font = Font(bold=True, color="FFFFFF")
-                c.fill = PatternFill("solid", fgColor="1E3A8A")
-            for ri, rec in enumerate(rows_for_excel, start=2):
-                for ci, (_, key) in enumerate(cols, start=1):
-                    v = rec.get(key, "")
-                    if key == "raw_emp_id" and not v:
-                        v = rec.get("emp_id", "")
-                    elif key in ("doj", "due_date", "confirmation_date"):
-                        v = fmt_dmy(v)
-                    ws.cell(row=ri, column=ci, value=v)
-            for ci in range(1, len(cols) + 1):
-                ws.column_dimensions[get_column_letter(ci)].width = 18
-            wb.save(att_path)
+            att_path = export_hr_due_list_excel(
+                rows_for_excel,
+                os.path.join(tmp_dir, excel_filename),
+                sheet_title="Due List",
+            )
 
         mode_norm = (mode or "outlook").strip().lower()
         if mode_norm == "outlook":
@@ -6056,10 +6069,11 @@ def send_hr_digest_email(
             month=now_dt.month,
             emp_id="INTERNAL_TEAM",
             emp_name=mail_kind or "HR Digest",
-            to_email=", ".join(to_list),
-            cc_email=", ".join(cc_list),
+            email=", ".join(to_list),
+            statuses=f"CC:{', '.join(cc_list)}" if cc_list else (mail_kind or "HR Digest"),
             subject=subject,
-            status="sent",
+            send_mode=mode_norm.upper(),
+            status="Sent",
             db_file=db_file,
         )
         if action_key:

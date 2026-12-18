@@ -117,6 +117,7 @@ from attendance_engine import (
     export_custom_employee_master_report,
     export_employee_statement,
     export_final_attendance_from_db,
+    export_hr_due_list_excel,
     export_hr_master_template,
     export_hr_master_workbook,
     export_master_and_left,
@@ -9148,13 +9149,46 @@ class AttendanceApp(tk.Tk):
             self._audit("DELETED", "HR Review Form", f"id={fid}", "Deleted review form")
             _reload_all()
 
+        def _export_due_excel(kind: str) -> None:
+            is_rev = kind == "review_due"
+            rows_d = state_holder["reviews"] if is_rev else state_holder["confirmations"]
+            if not rows_d:
+                messagebox.showinfo(
+                    "Nothing to Export",
+                    "No 3M/6M reviews due." if is_rev else "No confirmations due for current month.",
+                    parent=dlg,
+                )
+                return
+            default_fn = f"Reviews_Due_{today_iso}.xlsx" if is_rev else f"Due_Confirmations_{ym_str}.xlsx"
+            out_p = filedialog.asksaveasfilename(
+                parent=dlg,
+                title="Save Excel Report",
+                initialfile=default_fn,
+                defaultextension=".xlsx",
+                filetypes=[("Excel Workbook", "*.xlsx")],
+            )
+            if not out_p:
+                return
+            try:
+                export_hr_due_list_excel(
+                    rows_d,
+                    out_p,
+                    sheet_title="3M_6M_Reviews_Due" if is_rev else "Due_Confirmations",
+                )
+                if messagebox.askyesno("Exported", f"Saved {len(rows_d)} record(s) to:\n{out_p}\n\nOpen file now?", parent=dlg):
+                    self._open_path(out_p)
+            except Exception as exc:
+                messagebox.showerror("Export Error", self._friendly_error(exc), parent=dlg)
+
         ttk.Button(rev_btn_f, text="Mark Selected Conducted (Yes)", style="Secondary.TButton", command=_mark_rev_conducted).pack(side="left", padx=(0, 6))
         ttk.Button(rev_btn_f, text="Attach Review Form...", style="Secondary.TButton", command=_attach_from_rev_sel).pack(side="left", padx=(0, 6))
+        ttk.Button(rev_btn_f, text="Export Excel...", style="Secondary.TButton", command=lambda: _export_due_excel("review_due")).pack(side="left", padx=(0, 6))
         ttk.Button(rev_btn_f, text="Preview Mail", style="Secondary.TButton", command=lambda: _preview_mail("review_due")).pack(side="left", padx=(0, 6))
         ttk.Button(rev_btn_f, text="Hold 1 Day", style="Secondary.TButton", command=lambda: _hold_mail("review_due", 1)).pack(side="left", padx=(0, 6))
         ttk.Button(rev_btn_f, text="Send 3M/6M Review Mail", style="Primary.TButton", command=lambda: _send_mail("review_due")).pack(side="right")
 
         ttk.Button(conf_btn_f, text="Attach Confirmation Form...", style="Secondary.TButton", command=_attach_from_conf_sel).pack(side="left", padx=(0, 6))
+        ttk.Button(conf_btn_f, text="Export Excel...", style="Secondary.TButton", command=lambda: _export_due_excel("confirmation_monthly")).pack(side="left", padx=(0, 6))
         ttk.Button(conf_btn_f, text="Preview Mail", style="Secondary.TButton", command=lambda: _preview_mail("confirmation_monthly")).pack(side="left", padx=(0, 6))
         ttk.Button(conf_btn_f, text="Hold 7 Days", style="Secondary.TButton", command=lambda: _hold_mail("confirmation_monthly", 7)).pack(side="left", padx=(0, 6))
         ttk.Button(conf_btn_f, text="Publish Confirmation List via Mail", style="Primary.TButton", command=lambda: _send_mail("confirmation_monthly")).pack(side="right")
