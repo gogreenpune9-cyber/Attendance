@@ -462,7 +462,7 @@ class AttendanceApp(tk.Tk):
         shell.pack(fill="both", expand=True)
         self._themed_shells.append(shell)
 
-        sidebar = tk.Frame(shell, bg=BG_SIDEBAR, width=236)
+        sidebar = tk.Frame(shell, bg=BG_SIDEBAR, width=265)
         sidebar.pack(side="left", fill="y")
         sidebar.pack_propagate(False)
 
