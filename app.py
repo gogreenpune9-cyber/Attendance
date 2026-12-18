@@ -7,6 +7,8 @@ import ctypes
 import datetime as dt_mod
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -9553,64 +9555,67 @@ class AttendanceApp(tk.Tk):
                 return "; ".join(out_e)
 
             def _send_targeted_now() -> None:
-                sel_batches = [batches[i] for i in sorted(checked_batches) if 0 <= i < len(batches)]
-                if not sel_batches:
-                    messagebox.showwarning("No Rows Checked", "Check (☑) one or more rows to send mails.", parent=td)
-                    return
-                missing = [str(b["label"]) for b in sel_batches if not _merged_to_str(b)]
-                if missing:
-                    messagebox.showwarning(
-                        "Missing E-mail(s)",
-                        "Double-click to enter Reporting Mgr E-mail or To E-mail(s) for:\n• " + "\n• ".join(missing[:8]),
-                        parent=td,
-                    )
-                    return
-                if not messagebox.askyesno("Confirm Send", f"Send {len(sel_batches)} email(s) via {v_mode.get().upper()}?", parent=td):
-                    return
-                sent_n = 0
-                errs: list[str] = []
-                cc_val = v_tcc.get().strip()
-                pdf_tmp = tempfile.mkdtemp(prefix="hr_rev_pdf_")
                 try:
-                    for b in sel_batches:
-                        b_rows: list[dict] = list(b["rows"])  # type: ignore[arg-type]
-                        extra_atts: list[str] = [str(p) for p in (b.get("files") or []) if os.path.exists(str(p))]  # type: ignore[arg-type]
-                        extra_atts.extend(_collect_db_form_attachments(b_rows, pdf_tmp))
-                        if v_auto_pdf.get():
-                            for r_item in b_rows:
-                                safe_eid = re.sub(r"[^A-Za-z0-9_-]", "_", str(r_item.get("raw_emp_id") or r_item.get("emp_id") or "emp"))
-                                pdf_p = os.path.join(pdf_tmp, f"Review_Form_{safe_eid}.pdf")
-                                try:
-                                    generate_hr_review_form_pdf(r_item, pdf_p, kind=kind, today=today)
-                                    extra_atts.append(pdf_p)
-                                except Exception:
-                                    pass
-                        if kind == "review_due":
-                            subj, plain, html = build_review_due_email(b_rows, today)
-                            fname = f"Reviews_Due_{today_iso}.xlsx"
-                        else:
-                            subj, plain, html = build_confirmation_list_email(b_rows, today)
-                            fname = f"Due_Confirmations_{ym_str}.xlsx"
-                        subj = f"[{b['label']}] {subj}"
-                        to_final = _merged_to_str(b)
-                        try:
-                            send_hr_digest_email(
-                                to_emails=to_final, cc_emails=cc_val, subject=subj, plain_body=plain, html_body=html,
-                                rows_for_excel=b_rows, excel_filename=fname, extra_attachments=extra_atts,
-                                mode=v_mode.get(), smtp_cfg=self.policy.mail_settings, action_key="",
-                                mail_kind=kind, actioned_by=uname,
-                            )
-                            sent_n += 1
-                        except Exception as exc:
-                            errs.append(f"{b['label']}: {exc}")
-                finally:
-                    shutil.rmtree(pdf_tmp, ignore_errors=True)
-                self._audit("SENT", "HR Targeted Mail", kind, f"batches={sent_n}/{len(sel_batches)}")
-                if errs:
-                    messagebox.showwarning("Partial Send", f"Sent {sent_n}/{len(sel_batches)}.\n\nErrors:\n" + "\n".join(errs[:5]), parent=td)
-                else:
-                    messagebox.showinfo("Sent", f"Successfully sent {sent_n} email(s)!", parent=td)
-                    td.destroy()
+                    sel_batches = [batches[i] for i in sorted(checked_batches) if 0 <= i < len(batches)]
+                    if not sel_batches:
+                        messagebox.showwarning("No Rows Checked", "Check (☑) one or more rows to send mails.", parent=td)
+                        return
+                    missing = [str(b["label"]) for b in sel_batches if not _merged_to_str(b)]
+                    if missing:
+                        messagebox.showwarning(
+                            "Missing E-mail(s)",
+                            "Double-click to enter Reporting Mgr E-mail or To E-mail(s) for:\n• " + "\n• ".join(missing[:8]),
+                            parent=td,
+                        )
+                        return
+                    if not messagebox.askyesno("Confirm Send", f"Send {len(sel_batches)} email(s) via {v_mode.get().upper()}?", parent=td):
+                        return
+                    sent_n = 0
+                    errs: list[str] = []
+                    cc_val = v_tcc.get().strip()
+                    pdf_tmp = tempfile.mkdtemp(prefix="hr_rev_pdf_")
+                    try:
+                        for b in sel_batches:
+                            b_rows: list[dict] = list(b["rows"])  # type: ignore[arg-type]
+                            extra_atts: list[str] = [str(p) for p in (b.get("files") or []) if os.path.exists(str(p))]  # type: ignore[arg-type]
+                            extra_atts.extend(_collect_db_form_attachments(b_rows, pdf_tmp))
+                            if v_auto_pdf.get():
+                                for r_item in b_rows:
+                                    safe_eid = re.sub(r"[^A-Za-z0-9_-]", "_", str(r_item.get("raw_emp_id") or r_item.get("emp_id") or "emp"))
+                                    pdf_p = os.path.join(pdf_tmp, f"Review_Form_{safe_eid}.pdf")
+                                    try:
+                                        generate_hr_review_form_pdf(r_item, pdf_p, kind=kind, today=today)
+                                        extra_atts.append(pdf_p)
+                                    except Exception:
+                                        pass
+                            if kind == "review_due":
+                                subj, plain, html = build_review_due_email(b_rows, today)
+                                fname = f"Reviews_Due_{today_iso}.xlsx"
+                            else:
+                                subj, plain, html = build_confirmation_list_email(b_rows, today)
+                                fname = f"Due_Confirmations_{ym_str}.xlsx"
+                            subj = f"[{b['label']}] {subj}"
+                            to_final = _merged_to_str(b)
+                            try:
+                                send_hr_digest_email(
+                                    to_emails=to_final, cc_emails=cc_val, subject=subj, plain_body=plain, html_body=html,
+                                    rows_for_excel=b_rows, excel_filename=fname, extra_attachments=extra_atts,
+                                    mode=v_mode.get(), smtp_cfg=self.policy.mail_settings, action_key="",
+                                    mail_kind=kind, actioned_by=uname,
+                                )
+                                sent_n += 1
+                            except Exception as exc:
+                                errs.append(f"{b['label']}: {exc}")
+                    finally:
+                        shutil.rmtree(pdf_tmp, ignore_errors=True)
+                    self._audit("SENT", "HR Targeted Mail", kind, f"batches={sent_n}/{len(sel_batches)}")
+                    if errs:
+                        messagebox.showwarning("Partial Send", f"Sent {sent_n}/{len(sel_batches)}.\n\nErrors:\n" + "\n".join(errs[:5]), parent=td)
+                    else:
+                        messagebox.showinfo("Sent", f"Successfully sent {sent_n} email(s)!", parent=td)
+                        td.destroy()
+                except Exception as exc:
+                    messagebox.showerror("Mail Error", self._friendly_error(exc), parent=td)
 
             ttk.Button(bf_t, text="Edit E-mails...", style="Secondary.TButton", command=_edit_batch_email).pack(side="left", padx=(0, 6))
             ttk.Button(bf_t, text="Attach File(s)...", style="Secondary.TButton", command=_attach_files_to_batch).pack(side="left", padx=(0, 6))
