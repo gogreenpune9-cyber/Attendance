@@ -2156,7 +2156,8 @@ class AttendanceApp(tk.Tk):
         ttk.Button(db_btns, text="Set Shared DB Folder...", style="Secondary.TButton", command=self._set_shared_db_folder).pack(side="left", padx=(0, 6))
         ttk.Button(db_btns, text="Use Local DB", style="Secondary.TButton", command=self._reset_local_db_folder).pack(side="left", padx=(0, 6))
         ttk.Button(db_btns, text="Export DB Backup (.zip)", style="Secondary.TButton", command=self._export_db_zip).pack(side="left", padx=(0, 6))
-        ttk.Button(db_btns, text="Import DB Backup (.zip)", style="Secondary.TButton", command=self._import_db_zip).pack(side="left")
+        ttk.Button(db_btns, text="Import DB Backup (.zip)", style="Secondary.TButton", command=self._import_db_zip).pack(side="left", padx=(0, 6))
+        ttk.Button(db_btns, text="Sync DB...", style="Secondary.TButton", command=self._open_sync_db_dialog).pack(side="left")
 
         self._refresh_settings_lists()
 
@@ -4229,9 +4230,10 @@ class AttendanceApp(tk.Tk):
         ttk.Entry(flt2, textvariable=self.mail_day_to_var, width=4).pack(side="left", padx=2)
         ttk.Label(flt2, text="Reporting Mgr:", style="Card.TLabel").pack(side="left", padx=(8, 4))
         self.mail_mgr_flt = tk.StringVar(value="ALL")
-        self.mail_mgr_cb = ttk.Combobox(flt2, textvariable=self.mail_mgr_flt, values=["ALL"], state="readonly", width=18)
+        self.mail_mgr_cb = ttk.Combobox(flt2, textvariable=self.mail_mgr_flt, values=["ALL"], width=18)
         self.mail_mgr_cb.pack(side="left", padx=(0, 6))
         self.mail_mgr_cb.bind("<<ComboboxSelected>>", lambda _e: self._populate_mail_tree())
+        self._bind_combobox_partial_search(self.mail_mgr_cb, ["ALL"])
         ttk.Label(flt2, text="Search:", style="Card.TLabel").pack(side="left", padx=(4, 4))
         self.mail_search_var = tk.StringVar()
         ttk.Entry(flt2, textvariable=self.mail_search_var, width=20).pack(side="left", padx=(0, 6))
@@ -4442,7 +4444,8 @@ class AttendanceApp(tk.Tk):
                     values=(chk, row["emp_id"], row["name"], row["dept"], mgr or "-", scheme or "-", row["email"], row["summary"]),
                 )
         if hasattr(self, "mail_mgr_cb"):
-            self.mail_mgr_cb["values"] = ["ALL", *sorted(mgr_names, key=str.lower)]
+            mgr_vals = ["ALL", *sorted(mgr_names, key=str.lower)]
+            self._bind_combobox_partial_search(self.mail_mgr_cb, mgr_vals)
         self._autofit_tree_columns(self.mail_tree, max_col_width=420)
 
     def _scan_mail_register(self) -> None:
@@ -5423,6 +5426,7 @@ class AttendanceApp(tk.Tk):
         opts = get_hr_lookup_options(category, extra_defaults=extra_defaults)
         cb = ttk.Combobox(f, textvariable=var, values=opts, width=width)
         cb.pack(side="left", fill="x", expand=True)
+        self._bind_combobox_partial_search(cb, opts)
         if allow_add:
             def _add_new() -> None:
                 from tkinter import simpledialog
@@ -5438,7 +5442,7 @@ class AttendanceApp(tk.Tk):
                 uname = str((self.current_user or {}).get("username", "") or "")
                 add_hr_lookup_value(category, nv, created_by=uname)
                 new_opts = get_hr_lookup_options(category, extra_defaults=extra_defaults)
-                cb["values"] = new_opts
+                self._bind_combobox_partial_search(cb, new_opts)
                 var.set(nv)
                 if category == "scheme" and hasattr(self, "_mst_scheme_cb"):
                     self._mst_scheme_cb["values"] = ["ALL"] + get_hr_lookup_options("scheme", ACTIVE_SCHEMES)
@@ -6109,19 +6113,27 @@ class AttendanceApp(tk.Tk):
 
     @staticmethod
     def _bind_combobox_partial_search(cb: ttk.Combobox, all_values: list[str]) -> None:
-        """Filter a ttk.Combobox's dropdown values live as the user types partial text."""
-        def on_key(event) -> None:
-            if event.keysym in ("Up", "Down", "Left", "Right", "Return", "Escape", "Tab", "Shift_L", "Shift_R", "Control_L", "Control_R"):
+        """Filter a ttk.Combobox's dropdown values live as the user types partial ID or name."""
+        cb._all_search_values = list(all_values)  # type: ignore[attr-defined]
+        cb.configure(values=cb._all_search_values)  # type: ignore[attr-defined]
+        if getattr(cb, "_partial_search_bound", False):
+            return
+        cb._partial_search_bound = True  # type: ignore[attr-defined]
+
+        def on_key(event=None) -> None:
+            if event is not None and event.keysym in ("Up", "Down", "Left", "Right", "Return", "Escape", "Tab", "Shift_L", "Shift_R", "Control_L", "Control_R"):
                 return
+            master_vals: list[str] = getattr(cb, "_all_search_values", [])
             typed = cb.get().strip().lower()
-            if not typed:
-                cb.configure(values=all_values)
+            if not typed or typed == "all":
+                cb.configure(values=master_vals)
                 return
             tokens = typed.split()
-            filtered = [v for v in all_values if all(t in v.lower() for t in tokens)]
-            cb.configure(values=filtered if filtered else all_values)
+            filtered = [v for v in master_vals if all(t in v.lower() for t in tokens)]
+            cb.configure(values=filtered if filtered else master_vals)
 
         cb.bind("<KeyRelease>", on_key)
+        cb.bind("<FocusIn>", lambda _e: on_key())
 
     # ------------------------------------------------------------------
     # v3.0 Features: Shared DB, Portal Sync, Month Lock, Statement, Mail Log, Update Check
@@ -8781,6 +8793,7 @@ class AttendanceApp(tk.Tk):
         ttk.Entry(mail_bar, textvariable=v_cc, width=30).grid(row=0, column=3, sticky="ew", padx=(0, 10))
         ttk.Radiobutton(mail_bar, text="Outlook", variable=v_mode, value="outlook").grid(row=0, column=4, padx=4)
         ttk.Radiobutton(mail_bar, text="SMTP", variable=v_mode, value="smtp").grid(row=0, column=5, padx=4)
+        ttk.Button(mail_bar, text="Sync DB...", style="Secondary.TButton", command=self._open_sync_db_dialog).grid(row=0, column=6, padx=(8, 0))
         mail_bar.columnconfigure(1, weight=1)
         mail_bar.columnconfigure(3, weight=1)
 
@@ -8802,8 +8815,9 @@ class AttendanceApp(tk.Tk):
         v_rev_q = tk.StringVar()
         v_rev_cnt = tk.StringVar(value="Checked: 0")
         ttk.Label(rev_flt, text="Reporting Mgr:", style="Card.TLabel").pack(side="left")
-        cb_rev_mgr = ttk.Combobox(rev_flt, textvariable=v_rev_mgr, values=["ALL"], state="readonly", width=22)
+        cb_rev_mgr = ttk.Combobox(rev_flt, textvariable=v_rev_mgr, values=["ALL"], width=22)
         cb_rev_mgr.pack(side="left", padx=(4, 8))
+        self._bind_combobox_partial_search(cb_rev_mgr, ["ALL"])
         ttk.Label(rev_flt, text="Search:", style="Card.TLabel").pack(side="left")
         ttk.Entry(rev_flt, textvariable=v_rev_q, width=22).pack(side="left", padx=(4, 8))
         ttk.Label(rev_flt, textvariable=v_rev_cnt, style="Muted.TLabel").pack(side="left", padx=(0, 8))
@@ -8845,8 +8859,9 @@ class AttendanceApp(tk.Tk):
         v_conf_q = tk.StringVar()
         v_conf_cnt = tk.StringVar(value="Checked: 0")
         ttk.Label(conf_flt, text="Reporting Mgr:", style="Card.TLabel").pack(side="left")
-        cb_conf_mgr = ttk.Combobox(conf_flt, textvariable=v_conf_mgr, values=["ALL"], state="readonly", width=22)
+        cb_conf_mgr = ttk.Combobox(conf_flt, textvariable=v_conf_mgr, values=["ALL"], width=22)
         cb_conf_mgr.pack(side="left", padx=(4, 8))
+        self._bind_combobox_partial_search(cb_conf_mgr, ["ALL"])
         ttk.Label(conf_flt, text="Search:", style="Card.TLabel").pack(side="left")
         ttk.Entry(conf_flt, textvariable=v_conf_q, width=22).pack(side="left", padx=(4, 8))
         ttk.Label(conf_flt, textvariable=v_conf_cnt, style="Muted.TLabel").pack(side="left", padx=(0, 8))
@@ -9000,7 +9015,7 @@ class AttendanceApp(tk.Tk):
             for iid in tree.get_children():
                 tree.delete(iid)
             mgrs = sorted({str(r.get("reporting_manager") or "").strip() for r in rows_all if str(r.get("reporting_manager") or "").strip()}, key=str.lower)
-            mgr_cb["values"] = ["ALL", *mgrs]
+            self._bind_combobox_partial_search(mgr_cb, ["ALL", *mgrs])
             m_flt = mgr_var.get().strip()
             terms = q_var.get().strip().lower().split()
             for idx, r in enumerate(rows_all):
@@ -9644,15 +9659,23 @@ class AttendanceApp(tk.Tk):
             self._setup_modal_dialog(ad, allow_minmax=True)
             af = ttk.Frame(ad, style="Card.TFrame", padding=14)
             af.pack(fill="both", expand=True)
-            v_eid = tk.StringVar(value=default_emp_id)
+            mst_att = merged_master(self.policy)
+            emp_att_choices = sorted(f"{rec[3]} - {rec[0] or rec[2]}" for rec in mst_att.values())
+            init_eid_disp = default_emp_id
+            if default_emp_id and norm_id(default_emp_id) in mst_att:
+                _r_m = mst_att[norm_id(default_emp_id)]
+                init_eid_disp = f"{_r_m[3]} - {_r_m[0] or _r_m[2]}"
+            v_eid = tk.StringVar(value=init_eid_disp)
             v_rt = tk.StringVar(value=default_type or "3-Month Review")
             v_rd = tk.StringVar(value=fmt_dmy(default_date or today_iso))
             v_fp = tk.StringVar()
             v_rm = tk.StringVar()
             v_mark_cond = tk.BooleanVar(value=default_type in ("3-Month Review", "6-Month Review"))
 
-            ttk.Label(af, text="Emp ID *:", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=4)
-            ttk.Entry(af, textvariable=v_eid, width=28).grid(row=0, column=1, sticky="ew", padx=6, pady=4)
+            ttk.Label(af, text="Employee (ID / Name) *:", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=4)
+            cb_att_emp = ttk.Combobox(af, textvariable=v_eid, values=emp_att_choices, width=32)
+            cb_att_emp.grid(row=0, column=1, sticky="ew", padx=6, pady=4)
+            self._bind_combobox_partial_search(cb_att_emp, emp_att_choices)
             ttk.Label(af, text="Review Type:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
             ttk.Combobox(af, textvariable=v_rt, values=["3-Month Review", "6-Month Review", "Confirmation", "Other"], state="readonly").grid(row=1, column=1, sticky="ew", padx=6, pady=4)
             ttk.Label(af, text="Review Date:", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=4)
@@ -9674,7 +9697,8 @@ class AttendanceApp(tk.Tk):
             af.columnconfigure(1, weight=1)
 
             def _save_form() -> None:
-                eid_s = norm_id(v_eid.get().strip()) or v_eid.get().strip()
+                raw_eid_in = v_eid.get().strip()
+                eid_s = norm_id(raw_eid_in.split(" - ", 1)[0].strip()) or raw_eid_in.split(" - ", 1)[0].strip()
                 fp_s = v_fp.get().strip()
                 if not eid_s or not fp_s:
                     messagebox.showwarning("Required", "Employee ID and Form File are required.", parent=ad)
