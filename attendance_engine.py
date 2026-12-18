@@ -5971,6 +5971,126 @@ def export_hr_due_list_excel(
     return out_path
 
 
+def _pdf_esc(text: object) -> str:
+    s = str(text or "").encode("latin-1", "replace").decode("latin-1")
+    return s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+
+def generate_hr_review_form_pdf(
+    rec: dict,
+    out_path: str,
+    kind: str = "review_due",
+    today: dt_mod.date | None = None,
+) -> str:
+    """Generate a pre-filled A4 Probation / Confirmation Review Form PDF (Name, DOJ, From-To, Reporting Manager)."""
+    ref = today or dt_mod.date.today()
+    emp_id = str(rec.get("raw_emp_id") or rec.get("emp_id") or "").strip()
+    emp_name = str(rec.get("emp_name_aadhar") or emp_id).strip()
+    company = str(rec.get("company") or "").strip()
+    dept = str(rec.get("department") or "").strip()
+    desig = str(rec.get("designation") or "").strip()
+    loc = str(rec.get("location") or "").strip()
+    mgr = str(rec.get("reporting_manager") or "").strip()
+    doj_iso = str(rec.get("doj") or "").strip()
+    doj_disp = fmt_dmy(doj_iso) if doj_iso else "-"
+
+    rtype = str(rec.get("review_type") or "").strip()
+    if not rtype:
+        rtype = "Confirmation Review" if kind == "confirmation_monthly" else "3/6-Month Review"
+
+    to_iso = ""
+    if "3" in rtype:
+        to_iso = str(rec.get("review_3m_date") or rec.get("due_date") or "").strip()
+    elif "6" in rtype:
+        to_iso = str(rec.get("review_6m_date") or rec.get("due_date") or rec.get("confirmation_date") or "").strip()
+    else:
+        to_iso = str(rec.get("confirmation_date") or rec.get("due_date") or rec.get("review_6m_date") or "").strip()
+    to_disp = fmt_dmy(to_iso) if to_iso else "-"
+
+    title_txt = (
+        "PROBATION CONFIRMATION ASSESSMENT FORM"
+        if kind == "confirmation_monthly"
+        else f"EMPLOYEE {rtype.upper()} FORM"
+    )
+
+    cmds: list[str] = []
+    # Header banner
+    cmds.append("0.12 0.23 0.54 rg 36 758 523 48 re f")
+    cmds.append("1 1 1 rg BT /F2 13 Tf 48 784 Td (" + _pdf_esc(title_txt) + ") Tj ET")
+    cmds.append("0.85 0.90 1 rg BT /F1 9 Tf 48 768 Td (" + _pdf_esc(f"Company: {company or 'N/A'}   |   Generated: {fmt_dmy(ref.isoformat())}") + ") Tj ET")
+
+    # Employee & Review Period Box
+    cmds.append("0.15 0.15 0.15 RG 0.8 w 36 620 523 126 re S")
+    cmds.append("0.94 0.96 0.99 rg 37 724 521 21 re f")
+    cmds.append("0.12 0.23 0.54 rg BT /F2 10 Tf 46 731 Td (EMPLOYEE & REVIEW PERIOD DETAILS) Tj ET")
+
+    info_rows = [
+        ("Employee Name:", f"{emp_name}  (Emp ID: {emp_id})", "Date of Joining (DOJ):", doj_disp),
+        ("Department:", dept or "-", "Designation:", desig or "-"),
+        ("Review Type:", rtype, "Location:", loc or "-"),
+        ("Review Period From:", doj_disp, "Review Period To (Completion):", to_disp),
+        ("Reporting Manager:", mgr or "-", "Confirmation Date:", fmt_dmy(str(rec.get("confirmation_date") or "")) or "-"),
+    ]
+    y = 706
+    for l1, v1, l2, v2 in info_rows:
+        cmds.append("0.35 0.35 0.35 rg BT /F2 9 Tf 46 " + str(y) + " Td (" + _pdf_esc(l1) + ") Tj ET")
+        cmds.append("0.05 0.05 0.05 rg BT /F1 9 Tf 150 " + str(y) + " Td (" + _pdf_esc(v1[:34]) + ") Tj ET")
+        cmds.append("0.35 0.35 0.35 rg BT /F2 9 Tf 315 " + str(y) + " Td (" + _pdf_esc(l2) + ") Tj ET")
+        cmds.append("0.05 0.05 0.05 rg BT /F1 9 Tf 455 " + str(y) + " Td (" + _pdf_esc(v2[:24]) + ") Tj ET")
+        y -= 18
+
+    # Evaluation Table
+    cmds.append("0.15 0.15 0.15 RG 0.8 w 36 330 523 276 re S")
+    cmds.append("0.94 0.96 0.99 rg 37 584 521 21 re f")
+    cmds.append("0.12 0.23 0.54 rg BT /F2 10 Tf 46 591 Td (PERFORMANCE EVALUATION (TO BE FILLED BY REPORTING MANAGER)) Tj ET")
+    criteria = [
+        "1. Job Knowledge & Technical / Functional Competence",
+        "2. Quality, Accuracy & Timeliness of Deliverables",
+        "3. Initiative, Ownership & Problem Solving",
+        "4. Communication, Collaboration & Team Conduct",
+        "5. Attendance, Punctuality & Discipline",
+        "6. Overall Performance Rating (Exceeds / Meets / Needs Improvement)",
+    ]
+    cy = 560
+    for crit in criteria:
+        cmds.append("0.10 0.10 0.10 rg BT /F1 9.5 Tf 46 " + str(cy) + " Td (" + _pdf_esc(crit) + ") Tj ET")
+        cmds.append("0.65 0.65 0.65 RG 0.5 w 390 " + str(cy - 4) + " 155 16 re S")
+        cmds.append("0.75 0.75 0.75 RG 0.4 w 46 " + str(cy - 10) + " m 545 " + str(cy - 10) + " l S")
+        cy -= 36
+
+    # Recommendation & Sign-off
+    cmds.append("0.15 0.15 0.15 RG 0.8 w 36 160 523 156 re S")
+    cmds.append("0.94 0.96 0.99 rg 37 294 521 21 re f")
+    cmds.append("0.12 0.23 0.54 rg BT /F2 10 Tf 46 301 Td (RECOMMENDATION & SIGN-OFF) Tj ET")
+    cmds.append("0.10 0.10 0.10 rg BT /F1 9.5 Tf 46 274 Td ([  ] Confirm Employment    [  ] Extend Probation by ___ Months    [  ] Other / PIP) Tj ET")
+    cmds.append("0.10 0.10 0.10 rg BT /F1 9 Tf 46 248 Td (Manager Remarks:) Tj ET")
+    cmds.append("0.70 0.70 0.70 RG 0.5 w 46 205 500 36 re S")
+    cmds.append("0.10 0.10 0.10 rg BT /F2 9 Tf 46 176 Td (" + _pdf_esc(f"Reporting Manager ({mgr or '________'}): ___________________   Date: __________") + ") Tj ET")
+    cmds.append("0.10 0.10 0.10 rg BT /F2 9 Tf 360 176 Td (HR Approval: _______________) Tj ET")
+
+    stream = "\n".join(cmds).encode("latin-1", "replace")
+    objs = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>\nendobj\n",
+        b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+        b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n",
+        f"6 0 obj\n<< /Length {len(stream)} >>\nstream\n".encode("ascii") + stream + b"\nendstream\nendobj\n",
+    ]
+    pdf = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for obj in objs:
+        offsets.append(len(pdf))
+        pdf.extend(obj)
+    xref_pos = len(pdf)
+    pdf.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets[1:]:
+        pdf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    pdf.extend(f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii"))
+    Path(out_path).write_bytes(bytes(pdf))
+    return out_path
+
+
 def send_hr_digest_email(
     to_emails: str,
     cc_emails: str,
@@ -5979,6 +6099,7 @@ def send_hr_digest_email(
     html_body: str,
     rows_for_excel: list[dict] | None = None,
     excel_filename: str = "HR_Due_List.xlsx",
+    extra_attachments: list[str] | None = None,
     mode: str = "outlook",
     smtp_cfg: dict[str, object] | None = None,
     action_key: str = "",
@@ -6002,6 +6123,13 @@ def send_hr_digest_email(
                 sheet_title="Due List",
             )
 
+        all_atts: list[str] = []
+        if att_path and os.path.exists(att_path):
+            all_atts.append(att_path)
+        for ea in (extra_attachments or []):
+            if ea and os.path.exists(str(ea)):
+                all_atts.append(str(ea))
+
         mode_norm = (mode or "outlook").strip().lower()
         if mode_norm == "outlook":
             try:
@@ -6017,8 +6145,8 @@ def send_hr_digest_email(
                     mail.CC = "; ".join(cc_list)
                 mail.Subject = subject
                 mail.HTMLBody = html_body
-                if att_path:
-                    mail.Attachments.Add(os.path.abspath(att_path))
+                for ap in all_atts:
+                    mail.Attachments.Add(os.path.abspath(ap))
                 mail.Send()
             finally:
                 pythoncom.CoUninitialize()
@@ -6040,13 +6168,15 @@ def send_hr_digest_email(
             msg["Subject"] = subject
             msg.set_content(plain_body)
             msg.add_alternative(html_body, subtype="html")
-            if att_path:
-                with open(att_path, "rb") as f:
+            for ap in all_atts:
+                ext_a = Path(ap).suffix.lower()
+                sub_a = "pdf" if ext_a == ".pdf" else ("vnd.openxmlformats-officedocument.spreadsheetml.sheet" if ext_a == ".xlsx" else "octet-stream")
+                with open(ap, "rb") as f:
                     msg.add_attachment(
                         f.read(),
                         maintype="application",
-                        subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        filename=os.path.basename(att_path),
+                        subtype=sub_a,
+                        filename=os.path.basename(ap),
                     )
             ctx_ssl = ssl.create_default_context()
             if port == 465 and not use_tls:

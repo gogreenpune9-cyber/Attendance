@@ -124,6 +124,7 @@ from attendance_engine import (
     fetch_efsr_from_portal,
     fmt_dmy,
     generate_attendance,
+    generate_hr_review_form_pdf,
     generate_payroll_summary,
     get_employee_email,
     get_status_colors,
@@ -9264,37 +9265,91 @@ class AttendanceApp(tk.Tk):
 
             td = tk.Toplevel(dlg)
             td.title("Send Individual / Reporting-Manager Mails")
-            self._setup_modal_dialog(td, width=820, height=500, allow_minmax=True)
+            self._setup_modal_dialog(td, width=1020, height=560, allow_minmax=True)
             tfrm = ttk.Frame(td, style="Card.TFrame", padding=12)
             tfrm.pack(fill="both", expand=True)
 
             top_opt = ttk.Frame(tfrm, style="Card.TFrame")
-            top_opt.pack(fill="x", pady=(0, 8))
+            top_opt.pack(fill="x", pady=(0, 6))
             v_grp = tk.StringVar(value="manager")
             v_tcc = tk.StringVar(value=v_cc.get().strip())
+            v_auto_pdf = tk.BooleanVar(value=True)
+            v_tcnt = tk.StringVar(value=f"Checked: {len(rows_sel)}")
             ttk.Label(top_opt, text="Send Mode:", style="Card.TLabel").pack(side="left")
             ttk.Radiobutton(top_opt, text="Group by Reporting Manager", variable=v_grp, value="manager").pack(side="left", padx=(6, 10))
             ttk.Radiobutton(top_opt, text="Individual Email per Employee", variable=v_grp, value="individual").pack(side="left", padx=(0, 12))
             ttk.Label(top_opt, text="CC:", style="Card.TLabel").pack(side="left")
-            ttk.Entry(top_opt, textvariable=v_tcc, width=28).pack(side="left", fill="x", expand=True, padx=(4, 0))
+            ttk.Entry(top_opt, textvariable=v_tcc, width=26).pack(side="left", fill="x", expand=True, padx=(4, 8))
+            ttk.Label(top_opt, textvariable=v_tcnt, style="Muted.TLabel").pack(side="right")
+
+            top_opt2 = ttk.Frame(tfrm, style="Card.TFrame")
+            top_opt2.pack(fill="x", pady=(0, 6))
+            ttk.Checkbutton(
+                top_opt2,
+                text="Auto-attach Review Form PDF (Name, DOJ, 3/6M From-To, Reporting Manager)",
+                variable=v_auto_pdf,
+                style="Card.TCheckbutton",
+            ).pack(side="left")
+            t_clr_btn = ttk.Button(top_opt2, text="Clear", style="Secondary.TButton")
+            t_clr_btn.pack(side="right")
+            t_all_btn = ttk.Button(top_opt2, text="Select All", style="Secondary.TButton")
+            t_all_btn.pack(side="right", padx=(0, 4))
 
             ttk.Label(
                 tfrm,
-                text="Double-click any row to edit To E-mail(s). Separate multiple mail IDs with ; or ,",
+                text="Click ☑ to select/deselect rows. Double-click any row to edit Reporting Manager E-mail & To E-mail(s) (separate multiple with ; or ,).",
                 style="Muted.TLabel",
             ).pack(anchor="w", pady=(0, 4))
 
-            t_cols = ("target", "emps", "to_emails")
-            ttree = ttk.Treeview(tfrm, columns=t_cols, show="headings", style="Modern.Treeview", selectmode="browse")
-            for c, h, w in (("target", "Recipient / Manager", 190), ("emps", "Employees Included", 290), ("to_emails", "To E-mail(s)", 290)):
-                ttree.heading(c, text=h)
-                ttree.column(c, width=w, minwidth=w, anchor="w")
-            ttree.pack(fill="both", expand=True)
+            bf_t = ttk.Frame(tfrm, style="Card.TFrame")
+            bf_t.pack(side="bottom", fill="x", pady=(8, 0))
 
+            t_tf = ttk.Frame(tfrm, style="Card.TFrame")
+            t_tf.pack(fill="both", expand=True)
+            t_tf.rowconfigure(0, weight=1)
+            t_tf.columnconfigure(0, weight=1)
+            t_cols = ("sel", "target", "mgr_name", "emps", "mgr_email", "to_emails", "atts")
+            ttree = ttk.Treeview(t_tf, columns=t_cols, show="headings", style="Modern.Treeview", selectmode="extended")
+            for c, h, w in (
+                ("sel", CHECK_ON, 34),
+                ("target", "Recipient / Employee", 165),
+                ("mgr_name", "Reporting Manager", 145),
+                ("emps", "Employees Included", 220),
+                ("mgr_email", "Reporting Mgr E-mail(s)", 180),
+                ("to_emails", "To E-mail(s)", 180),
+                ("atts", "Attachments", 140),
+            ):
+                ttree.heading(c, text=h)
+                ttree.column(c, width=w, minwidth=w, anchor="center" if c == "sel" else "w")
+            sb_ty = ttk.Scrollbar(t_tf, orient="vertical", command=ttree.yview)
+            sb_tx = ttk.Scrollbar(t_tf, orient="horizontal", command=ttree.xview)
+            ttree.configure(yscrollcommand=sb_ty.set, xscrollcommand=sb_tx.set)
+            ttree.grid(row=0, column=0, sticky="nsew")
+            sb_ty.grid(row=0, column=1, sticky="ns")
+            sb_tx.grid(row=1, column=0, sticky="ew")
+
+            saved_mgr_emails: dict[str, str] = dict(self.policy.mail_settings.get("mgr_emails") or {})
             batches: list[dict[str, object]] = []
+            checked_batches: set[int] = set()
+
+            def _att_label(b: dict[str, object]) -> str:
+                custom = [Path(str(p)).name for p in (b.get("files") or [])]  # type: ignore[arg-type]
+                parts = (["Review PDF"] if v_auto_pdf.get() else []) + custom
+                return ", ".join(parts) if parts else "-"
+
+            def _refresh_batch_row(idx_b: int) -> None:
+                b = batches[idx_b]
+                chk = CHECK_ON if idx_b in checked_batches else CHECK_OFF
+                ttree.item(
+                    f"b_{idx_b}",
+                    values=(chk, b["label"], b["mgr_name"], b["emp_lbl"], b["mgr_email"], b["to"], _att_label(b)),
+                )
+                v_tcnt.set(f"Checked: {len(checked_batches)} / {len(batches)}")
+                ttree.heading("sel", text=CHECK_ON if (batches and len(checked_batches) == len(batches)) else CHECK_OFF)
 
             def _rebuild_batches(*_a) -> None:
                 batches.clear()
+                checked_batches.clear()
                 for iid in ttree.get_children():
                     ttree.delete(iid)
                 if v_grp.get() == "manager":
@@ -9303,84 +9358,212 @@ class AttendanceApp(tk.Tk):
                         m = str(r.get("reporting_manager") or "Unassigned Manager").strip() or "Unassigned Manager"
                         by_mgr.setdefault(m, []).append(r)
                     for mgr_nm, grp in by_mgr.items():
-                        m_em = _mgr_email(mgr_nm)
-                        if not m_em:
-                            emp_ems = [e for e in (_emp_email(x) for x in grp) if e]
-                            m_em = "; ".join(dict.fromkeys(emp_ems))
+                        m_em = saved_mgr_emails.get(mgr_nm.lower(), "") or _mgr_email(mgr_nm)
+                        emp_ems = [e for e in (_emp_email(x) for x in grp) if e]
+                        to_em = "; ".join(dict.fromkeys(emp_ems))
                         emp_lbl = ", ".join(f"{x.get('emp_name_aadhar')} ({x.get('raw_emp_id') or x.get('emp_id')})" for x in grp)
-                        batches.append({"label": mgr_nm, "rows": grp, "to": m_em, "emp_lbl": emp_lbl})
+                        batches.append({
+                            "label": mgr_nm, "mgr_name": mgr_nm, "rows": grp,
+                            "mgr_email": m_em, "to": to_em, "emp_lbl": emp_lbl, "files": [],
+                        })
                 else:
                     for r in rows_sel:
                         nm_e = str(r.get("emp_name_aadhar") or r.get("emp_id"))
+                        mgr_nm = str(r.get("reporting_manager") or "Unassigned Manager").strip() or "Unassigned Manager"
+                        m_em = saved_mgr_emails.get(mgr_nm.lower(), "") or _mgr_email(mgr_nm)
                         em_e = _emp_email(r)
-                        batches.append({"label": nm_e, "rows": [r], "to": em_e, "emp_lbl": f"{nm_e} ({r.get('raw_emp_id') or r.get('emp_id')})"})
+                        batches.append({
+                            "label": nm_e, "mgr_name": mgr_nm, "rows": [r],
+                            "mgr_email": m_em, "to": em_e,
+                            "emp_lbl": f"{nm_e} ({r.get('raw_emp_id') or r.get('emp_id')})", "files": [],
+                        })
                 for idx_b, b in enumerate(batches):
-                    ttree.insert("", "end", iid=f"b_{idx_b}", values=(b["label"], b["emp_lbl"], b["to"]))
+                    checked_batches.add(idx_b)
+                    ttree.insert("", "end", iid=f"b_{idx_b}", values=(
+                        CHECK_ON, b["label"], b["mgr_name"], b["emp_lbl"], b["mgr_email"], b["to"], _att_label(b),
+                    ))
+                v_tcnt.set(f"Checked: {len(checked_batches)} / {len(batches)}")
+                ttree.heading("sel", text=CHECK_ON if batches else CHECK_OFF)
+
+            def _toggle_batch_click(event):
+                region = ttree.identify_region(event.x, event.y)
+                if ttree.identify_column(event.x) != "#1":
+                    return None
+                if region == "heading":
+                    all_on = bool(batches) and len(checked_batches) == len(batches)
+                    checked_batches.clear()
+                    if not all_on:
+                        checked_batches.update(range(len(batches)))
+                    for i_b in range(len(batches)):
+                        _refresh_batch_row(i_b)
+                    return "break"
+                if region == "cell":
+                    iid = ttree.identify_row(event.y)
+                    if not iid:
+                        return None
+                    idx_b = int(iid.split("_")[1])
+                    if idx_b in checked_batches:
+                        checked_batches.discard(idx_b)
+                    else:
+                        checked_batches.add(idx_b)
+                    _refresh_batch_row(idx_b)
+                    return "break"
+                return None
+
+            def _set_all_batches(check: bool) -> None:
+                checked_batches.clear()
+                if check:
+                    checked_batches.update(range(len(batches)))
+                for i_b in range(len(batches)):
+                    _refresh_batch_row(i_b)
 
             def _edit_batch_email(_e=None) -> None:
                 sel_b = ttree.selection()
                 if not sel_b:
+                    messagebox.showwarning("Select Row", "Select a row first.", parent=td)
                     return
                 idx_b = int(sel_b[0].split("_")[1])
                 b = batches[idx_b]
-                new_val = simpledialog.askstring(
-                    "Edit To E-mail(s)",
-                    f"Recipient: {b['label']}\nEnter one or more E-mail IDs (separate with ; or ,):",
-                    initialvalue=str(b["to"]),
-                    parent=td,
-                )
-                if new_val is not None:
-                    b["to"] = new_val.strip()
-                    ttree.item(sel_b[0], values=(b["label"], b["emp_lbl"], b["to"]))
+                ed = tk.Toplevel(td)
+                ed.title(f"Edit E-mails — {b['label']}")
+                self._setup_modal_dialog(ed, width=520, height=220)
+                ef = ttk.Frame(ed, style="Card.TFrame", padding=14)
+                ef.pack(fill="both", expand=True)
+                ef.columnconfigure(1, weight=1)
+                v_me = tk.StringVar(value=str(b["mgr_email"]))
+                v_te = tk.StringVar(value=str(b["to"]))
+                ttk.Label(ef, text=f"Recipient: {b['label']}   |   Manager: {b['mgr_name']}", style="Card.TLabel").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+                ttk.Label(ef, text="Reporting Mgr E-mail(s):", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
+                ttk.Entry(ef, textvariable=v_me).grid(row=1, column=1, sticky="ew", padx=6, pady=4)
+                ttk.Label(ef, text="To E-mail(s):", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=4)
+                ttk.Entry(ef, textvariable=v_te).grid(row=2, column=1, sticky="ew", padx=6, pady=4)
+                ttk.Label(ef, text="Separate multiple email IDs with ; or ,", style="Muted.TLabel").grid(row=3, column=0, columnspan=2, sticky="w", pady=(2, 8))
 
+                def _save_ed() -> None:
+                    b["mgr_email"] = v_me.get().strip()
+                    b["to"] = v_te.get().strip()
+                    mgr_k = str(b["mgr_name"]).strip().lower()
+                    if mgr_k and b["mgr_email"]:
+                        saved_mgr_emails[mgr_k] = str(b["mgr_email"])
+                        self.policy.mail_settings["mgr_emails"] = saved_mgr_emails
+                        save_config(self.policy)
+                    _refresh_batch_row(idx_b)
+                    ed.destroy()
+
+                eb = ttk.Frame(ef, style="Card.TFrame")
+                eb.grid(row=4, column=0, columnspan=2, sticky="e")
+                ttk.Button(eb, text="Cancel", style="Secondary.TButton", command=ed.destroy).pack(side="right", padx=(6, 0))
+                ttk.Button(eb, text="Save", style="Primary.TButton", command=_save_ed).pack(side="right")
+
+            def _attach_files_to_batch() -> None:
+                sel_b = ttree.selection()
+                if not sel_b:
+                    messagebox.showwarning("Select Row", "Select one or more rows to attach file(s).", parent=td)
+                    return
+                picked = filedialog.askopenfilenames(parent=td, title="Select Attachment(s) for Selected Record(s)")
+                if not picked:
+                    return
+                for iid in sel_b:
+                    idx_b = int(iid.split("_")[1])
+                    cur_f: list[str] = list(batches[idx_b].get("files") or [])  # type: ignore[arg-type]
+                    for fp in picked:
+                        if fp not in cur_f:
+                            cur_f.append(fp)
+                    batches[idx_b]["files"] = cur_f
+                    _refresh_batch_row(idx_b)
+
+            def _clear_batch_files() -> None:
+                sel_b = ttree.selection()
+                if not sel_b:
+                    return
+                for iid in sel_b:
+                    idx_b = int(iid.split("_")[1])
+                    batches[idx_b]["files"] = []
+                    _refresh_batch_row(idx_b)
+
+            ttree.bind("<Button-1>", _toggle_batch_click)
             ttree.bind("<Double-1>", _edit_batch_email)
+            t_all_btn.configure(command=lambda: _set_all_batches(True))
+            t_clr_btn.configure(command=lambda: _set_all_batches(False))
             v_grp.trace_add("write", _rebuild_batches)
+            v_auto_pdf.trace_add("write", lambda *_: [ _refresh_batch_row(i) for i in range(len(batches)) ])
             _rebuild_batches()
 
+            def _merged_to_str(b: dict[str, object]) -> str:
+                seen_e: set[str] = set()
+                out_e: list[str] = []
+                for raw_s in (str(b.get("mgr_email") or ""), str(b.get("to") or "")):
+                    for part in re.split(r"[;,]", raw_s):
+                        em = part.strip()
+                        if em and em.lower() not in seen_e:
+                            seen_e.add(em.lower())
+                            out_e.append(em)
+                return "; ".join(out_e)
+
             def _send_targeted_now() -> None:
-                missing = [str(b["label"]) for b in batches if not str(b["to"]).strip()]
+                sel_batches = [batches[i] for i in sorted(checked_batches) if 0 <= i < len(batches)]
+                if not sel_batches:
+                    messagebox.showwarning("No Rows Checked", "Check (☑) one or more rows to send mails.", parent=td)
+                    return
+                missing = [str(b["label"]) for b in sel_batches if not _merged_to_str(b)]
                 if missing:
                     messagebox.showwarning(
                         "Missing E-mail(s)",
-                        "Double-click to enter To E-mail(s) for:\n• " + "\n• ".join(missing[:8]),
+                        "Double-click to enter Reporting Mgr E-mail or To E-mail(s) for:\n• " + "\n• ".join(missing[:8]),
                         parent=td,
                     )
                     return
-                if not messagebox.askyesno("Confirm Send", f"Send {len(batches)} email(s) via {v_mode.get().upper()}?", parent=td):
+                if not messagebox.askyesno("Confirm Send", f"Send {len(sel_batches)} email(s) via {v_mode.get().upper()}?", parent=td):
                     return
                 sent_n = 0
                 errs: list[str] = []
                 cc_val = v_tcc.get().strip()
-                for b in batches:
-                    b_rows = list(b["rows"])  # type: ignore[arg-type]
-                    if kind == "review_due":
-                        subj, plain, html = build_review_due_email(b_rows, today)
-                        fname = f"Reviews_Due_{today_iso}.xlsx"
-                    else:
-                        subj, plain, html = build_confirmation_list_email(b_rows, today)
-                        fname = f"Due_Confirmations_{ym_str}.xlsx"
-                    subj = f"[{b['label']}] {subj}"
-                    try:
-                        send_hr_digest_email(
-                            to_emails=str(b["to"]), cc_emails=cc_val, subject=subj, plain_body=plain, html_body=html,
-                            rows_for_excel=b_rows, excel_filename=fname, mode=v_mode.get(),
-                            smtp_cfg=self.policy.mail_settings, action_key="", mail_kind=kind, actioned_by=uname,
-                        )
-                        sent_n += 1
-                    except Exception as exc:
-                        errs.append(f"{b['label']}: {exc}")
-                self._audit("SENT", "HR Targeted Mail", kind, f"batches={sent_n}/{len(batches)}")
+                pdf_tmp = tempfile.mkdtemp(prefix="hr_rev_pdf_")
+                try:
+                    for b in sel_batches:
+                        b_rows: list[dict] = list(b["rows"])  # type: ignore[arg-type]
+                        extra_atts: list[str] = [str(p) for p in (b.get("files") or []) if os.path.exists(str(p))]  # type: ignore[arg-type]
+                        if v_auto_pdf.get():
+                            for r_item in b_rows:
+                                safe_eid = re.sub(r"[^A-Za-z0-9_-]", "_", str(r_item.get("raw_emp_id") or r_item.get("emp_id") or "emp"))
+                                pdf_p = os.path.join(pdf_tmp, f"Review_Form_{safe_eid}.pdf")
+                                try:
+                                    generate_hr_review_form_pdf(r_item, pdf_p, kind=kind, today=today)
+                                    extra_atts.append(pdf_p)
+                                except Exception:
+                                    pass
+                        if kind == "review_due":
+                            subj, plain, html = build_review_due_email(b_rows, today)
+                            fname = f"Reviews_Due_{today_iso}.xlsx"
+                        else:
+                            subj, plain, html = build_confirmation_list_email(b_rows, today)
+                            fname = f"Due_Confirmations_{ym_str}.xlsx"
+                        subj = f"[{b['label']}] {subj}"
+                        to_final = _merged_to_str(b)
+                        try:
+                            send_hr_digest_email(
+                                to_emails=to_final, cc_emails=cc_val, subject=subj, plain_body=plain, html_body=html,
+                                rows_for_excel=b_rows, excel_filename=fname, extra_attachments=extra_atts,
+                                mode=v_mode.get(), smtp_cfg=self.policy.mail_settings, action_key="",
+                                mail_kind=kind, actioned_by=uname,
+                            )
+                            sent_n += 1
+                        except Exception as exc:
+                            errs.append(f"{b['label']}: {exc}")
+                finally:
+                    shutil.rmtree(pdf_tmp, ignore_errors=True)
+                self._audit("SENT", "HR Targeted Mail", kind, f"batches={sent_n}/{len(sel_batches)}")
                 if errs:
-                    messagebox.showwarning("Partial Send", f"Sent {sent_n}/{len(batches)}.\n\nErrors:\n" + "\n".join(errs[:5]), parent=td)
+                    messagebox.showwarning("Partial Send", f"Sent {sent_n}/{len(sel_batches)}.\n\nErrors:\n" + "\n".join(errs[:5]), parent=td)
                 else:
                     messagebox.showinfo("Sent", f"Successfully sent {sent_n} email(s)!", parent=td)
                     td.destroy()
 
-            bf_t = ttk.Frame(tfrm, style="Card.TFrame")
-            bf_t.pack(fill="x", pady=(8, 0))
-            ttk.Button(bf_t, text="Edit Selected E-mail(s)", style="Secondary.TButton", command=_edit_batch_email).pack(side="left")
+            ttk.Button(bf_t, text="Edit E-mails...", style="Secondary.TButton", command=_edit_batch_email).pack(side="left", padx=(0, 6))
+            ttk.Button(bf_t, text="Attach File(s)...", style="Secondary.TButton", command=_attach_files_to_batch).pack(side="left", padx=(0, 6))
+            ttk.Button(bf_t, text="Clear Attachments", style="Secondary.TButton", command=_clear_batch_files).pack(side="left")
             ttk.Button(bf_t, text="Cancel", style="Secondary.TButton", command=td.destroy).pack(side="right", padx=(6, 0))
-            ttk.Button(bf_t, text="Send Mails Now", style="Primary.TButton", command=_send_targeted_now).pack(side="right")
+            ttk.Button(bf_t, text="Send Checked Mails Now", style="Primary.TButton", command=_send_targeted_now).pack(side="right")
 
         def _hold_mail(kind: str, days: int) -> None:
             until_s = (today + dt_mod.timedelta(days=days)).isoformat()
