@@ -7823,6 +7823,10 @@ class AttendanceApp(tk.Tk):
                 pid = os.getpid()
                 bat_src = (
                     "@echo off\r\n"
+                    "set \"_MEIPASS2=\"\r\n"
+                    "set \"_PYI_APPLICATION_HOME_DIR=\"\r\n"
+                    "set \"TCL_LIBRARY=\"\r\n"
+                    "set \"TK_LIBRARY=\"\r\n"
                     "set /a w=0\r\n"
                     ":waitloop\r\n"
                     f"tasklist /FI \"PID eq {pid}\" 2>NUL | find /I \"{pid}\" >NUL\r\n"
@@ -7851,8 +7855,11 @@ class AttendanceApp(tk.Tk):
                     "del \"%~f0\" >NUL 2>&1\r\n"
                 )
                 bat_p.write_text(bat_src, encoding="utf-8")
+                clean_env = dict(os.environ)
+                for pyi_k in ("_MEIPASS2", "_PYI_APPLICATION_HOME_DIR", "TCL_LIBRARY", "TK_LIBRARY"):
+                    clean_env.pop(pyi_k, None)
                 flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-                subprocess.Popen(["cmd.exe", "/c", str(bat_p)], creationflags=flags, close_fds=True)
+                subprocess.Popen(["cmd.exe", "/c", str(bat_p)], creationflags=flags, close_fds=True, env=clean_env)
                 try:
                     self.quit()
                 except Exception:
