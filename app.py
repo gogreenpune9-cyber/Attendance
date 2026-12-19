@@ -111,6 +111,7 @@ from attendance_engine import (
     auto_utilise_comp_offs,
     build_confirmation_list_email,
     build_review_due_email,
+    delete_employees_from_finalised_excel,
     download_bulk_employee_template,
     download_bulk_leave_template,
     export_admin_audit_logs_excel,
@@ -1691,6 +1692,44 @@ class AttendanceApp(tk.Tk):
                 title_prefix="Updated Records",
             ),
         ).pack(side="left", padx=(8, 0))
+        ttk.Button(
+            btn_frm, text="Delete Selected Record(s)", style="Danger.TButton",
+            command=self._delete_selected_from_final_excel,
+        ).pack(side="left", padx=(8, 0))
+
+    def _delete_selected_from_final_excel(self) -> None:
+        fin = self.upd_fin_var.get().strip()
+        if not fin or not os.path.exists(fin):
+            messagebox.showwarning("Missing File", "Please select a valid Finalised File (.xlsx/.xlsm) first.")
+            return
+        target_ids = {str(x) for x in self.upd_checked_ids if str(x).strip()}
+        if not target_ids:
+            sel = self.upd_tree.selection()
+            if sel:
+                vals = self.upd_tree.item(sel[0], "values")
+                if vals and len(vals) > 1 and str(vals[1]).strip():
+                    target_ids.add(norm_id(str(vals[1]).strip()))
+        if not target_ids:
+            messagebox.showwarning("No Selection", "Check (☑) or select one or more employee(s) to delete from the Finalised Attendance Excel.")
+            return
+        if not messagebox.askyesno(
+            "Confirm Delete",
+            f"Delete {len(target_ids)} selected employee record(s) from:\n{fin}\n\n"
+            "(An automatic backup will be saved before deleting.)",
+        ):
+            return
+        try:
+            res = delete_employees_from_finalised_excel(fin, target_ids)
+            self._audit("DELETED_FINAL_EXCEL", Path(fin).name, f"{len(target_ids)} emp(s)", f"deleted_rows={res['deleted']}")
+            self._log(f"Deleted {res['deleted']} row(s) from {Path(fin).name} (Backup: {res['backup_path']}).")
+            self._load_upd_employees(silent=True)
+            messagebox.showinfo(
+                "Deleted",
+                f"Deleted {res['deleted']} row(s) from {Path(fin).name}.\nBackup saved: {res['backup_path']}",
+            )
+        except Exception as exc:
+            self._log(f"ERROR: {exc}")
+            messagebox.showerror("Delete Error", self._friendly_error(exc))
 
     def _pick_upd_src(self) -> None:
         path = filedialog.askopenfilename(

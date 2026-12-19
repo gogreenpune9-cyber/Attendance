@@ -1992,6 +1992,55 @@ def update_finalised_attendance(
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def delete_employees_from_finalised_excel(
+    finalised_path: str,
+    target_emp_ids: set[str] | list[str],
+) -> dict[str, object]:
+    """Delete selected employee rows from a finalised attendance workbook (with automatic backup & Sr No renumbering)."""
+    fin_p = Path(finalised_path)
+    if not fin_p.exists() or fin_p.suffix.lower() not in (".xlsx", ".xlsm"):
+        raise ValueError("Selected Finalised File must be an existing .xlsx or .xlsm workbook.")
+    target_set = {norm_id(str(x)) for x in (target_emp_ids or []) if str(x).strip()}
+    if not target_set:
+        raise ValueError("Select or check at least one employee to delete.")
+
+    backup_p = _create_backup_snapshot(finalised_path)
+    keep_vba = fin_p.suffix.lower() == ".xlsm"
+    wb = openpyxl.load_workbook(finalised_path, keep_vba=keep_vba)
+    try:
+        sheets = _iter_attendance_sheets(wb)
+        if not sheets:
+            sheets = [_get_attendance_sheet(wb)]
+        deleted_rows = 0
+        touched_sheets: list[str] = []
+        for ws, _, _ in sheets:
+            mo, yr = _sheet_month_year(ws)
+            _assert_month_unlocked(yr, mo)
+            rows_to_del: list[tuple[int, str, str]] = []
+            for r in range(6, ws.max_row + 1):
+                raw_id = _cell_text(ws, r, 2).strip()
+                nid = norm_id(raw_id)
+                if nid and nid in target_set:
+                    emp_nm = _cell_text(ws, r, 4).strip() or _cell_text(ws, r, 5).strip()
+                    rows_to_del.append((r, raw_id, emp_nm))
+            if not rows_to_del:
+                continue
+            touched_sheets.append(ws.title)
+            for r_idx, raw_id, emp_nm in sorted(rows_to_del, key=lambda x: x[0], reverse=True):
+                ws.delete_rows(r_idx, 1)
+                deleted_rows += 1
+                _log_sheet_change(wb, "DELETED_EMP", raw_id, emp_nm, f"Removed from {ws.title}")
+            sr = 1
+            for r in range(6, ws.max_row + 1):
+                if _cell_text(ws, r, 2).strip() or _cell_text(ws, r, 4).strip():
+                    ws.cell(row=r, column=1, value=sr)
+                    sr += 1
+        wb.save(finalised_path)
+        return {"deleted": deleted_rows, "sheets": touched_sheets, "backup_path": backup_p}
+    finally:
+        wb.close()
+
+
 def parse_date_list(s: str, days_in_mo: int) -> list[int]:
     """Parse day list like '5', '5-10', '5,8,10', or '5-10,15,20-22' into sorted days."""
     days: set[int] = set()
