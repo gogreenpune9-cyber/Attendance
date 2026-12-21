@@ -10593,7 +10593,7 @@ class AttendanceApp(tk.Tk):
     def _build_salary_loan_tab(self) -> None:
         tab = ttk.Frame(self.nb, style="Card.TFrame")
         self.nb.add(tab, text="12. Salary Loan")
-        wrap = self._make_card_scroll_frame(tab)
+        wrap = self._make_scrollable_card(tab, padding=14)
 
         # KPI Summary Strip
         kpi = ttk.Frame(wrap, style="Card.TFrame")
