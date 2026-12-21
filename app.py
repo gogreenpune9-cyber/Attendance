@@ -134,6 +134,7 @@ from attendance_engine import (
     STATUS_COLORS,
     add_employee_to_sheet,
     apply_leave_or_override,
+    attach_employee_dropdown_sheet,
     auto_utilise_comp_offs,
     build_confirmation_list_email,
     build_review_due_email,
@@ -4133,7 +4134,7 @@ class AttendanceApp(tk.Tk):
         if not path:
             return
         try:
-            download_bulk_employee_template(path)
+            download_bulk_employee_template(path, policy=self.policy)
             self._log(f"Saved bulk template: {path}")
             if messagebox.askyesno("Template Saved", f"Template saved to:\n{path}\n\nOpen it now?"):
                 self._open_path(path, folder_only=False)
@@ -7769,7 +7770,7 @@ class AttendanceApp(tk.Tk):
         if not out_path:
             return
         try:
-            cnt = export_company_mapping_excel(export_rows, out_path)
+            cnt = export_company_mapping_excel(export_rows, out_path, policy=self.policy)
             messagebox.showinfo("Export Complete", f"Exported {cnt} employee mapping row(s) to:\n{out_path}")
         except Exception as exc:
             messagebox.showerror("Export Failed", str(exc))
@@ -9121,7 +9122,7 @@ class AttendanceApp(tk.Tk):
             if not out_p:
                 return
             try:
-                export_hr_master_template(out_p)
+                export_hr_master_template(out_p, policy=self.policy)
                 messagebox.showinfo("Format Saved", f"Saved 54-column HR Master template to:\n{out_p}", parent=dlg)
             except Exception as exc:
                 messagebox.showerror("Template Error", self._friendly_error(exc), parent=dlg)
@@ -11969,6 +11970,10 @@ class AttendanceApp(tk.Tk):
             tot_emi += ded
             ws.append([r["id"], r.get("emp_id", ""), r.get("employee_name", ""), r.get("company", ""), r.get("branch", ""), ded, rem, r.get("status", "")])
         ws.append(["", "", "TOTAL", "", "", round(tot_emi, 2), "", ""])
+        attach_employee_dropdown_sheet(
+            wb, ws, name_col=3, emp_id_col=2, company_col=4, branch_col=5,
+            policy=self.policy, start_row=ws.max_row + 2, end_row=ws.max_row + 101,
+        )
         for ci in range(1, len(hdrs) + 1):
             ws.column_dimensions[_gcl(ci)].width = 18
         wb.save(out_p)
@@ -12522,6 +12527,10 @@ class AttendanceApp(tk.Tk):
                 float(r.get("total_interest_paid") or 0), float(r.get("remaining_principal") or 0),
                 r.get("status", ""), r.get("remarks", ""),
             ])
+        attach_employee_dropdown_sheet(
+            wb, ws, name_col=3, emp_id_col=2, company_col=4, branch_col=5,
+            policy=self.policy, start_row=ws.max_row + 1, end_row=ws.max_row + 100,
+        )
         for ci in range(1, len(headers) + 1):
             ws.column_dimensions[_gcl(ci)].width = 16
         wb.save(out_p)

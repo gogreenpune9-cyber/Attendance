@@ -2834,7 +2834,106 @@ def update_employee_details(
     }
 
 
-def download_bulk_employee_template(out_path: str) -> str:
+def attach_employee_dropdown_sheet(
+    wb: openpyxl.Workbook,
+    ws: openpyxl.worksheet.worksheet.Worksheet,
+    name_col: int,
+    emp_id_col: int,
+    company_col: int = 0,
+    branch_col: int = 0,
+    policy: PolicyConfig | None = None,
+    start_row: int = 2,
+    end_row: int = 201,
+    active_only: bool = True,
+    populate_sheet: bool = True,
+) -> int:
+    """Attach an Employee_List sheet with dropdown on name_col and INDEX/MATCH auto-fill formulas for Emp ID/Company/Branch."""
+    emp_sheet_name = "Employee_List"
+    if populate_sheet or emp_sheet_name not in wb.sheetnames:
+        mst = merged_master(policy)
+        emp_rows: list[tuple[str, str, str, str]] = []
+        for nid, rec in mst.items():
+            if active_only and is_left_id(nid, policy):
+                continue
+            nm = str(rec[0] or rec[2] or "").strip()
+            if not nm:
+                continue
+            emp_rows.append((nm, str(rec[3] or nid).strip(), str(rec[5] or "").strip(), str(rec[7] or "").strip()))
+        if not emp_rows and active_only:
+            for nid, rec in mst.items():
+                nm = str(rec[0] or rec[2] or "").strip()
+                if nm:
+                    emp_rows.append((nm, str(rec[3] or nid).strip(), str(rec[5] or "").strip(), str(rec[7] or "").strip()))
+        seen_nm: set[str] = set()
+        uniq_emps: list[tuple[str, str, str, str]] = []
+        for nm, raw_id, comp, br in sorted(emp_rows, key=lambda x: x[0].lower()):
+            key = nm.lower()
+            if key in seen_nm:
+                nm_disp = f"{nm} ({raw_id})"
+            else:
+                nm_disp = nm
+                seen_nm.add(key)
+            uniq_emps.append((nm_disp, raw_id, comp, br))
+        if emp_sheet_name in wb.sheetnames:
+            ws_emp = wb[emp_sheet_name]
+            ws_emp.delete_rows(1, ws_emp.max_row)
+        else:
+            ws_emp = wb.create_sheet(emp_sheet_name)
+        hdr_fill = PatternFill(start_color="1E3A8A", end_color="1E3A8A", fill_type="solid")
+        hdr_font = Font(bold=True, color="FFFFFF")
+        ws_emp.append(["Employee Name", "Emp ID", "Company", "Branch"])
+        for ci in range(1, 5):
+            c = ws_emp.cell(row=1, column=ci)
+            c.fill = hdr_fill
+            c.font = hdr_font
+        for er in uniq_emps:
+            ws_emp.append(list(er))
+        ws_emp.column_dimensions["A"].width = 28
+        ws_emp.column_dimensions["B"].width = 12
+        ws_emp.column_dimensions["C"].width = 12
+        ws_emp.column_dimensions["D"].width = 18
+        last_emp_r = max(2, len(uniq_emps) + 1)
+        emp_count = len(uniq_emps)
+    else:
+        ws_emp = wb[emp_sheet_name]
+        last_emp_r = max(2, ws_emp.max_row)
+        emp_count = max(0, last_emp_r - 1)
+
+    if end_row < start_row:
+        return emp_count
+
+    nm_l = get_column_letter(name_col)
+    dv = DataValidation(
+        type="list",
+        formula1=f"='{emp_sheet_name}'!$A$2:$A${last_emp_r}",
+        allow_blank=True,
+    )
+    dv.errorStyle = "information"
+    dv.promptTitle = "Select Employee"
+    dv.prompt = "Pick an Employee Name from the dropdown; Emp ID auto-fills."
+    ws.add_data_validation(dv)
+    dv.add(f"{nm_l}{start_row}:{nm_l}{end_row}")
+
+    for r_i in range(start_row, end_row + 1):
+        if emp_id_col > 0 and ws.cell(row=r_i, column=emp_id_col).value in (None, ""):
+            ws.cell(
+                row=r_i, column=emp_id_col,
+                value=f'=IF({nm_l}{r_i}="","",IFERROR(INDEX({emp_sheet_name}!$B$2:$B${last_emp_r},MATCH({nm_l}{r_i},{emp_sheet_name}!$A$2:$A${last_emp_r},0)),""))',
+            )
+        if company_col > 0 and ws.cell(row=r_i, column=company_col).value in (None, ""):
+            ws.cell(
+                row=r_i, column=company_col,
+                value=f'=IF({nm_l}{r_i}="","",IFERROR(INDEX({emp_sheet_name}!$C$2:$C${last_emp_r},MATCH({nm_l}{r_i},{emp_sheet_name}!$A$2:$A${last_emp_r},0)),""))',
+            )
+        if branch_col > 0 and ws.cell(row=r_i, column=branch_col).value in (None, ""):
+            ws.cell(
+                row=r_i, column=branch_col,
+                value=f'=IF({nm_l}{r_i}="","",IFERROR(INDEX({emp_sheet_name}!$D$2:$D${last_emp_r},MATCH({nm_l}{r_i},{emp_sheet_name}!$A$2:$A${last_emp_r},0)),""))',
+            )
+    return emp_count
+
+
+def download_bulk_employee_template(out_path: str, policy: PolicyConfig | None = None) -> str:
     """Create a formatted Excel bulk Add/Update/Left template with dropdowns and instructions."""
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -2865,6 +2964,11 @@ def download_bulk_employee_template(out_path: str) -> str:
     # Format Emp ID column as text for rows 2..500
     for r in range(2, 501):
         ws.cell(row=r, column=2).number_format = "@"
+
+    attach_employee_dropdown_sheet(
+        wb, ws, name_col=3, emp_id_col=2, company_col=6, branch_col=9,
+        policy=policy, start_row=2, end_row=201,
+    )
 
     try:
         comp_csv = ",".join(get_company_codes(include_none=True) or ["IESG", "IAM", "KIAM"])
@@ -5313,6 +5417,7 @@ def scan_form_j_unassigned(
 def export_company_mapping_excel(
     rows: list[tuple[str, str, str, str, str, str, str, str]],
     out_path: str,
+    policy: PolicyConfig | None = None,
 ) -> int:
     """Export Company Mapping rows [(emp_id, name, dept, company, type, region, scheme, status), ...] to Excel."""
     wb = openpyxl.Workbook()
@@ -5329,6 +5434,11 @@ def export_company_mapping_excel(
     for r_idx, row in enumerate(rows, start=2):
         for ci, val in enumerate(row[:8], start=1):
             ws.cell(row=r_idx, column=ci, value=val)
+    next_r = len(rows) + 2
+    attach_employee_dropdown_sheet(
+        wb, ws, name_col=2, emp_id_col=1, company_col=4,
+        policy=policy, start_row=next_r, end_row=next_r + 199,
+    )
     ws.freeze_panes = "A2"
     widths = (12, 28, 22, 14, 14, 14, 14, 24)
     for ci, w in enumerate(widths, start=1):
@@ -6034,14 +6144,15 @@ def export_hr_master_workbook(
     return {"out_path": out_path, "sheets": len(ordered_names), "rows": len(rows)}
 
 
-def export_hr_master_template(out_path: str) -> str:
-    """Export a blank 54-column multi-sheet HR Master Excel format/template with dynamic formulas."""
+def export_hr_master_template(out_path: str, policy: PolicyConfig | None = None) -> str:
+    """Export a blank 54-column multi-sheet HR Master Excel format/template with dynamic formulas and Employee dropdown."""
     wb = openpyxl.Workbook()
     wb.remove(wb.active)
     hdr_fill = PatternFill("solid", fgColor="1E3A8A")
     hdr_font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
     thin = Side(style="thin", color="CBD5E1")
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    first_sheet = True
     for sname in ("IAM", "IAM Left", "KIAM", "KIAM Left", "IESG", "IESG Left", "TAG ID", "TagID Left", "CMYKPY", "CMYKPY Left"):
         ws = wb.create_sheet(title=sname)
         ws.freeze_panes = "G2"
@@ -6059,6 +6170,13 @@ def export_hr_master_template(out_path: str) -> str:
         ws.cell(row=2, column=41, value='=IF(M2="","",EDATE(M2,6))')
         ws.cell(row=2, column=43, value='=IF(M2="","",EDATE(M2,6)-1)')
         ws.cell(row=2, column=54, value='=IF(M2="","",DATEDIF(M2,IF(N2="",TODAY(),N2),"Y")&"Y "&DATEDIF(M2,IF(N2="",TODAY(),N2),"YM")&"M")')
+        attach_employee_dropdown_sheet(
+            wb, ws, name_col=7, emp_id_col=6,
+            policy=policy, start_row=2, end_row=201,
+            active_only=("Left" not in sname),
+            populate_sheet=first_sheet,
+        )
+        first_sheet = False
     wb.save(out_path)
     return out_path
 
