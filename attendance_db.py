@@ -601,6 +601,50 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS salary_loans (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            emp_id TEXT NOT NULL DEFAULT '',
+            employee_name TEXT NOT NULL,
+            company TEXT NOT NULL DEFAULT '',
+            branch TEXT NOT NULL DEFAULT '',
+            interest_type TEXT NOT NULL DEFAULT 'reducing',
+            interest_rate REAL NOT NULL DEFAULT 12.0,
+            principal REAL NOT NULL DEFAULT 0.0,
+            tenure_months INTEGER NOT NULL DEFAULT 12,
+            emi_amount REAL NOT NULL DEFAULT 0.0,
+            start_date TEXT NOT NULL DEFAULT '',
+            total_paid REAL NOT NULL DEFAULT 0.0,
+            total_principal_paid REAL NOT NULL DEFAULT 0.0,
+            total_interest_paid REAL NOT NULL DEFAULT 0.0,
+            remaining_principal REAL NOT NULL DEFAULT 0.0,
+            status TEXT NOT NULL DEFAULT 'Active',
+            remarks TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS salary_loan_payments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            loan_id INTEGER NOT NULL,
+            month_number INTEGER NOT NULL,
+            amount_paid REAL NOT NULL,
+            date_received TEXT NOT NULL,
+            interest_paid REAL NOT NULL DEFAULT 0.0,
+            principal_paid REAL NOT NULL DEFAULT 0.0,
+            remaining_principal REAL NOT NULL DEFAULT 0.0,
+            remarks TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            FOREIGN KEY(loan_id) REFERENCES salary_loans(id) ON DELETE CASCADE
+        )
+        """
+    )
     for idx_sql in (
         "CREATE INDEX IF NOT EXISTS idx_att_ym_comp ON attendance_records(year, month, company)",
         "CREATE INDEX IF NOT EXISTS idx_att_emp_ym ON attendance_records(emp_id, year, month)",
@@ -614,6 +658,9 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
         "CREATE INDEX IF NOT EXISTS idx_hr_rev_forms_emp ON hr_review_forms(emp_id, review_type)",
         "CREATE INDEX IF NOT EXISTS idx_hr_transfers_emp ON hr_employee_transfers(emp_id, transferred_at)",
         "CREATE INDEX IF NOT EXISTS idx_hr_emp_docs_emp ON hr_employee_documents(emp_id, doc_type)",
+        "CREATE INDEX IF NOT EXISTS idx_loan_emp_status ON salary_loans(emp_id, status)",
+        "CREATE INDEX IF NOT EXISTS idx_loan_comp ON salary_loans(company)",
+        "CREATE INDEX IF NOT EXISTS idx_loan_pay_lid ON salary_loan_payments(loan_id, month_number)",
     ):
         conn.execute(idx_sql)
     conn.commit()
@@ -4727,3 +4774,259 @@ def sync_db_safe(
                 lock_file.unlink()
         except Exception:
             pass
+
+
+
+# ------------------------------------------------------------------
+# Salary Loan Register (shared inside attendance.db)
+# ------------------------------------------------------------------
+def calc_loan_emi(
+    principal: float,
+    annual_rate: float,
+    tenure_months: int,
+    interest_type: str = "reducing",
+) -> float:
+    """Compute monthly EMI for reducing balance, flat rate, or interest-free ('none') loans."""
+    p = float(principal or 0.0)
+    n = max(1, int(tenure_months or 1))
+    r_ann = max(0.0, float(annual_rate or 0.0))
+    itype = (interest_type or "reducing").strip().lower()
+    if p <= 0:
+        return 0.0
+    if itype == "none" or r_ann <= 0:
+        return round(p / n, 2)
+    if itype == "flat":
+        total_int = p * (r_ann / 100.0) * (n / 12.0)
+        return round((p + total_int) / n, 2)
+    # Reducing balance EMI
+    mr = r_ann / 12.0 / 100.0
+    factor = (1.0 + mr) ** n
+    emi = p * mr * factor / (factor - 1.0)
+    return round(emi, 2)
+
+
+def calc_loan_payment_split(
+    payment_received: float,
+    remaining_before: float,
+    original_principal: float,
+    annual_rate: float,
+    interest_type: str = "reducing",
+) -> tuple[float, float, float]:
+    """Return (interest_paid, principal_paid, remaining_after) for a loan installment."""
+    pay = max(0.0, float(payment_received or 0.0))
+    rem = max(0.0, float(remaining_before or 0.0))
+    orig = max(0.0, float(original_principal or 0.0))
+    r_ann = max(0.0, float(annual_rate or 0.0))
+    itype = (interest_type or "reducing").strip().lower()
+    mr = r_ann / 12.0 / 100.0
+    if itype == "none" or r_ann <= 0:
+        interest = 0.0
+    elif itype == "flat":
+        interest = round(orig * mr, 2)
+    else:
+        interest = round(rem * mr, 2)
+    principal_paid = round(max(0.0, min(rem, pay - interest)), 2)
+    remaining_after = round(max(0.0, rem - principal_paid), 2)
+    return interest, principal_paid, remaining_after
+
+
+def create_salary_loan(
+    emp_id: str,
+    employee_name: str,
+    company: str,
+    branch: str,
+    principal: float,
+    tenure_months: int,
+    interest_rate: float = 0.0,
+    interest_type: str = "reducing",
+    start_date: str = "",
+    remarks: str = "",
+    created_by: str = "",
+    db_file: Path | None = None,
+) -> int:
+    """Create a new employee salary loan in the shared attendance database."""
+    p = float(principal or 0.0)
+    n = int(tenure_months or 0)
+    nm = (employee_name or "").strip()
+    if not nm:
+        raise ValueError("Employee Name is required.")
+    if p <= 0:
+        raise ValueError("Principal amount must be greater than 0.")
+    if n <= 0:
+        raise ValueError("Tenure (months) must be greater than 0.")
+    itype = (interest_type or "reducing").strip().lower()
+    if itype not in ("reducing", "flat", "none"):
+        itype = "reducing"
+    rate = 0.0 if itype == "none" else max(0.0, float(interest_rate or 0.0))
+    emi = calc_loan_emi(p, rate, n, itype)
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    sd = (start_date or dt_mod.date.today().isoformat()).strip()
+    conn = get_connection(db_file)
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO salary_loans (
+                emp_id, employee_name, company, branch, interest_type, interest_rate,
+                principal, tenure_months, emi_amount, start_date,
+                total_paid, total_principal_paid, total_interest_paid, remaining_principal,
+                status, remarks, created_by, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, 'Active', ?, ?, ?, ?)
+            """,
+            (
+                str(emp_id or "").strip(), nm, (company or "").strip().upper(), (branch or "").strip(),
+                itype, rate, round(p, 2), n, emi, sd, round(p, 2),
+                (remarks or "").strip(), (created_by or "").strip(), now_iso, now_iso,
+            ),
+        )
+        conn.commit()
+        return int(cur.lastrowid or 0)
+    finally:
+        conn.close()
+
+
+def list_salary_loans(
+    search: str = "",
+    status: str = "ALL",
+    company: str = "ALL",
+    branch: str = "ALL",
+    db_file: Path | None = None,
+) -> list[dict[str, object]]:
+    """List salary loans with live partial search across emp_id, name, company, and branch."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        wheres: list[str] = []
+        args: list[object] = []
+        st_f = (status or "ALL").strip()
+        if st_f and st_f.upper() != "ALL":
+            wheres.append("LOWER(status) = LOWER(?)")
+            args.append(st_f)
+        cp_f = (company or "ALL").strip().upper()
+        if cp_f and cp_f != "ALL":
+            wheres.append("UPPER(company) = ?")
+            args.append(cp_f)
+        br_f = (branch or "ALL").strip()
+        if br_f and br_f.upper() != "ALL":
+            wheres.append("LOWER(branch) = LOWER(?)")
+            args.append(br_f)
+        q_terms = (search or "").strip().lower().split()
+        for t in q_terms:
+            like = f"%{t}%"
+            wheres.append("(LOWER(emp_id) LIKE ? OR LOWER(employee_name) LIKE ? OR LOWER(company) LIKE ? OR LOWER(branch) LIKE ? OR LOWER(remarks) LIKE ?)")
+            args.extend([like, like, like, like, like])
+        where_sql = f"WHERE {' AND '.join(wheres)}" if wheres else ""
+        rows = conn.execute(
+            f"SELECT * FROM salary_loans {where_sql} ORDER BY CASE WHEN status='Active' THEN 0 ELSE 1 END, id DESC",
+            args,
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def get_salary_loan(loan_id: int, db_file: Path | None = None) -> dict[str, object] | None:
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute("SELECT * FROM salary_loans WHERE id = ?", (int(loan_id),)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def list_salary_loan_payments(loan_id: int, db_file: Path | None = None) -> list[dict[str, object]]:
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute(
+            "SELECT * FROM salary_loan_payments WHERE loan_id = ? ORDER BY month_number ASC, id ASC",
+            (int(loan_id),),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def record_salary_loan_payment(
+    loan_id: int,
+    month_number: int,
+    amount_paid: float,
+    date_received: str = "",
+    remarks: str = "",
+    created_by: str = "",
+    db_file: Path | None = None,
+) -> dict[str, object]:
+    """Record a monthly loan installment using remaining_principal and update loan balance & status."""
+    lid = int(loan_id)
+    mo = int(month_number or 0)
+    amt = float(amount_paid or 0.0)
+    if mo < 1:
+        raise ValueError("Month number must be >= 1.")
+    if amt <= 0:
+        raise ValueError("Payment amount must be greater than 0.")
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    dt_rec = (date_received or dt_mod.date.today().isoformat()).strip()
+
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        loan = conn.execute("SELECT * FROM salary_loans WHERE id = ?", (lid,)).fetchone()
+        if not loan:
+            raise ValueError(f"Loan #{lid} not found.")
+        dup = conn.execute(
+            "SELECT 1 FROM salary_loan_payments WHERE loan_id = ? AND month_number = ?",
+            (lid, mo),
+        ).fetchone()
+        if dup:
+            raise ValueError(f"Installment for month #{mo} is already recorded for Loan #{lid}.")
+        rem_before = float(loan["remaining_principal"])
+        orig_pri = float(loan["principal"])
+        rate = float(loan["interest_rate"])
+        itype = str(loan["interest_type"])
+        ip, pp, rem_after = calc_loan_payment_split(amt, rem_before, orig_pri, rate, itype)
+        new_tot_paid = round(float(loan["total_paid"]) + amt, 2)
+        new_prin_paid = round(float(loan["total_principal_paid"]) + pp, 2)
+        new_int_paid = round(float(loan["total_interest_paid"]) + ip, 2)
+        new_status = "Completed" if rem_after <= 0.01 else str(loan["status"] or "Active")
+
+        conn.execute(
+            """
+            INSERT INTO salary_loan_payments (
+                loan_id, month_number, amount_paid, date_received,
+                interest_paid, principal_paid, remaining_principal,
+                remarks, created_by, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (lid, mo, round(amt, 2), dt_rec, ip, pp, rem_after, (remarks or "").strip(), (created_by or "").strip(), now_iso),
+        )
+        conn.execute(
+            """
+            UPDATE salary_loans
+               SET total_paid = ?, total_principal_paid = ?, total_interest_paid = ?,
+                   remaining_principal = ?, status = ?, updated_at = ?
+             WHERE id = ?
+            """,
+            (new_tot_paid, new_prin_paid, new_int_paid, rem_after, new_status, now_iso, lid),
+        )
+        conn.commit()
+        return {
+            "loan_id": lid,
+            "month_number": mo,
+            "interest_paid": ip,
+            "principal_paid": pp,
+            "remaining_principal": rem_after,
+            "status": new_status,
+        }
+    finally:
+        conn.close()
+
+
+def delete_salary_loan(loan_id: int, db_file: Path | None = None) -> int:
+    conn = get_connection(db_file)
+    try:
+        conn.execute("DELETE FROM salary_loan_payments WHERE loan_id = ?", (int(loan_id),))
+        cur = conn.execute("DELETE FROM salary_loans WHERE id = ?", (int(loan_id),))
+        conn.commit()
+        return cur.rowcount
+    finally:
+        conn.close()
