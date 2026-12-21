@@ -10640,18 +10640,23 @@ class AttendanceApp(tk.Tk):
         ttk.Button(act, text="Delete Loan", style="Danger.TButton", command=self._delete_selected_loan).pack(side="right")
 
         act2 = ttk.Frame(act_wrap, style="Card.TFrame")
-        act2.pack(fill="x")
+        act2.pack(fill="x", pady=(0, 4))
         ttk.Button(act2, text="Post Monthly Deductions", style="Secondary.TButton", command=self._post_monthly_loan_deductions_ui).pack(side="left", padx=(0, 5))
         ttk.Button(act2, text="Alerts / Aging", style="Secondary.TButton", command=self._open_salary_loan_alerts_dialog).pack(side="left", padx=(0, 5))
         ttk.Button(act2, text="By Employee", style="Secondary.TButton", command=self._open_employee_loan_summary_dialog).pack(side="left", padx=(0, 5))
         ttk.Button(act2, text="Generate NOC PDF...", style="Secondary.TButton", command=self._generate_loan_noc_pdf).pack(side="left", padx=(0, 5))
         ttk.Button(act2, text="Statement PDF...", style="Secondary.TButton", command=self._export_loan_statement_pdf).pack(side="left", padx=(0, 5))
-        ttk.Button(act2, text="Export Recovery (.xlsx)", style="Secondary.TButton", command=self._export_loan_recovery_excel).pack(side="left", padx=(0, 5))
-        ttk.Button(act2, text="Import Recovery (.xlsx)", style="Secondary.TButton", command=self._import_loan_recovery_excel).pack(side="left", padx=(0, 5))
-        ttk.Button(act2, text="Import Loans (.xlsx)", style="Secondary.TButton", command=self._import_loans_excel).pack(side="left", padx=(0, 5))
         ttk.Button(act2, text="Send Statement Mail", style="Secondary.TButton", command=self._send_selected_loan_mail).pack(side="left", padx=(0, 5))
-        ttk.Button(act2, text="Export Company PDF...", style="Secondary.TButton", command=self._export_loans_pdf_company_wise).pack(side="right")
-        ttk.Button(act2, text="Export Excel (.xlsx)", style="Secondary.TButton", command=self._export_loans_excel).pack(side="right", padx=(0, 5))
+
+        act3 = ttk.Frame(act_wrap, style="Card.TFrame")
+        act3.pack(fill="x")
+        ttk.Button(act3, text="Monthwise Template (.xlsx)", style="Secondary.TButton", command=self._download_loan_monthwise_template).pack(side="left", padx=(0, 5))
+        ttk.Button(act3, text="Import Monthwise (.xlsx)", style="Primary.TButton", command=self._import_loans_monthwise_excel).pack(side="left", padx=(0, 5))
+        ttk.Button(act3, text="Import Loans (.xlsx)", style="Secondary.TButton", command=self._import_loans_excel).pack(side="left", padx=(0, 5))
+        ttk.Button(act3, text="Export Recovery (.xlsx)", style="Secondary.TButton", command=self._export_loan_recovery_excel).pack(side="left", padx=(0, 5))
+        ttk.Button(act3, text="Import Recovery (.xlsx)", style="Secondary.TButton", command=self._import_loan_recovery_excel).pack(side="left", padx=(0, 5))
+        ttk.Button(act3, text="Export Company PDF...", style="Secondary.TButton", command=self._export_loans_pdf_company_wise).pack(side="right")
+        ttk.Button(act3, text="Export Excel (.xlsx)", style="Secondary.TButton", command=self._export_loans_excel).pack(side="right", padx=(0, 5))
 
         # Treeview
         tf = ttk.Frame(wrap, style="Card.TFrame")
@@ -11969,6 +11974,277 @@ class AttendanceApp(tk.Tk):
         wb.save(out_p)
         if messagebox.askyesno("Exported", f"Saved recovery sheet ({len(rows)} active loans, Total EMI: {tot_emi:,.2f}) to:\n{out_p}\n\nOpen now?"):
             self._open_path(out_p)
+
+    @staticmethod
+    def _parse_loan_month_header(val: object) -> str:
+        """Parse an Excel month column header (datetime, date, 'Apr-2026', '2026-04', '04/2026', etc.) into 'YYYY-MM'."""
+        if val is None:
+            return ""
+        if isinstance(val, dt_mod.datetime):
+            return f"{val.year:04d}-{val.month:02d}"
+        if isinstance(val, dt_mod.date):
+            return f"{val.year:04d}-{val.month:02d}"
+        s = str(val).strip()
+        if not s:
+            return ""
+        if re.match(r"^\d{4}-\d{2}$", s):
+            yr_i, mo_i = int(s[:4]), int(s[5:7])
+            if 2000 <= yr_i <= 2100 and 1 <= mo_i <= 12:
+                return f"{yr_i:04d}-{mo_i:02d}"
+        if re.match(r"^\d{1,2}[/-]\d{4}$", s):
+            parts = re.split(r"[/-]", s)
+            mo_i, yr_i = int(parts[0]), int(parts[1])
+            if 2000 <= yr_i <= 2100 and 1 <= mo_i <= 12:
+                return f"{yr_i:04d}-{mo_i:02d}"
+        for fmt in ("%b-%Y", "%B-%Y", "%b %Y", "%B %Y", "%b-%y", "%B-%y", "%b %y", "%Y/%m", "%Y-%m-%d", "%d-%b-%Y"):
+            try:
+                d = dt_mod.datetime.strptime(s, fmt)
+                if 2000 <= d.year <= 2100:
+                    return f"{d.year:04d}-{d.month:02d}"
+            except ValueError:
+                pass
+        return ""
+
+    def _download_loan_monthwise_template(self) -> None:
+        import openpyxl
+        from openpyxl.styles import Font as _Font, PatternFill as _PatternFill, Alignment as _Align
+        from openpyxl.utils import get_column_letter as _gcl
+        out_p = filedialog.asksaveasfilename(
+            title="Save Salary Loan Monthwise Import Template (.xlsx)",
+            initialfile="Salary_Loan_Monthwise_Template.xlsx",
+            defaultextension=".xlsx",
+            filetypes=[("Excel Workbook", "*.xlsx")],
+        )
+        if not out_p:
+            return
+        yr = dt_mod.date.today().year
+        fy_start = yr if dt_mod.date.today().month >= 4 else yr - 1
+        mo_cols: list[str] = []
+        for i in range(12):
+            m = (3 + i) % 12 + 1
+            y = fy_start + (1 if (3 + i) >= 12 else 0)
+            mo_cols.append(dt_mod.date(y, m, 1).strftime("%b-%Y"))
+        base_hdrs = [
+            "Emp ID", "Employee Name", "Company", "Branch",
+            "Interest Type", "Int Rate %", "Principal", "Tenure (Mo)",
+            "Start Date", "EMI", "Remarks",
+        ]
+        all_hdrs = base_hdrs + mo_cols
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Monthwise_Loans"
+        ws.append(all_hdrs)
+        loan_fill = _PatternFill("solid", fgColor="1E3A8A")
+        mo_fill = _PatternFill("solid", fgColor="0F766E")
+        for ci in range(1, len(all_hdrs) + 1):
+            c = ws.cell(row=1, column=ci)
+            c.font = _Font(bold=True, color="FFFFFF")
+            c.fill = loan_fill if ci <= len(base_hdrs) else mo_fill
+            c.alignment = _Align(horizontal="center", vertical="center")
+        sample_row = [
+            "1001", "Sample Employee (replace or delete)", "IAM", "Pune",
+            "none", 0, 12000, 12,
+            f"01-Apr-{fy_start}", 1000, "FY Sample Loan",
+        ] + [1000, 1000, 1000] + [0] * (len(mo_cols) - 3)
+        ws.append(sample_row)
+        for ci in range(1, len(all_hdrs) + 1):
+            ws.column_dimensions[_gcl(ci)].width = 22 if ci == 2 else (13 if ci > len(base_hdrs) else 15)
+        ws.freeze_panes = "C2"
+        wb.save(out_p)
+        if messagebox.askyesno("Template Saved", f"Saved Monthwise Loan Template to:\n{out_p}\n\nOpen now?"):
+            self._open_path(out_p)
+
+    def _import_loans_monthwise_excel(self) -> None:
+        import openpyxl
+        fp = filedialog.askopenfilename(
+            title="Import Salary Loan Records (Monthwise Format .xlsx)",
+            filetypes=[("Excel Workbook", "*.xlsx")],
+        )
+        if not fp:
+            return
+        uname = str((self.current_user or {}).get("username") or "User")
+        ok_lk, lk_msg = acquire_action_lock("loan_monthwise_import", uname)
+        if not ok_lk:
+            if not messagebox.askyesno("Action In Progress", f"{lk_msg}\n\nProceed anyway?"):
+                return
+        try:
+            # Phase 1: Parse & validate ALL rows and month columns atomically
+            wb = openpyxl.load_workbook(fp, data_only=True)
+            ws = wb.active
+            raw_hdrs = [ws.cell(1, c).value for c in range(1, ws.max_column + 1)]
+            hdr_low = [str(v or "").strip().lower() for v in raw_hdrs]
+
+            def _col(*keys: str) -> int:
+                for k in keys:
+                    for i, h in enumerate(hdr_low):
+                        if k in h and not self._parse_loan_month_header(raw_hdrs[i]):
+                            return i + 1
+                return 0
+
+            c_eid = _col("emp id", "emp_id", "employee id")
+            c_nm = _col("employee name", "name", "employee")
+            c_comp = _col("company")
+            c_br = _col("branch", "location")
+            c_type = _col("interest type", "int type", "type")
+            c_rate = _col("int rate", "rate", "interest %")
+            c_pri = _col("principal", "loan amount", "sanctioned")
+            c_ten = _col("tenure", "months")
+            c_sd = _col("start date", "disburse", "start")
+            c_emi = _col("emi")
+            c_rem = _col("remark", "note")
+
+            mo_cols: list[tuple[int, str]] = []
+            for i, rv in enumerate(raw_hdrs):
+                ym = self._parse_loan_month_header(rv)
+                if ym:
+                    mo_cols.append((i + 1, ym))
+            mo_cols.sort(key=lambda x: x[1])
+
+            if not c_nm or not c_pri:
+                wb.close()
+                raise ValueError("Excel must have 'Employee Name' and 'Principal' header columns in row 1.")
+            if not mo_cols:
+                wb.close()
+                raise ValueError("No month columns found (e.g., Apr-2026, May-2026, or 2026-04). Use 'Monthwise Template (.xlsx)' for the exact format.")
+
+            parsed_items: list[dict[str, object]] = []
+            bad_rows: list[str] = []
+            for r in range(2, ws.max_row + 1):
+                nm = str(ws.cell(r, c_nm).value or "").strip()
+                if not nm:
+                    continue
+                try:
+                    pri_v = ws.cell(r, c_pri).value
+                    if pri_v is None or float(pri_v) <= 0:
+                        continue
+                    eid = str(ws.cell(r, c_eid).value or "").strip() if c_eid else ""
+                    if eid.endswith(".0") and eid[:-2].isdigit():
+                        eid = eid[:-2]
+                    comp = str(ws.cell(r, c_comp).value or "").strip().upper() if c_comp else ""
+                    br = str(ws.cell(r, c_br).value or "").strip() if c_br else ""
+                    rate = float(ws.cell(r, c_rate).value or 0) if c_rate and ws.cell(r, c_rate).value not in (None, "") else 0.0
+                    itype = str(ws.cell(r, c_type).value or "").strip().lower() if c_type else ""
+                    if itype not in ("reducing", "flat", "none"):
+                        itype = "none" if rate <= 0 else "reducing"
+                    ten = int(float(ws.cell(r, c_ten).value or 12)) if c_ten and ws.cell(r, c_ten).value not in (None, "") else max(1, len(mo_cols))
+                    sd_raw = ws.cell(r, c_sd).value if c_sd else ""
+                    if isinstance(sd_raw, (dt_mod.datetime, dt_mod.date)):
+                        sd = sd_raw.strftime("%Y-%m-%d")
+                    else:
+                        sd = parse_dmy_to_iso(str(sd_raw or "")) or f"{mo_cols[0][1]}-01"
+                    emi_raw = ws.cell(r, c_emi).value if c_emi else None
+                    emi_ovr = float(emi_raw) if emi_raw not in (None, "") and float(emi_raw) > 0 else None
+                    rem = str(ws.cell(r, c_rem).value or "").strip() if c_rem else ""
+
+                    mo_pays: list[tuple[str, float]] = []
+                    for ci, ym in mo_cols:
+                        mv = ws.cell(r, ci).value
+                        if mv in (None, "", "-"):
+                            continue
+                        amt_m = float(mv)
+                        if amt_m > 0:
+                            mo_pays.append((ym, round(amt_m, 2)))
+                    parsed_items.append({
+                        "emp_id": eid, "name": nm, "company": comp, "branch": br,
+                        "itype": itype, "rate": rate, "principal": round(float(pri_v), 2),
+                        "tenure": ten, "start_date": sd, "emi_ovr": emi_ovr, "remarks": rem,
+                        "payments": mo_pays,
+                    })
+                except Exception as _re:
+                    bad_rows.append(f"Row {r} ({nm}): {_re}")
+            wb.close()
+            if bad_rows:
+                raise ValueError("No records imported due to invalid rows:\n" + "\n".join(bad_rows[:8]))
+            if not parsed_items:
+                messagebox.showinfo("Nothing to Import", "No valid loan rows found in the selected Excel file.")
+                return
+
+            # Pre-check existing loans & duplicate months
+            existing_loans = list_salary_loans(status="ALL")
+            exist_map: dict[tuple[str, float, str], int] = {}
+            for el in existing_loans:
+                key_e = (str(el.get("emp_id") or "").strip().upper(), round(float(el.get("principal") or 0), 2), str(el.get("start_date") or "").strip()[:10])
+                exist_map[key_e] = int(el["id"])
+
+            dup_pay_cnt = 0
+            for it in parsed_items:
+                key_e = (str(it["emp_id"]).upper(), float(it["principal"]), str(it["start_date"])[:10])
+                lid_ex = exist_map.get(key_e)
+                if lid_ex:
+                    for ym, _amt in it["payments"]:
+                        if has_loan_payment_for_month(lid_ex, ym):
+                            dup_pay_cnt += 1
+
+            skip_dups = True
+            if dup_pay_cnt > 0:
+                ans = messagebox.askyesnocancel(
+                    "Already Posted Months Detected",
+                    f"Found {dup_pay_cnt} monthwise payment(s) already recorded in the DB.\n\n"
+                    "Yes = Skip already-posted months (recommended)\n"
+                    "No = Allow duplicate entries\n"
+                    "Cancel = Abort import",
+                )
+                if ans is None:
+                    return
+                skip_dups = bool(ans)
+
+            try:
+                backup_database_snapshot("before_loan_monthwise_import")
+            except Exception as _be:
+                log_app_error("backup_before_loan_monthwise_import", _be)
+
+            created_cnt = 0
+            matched_cnt = 0
+            posted_cnt = 0
+            dup_skipped = 0
+            tot_paid_imp = 0.0
+            for it in parsed_items:
+                key_e = (str(it["emp_id"]).upper(), float(it["principal"]), str(it["start_date"])[:10])
+                lid = exist_map.get(key_e)
+                if lid:
+                    matched_cnt += 1
+                else:
+                    lid = create_salary_loan(
+                        emp_id=str(it["emp_id"]), employee_name=str(it["name"]),
+                        company=str(it["company"]), branch=str(it["branch"]),
+                        principal=float(it["principal"]), tenure_months=int(it["tenure"]),
+                        interest_rate=float(it["rate"]), interest_type=str(it["itype"]),
+                        start_date=str(it["start_date"]), remarks=str(it["remarks"]),
+                        created_by=uname, emi_override=it["emi_ovr"],
+                    )
+                    exist_map[key_e] = lid
+                    created_cnt += 1
+                for ym, amt_m in it["payments"]:
+                    if skip_dups and has_loan_payment_for_month(lid, ym):
+                        dup_skipped += 1
+                        continue
+                    pays = list_salary_loan_payments(lid)
+                    next_mo = max((int(p["month_number"]) for p in pays), default=0) + 1
+                    record_salary_loan_payment(
+                        loan_id=lid, month_number=next_mo, amount_paid=amt_m,
+                        date_received=f"{ym}-01", remarks=f"Monthwise import ({ym})",
+                        created_by=uname,
+                    )
+                    posted_cnt += 1
+                    tot_paid_imp = round(tot_paid_imp + amt_m, 2)
+
+            self._audit(
+                "LOAN_MONTHWISE_IMPORT", "Salary Loan", Path(fp).name,
+                f"created={created_cnt}, matched={matched_cnt}, posted={posted_cnt}, dup_skipped={dup_skipped}, total={tot_paid_imp:,.2f}",
+            )
+            self._refresh_salary_loans()
+            messagebox.showinfo(
+                "Monthwise Import Complete",
+                f"Loans Created: {created_cnt}  |  Existing Matched: {matched_cnt}\n"
+                f"Monthly Payments Posted: {posted_cnt}  |  Duplicates Skipped: {dup_skipped}\n"
+                f"Total Imported Paid Amount: {tot_paid_imp:,.2f}\n"
+                f"Month Columns Detected: {len(mo_cols)} ({mo_cols[0][1]} to {mo_cols[-1][1]})",
+            )
+        except Exception as exc:
+            log_app_error("import_loans_monthwise_excel", exc)
+            messagebox.showerror("Monthwise Import Error", str(exc))
+        finally:
+            release_action_lock("loan_monthwise_import", uname)
 
     def _import_loans_excel(self) -> None:
         import openpyxl
