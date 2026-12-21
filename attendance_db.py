@@ -5752,24 +5752,43 @@ def get_salary_loan_alerts(
     return {"missed": missed, "lwp_leave": lwp_leave, "closing_soon": closing_soon, "att_ym": f"{t_yr:04d}-{t_mo:02d}"}
 
 
+def has_loan_payment_for_month(loan_id: int, year_month: str, db_file: Path | None = None) -> bool:
+    """Return True if a payment is already recorded for (loan_id, YYYY-MM)."""
+    ym = _norm_ym(year_month)
+    conn = get_connection(db_file)
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM salary_loan_payments WHERE loan_id = ? AND substr(date_received, 1, 7) = ? LIMIT 1",
+            (int(loan_id), ym),
+        ).fetchone()
+        return row is not None
+    finally:
+        conn.close()
+
+
 def post_monthly_loan_deductions(
     date_received: str = "",
     company: str = "ALL",
     created_by: str = "",
+    allow_duplicate_month: bool = False,
     db_file: Path | None = None,
 ) -> dict[str, object]:
-    """Post one EMI installment for every currently Active loan matching the company filter (respects per-month overrides/skips)."""
+    """Post one EMI installment for every currently Active loan matching the company filter (respects per-month overrides/skips and duplicate YYYY-MM guard)."""
     dt_rec = (date_received or dt_mod.date.today().isoformat()).strip()
     ym = _norm_ym(dt_rec)
     loans = list_salary_loans(status="Active", company=company, db_file=db_file)
     posted = 0
     skipped = 0
+    dup_skipped = 0
     total_amt = 0.0
     errors: list[str] = []
     for ln in loans:
         lid = int(ln["id"])
         rem = float(ln.get("remaining_principal") or 0.0)
         if rem <= 0.01:
+            continue
+        if not allow_duplicate_month and has_loan_payment_for_month(lid, ym, db_file=db_file):
+            dup_skipped += 1
             continue
         pay_amt, is_ovr, rsn = get_effective_loan_emi(ln, ym, db_file=db_file)
         if pay_amt <= 0:
@@ -5790,4 +5809,4 @@ def post_monthly_loan_deductions(
             total_amt = round(total_amt + pay_amt, 2)
         except Exception as exc:
             errors.append(f"#{lid} ({ln.get('employee_name')}): {exc}")
-    return {"posted": posted, "skipped": skipped, "total_amount": total_amt, "errors": errors}
+    return {"posted": posted, "skipped": skipped, "dup_skipped": dup_skipped, "total_amount": total_amt, "errors": errors}

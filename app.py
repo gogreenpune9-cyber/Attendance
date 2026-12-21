@@ -72,6 +72,7 @@ from attendance_db import (
     HR_DOCUMENT_TYPES,
     has_admin_user,
     has_app_users,
+    has_loan_payment_for_month,
     import_db_bundle,
     is_month_locked,
     list_admin_audit_logs,
@@ -10807,6 +10808,16 @@ class AttendanceApp(tk.Tk):
                 eid_s, nm_s = [x.strip() for x in raw_e.split(" - ", 1)]
             else:
                 eid_s, nm_s = "", raw_e
+            if not eid_s:
+                if not messagebox.askyesno(
+                    "Missing Emp ID",
+                    f"No Emp ID is linked to '{nm_s}'.\n\n"
+                    "Unlinked loans will NOT appear in Payroll Loan Deduction exports, "
+                    "F&F Clearance Checklists, or Employee Documents.\n\n"
+                    "Save anyway without Emp ID?",
+                    parent=dlg,
+                ):
+                    return
             try:
                 man_emi_raw = v_emi_man.get().strip()
                 emi_ovr = float(man_emi_raw) if man_emi_raw else None
@@ -11257,8 +11268,25 @@ class AttendanceApp(tk.Tk):
             except Exception:
                 pass
             dt_iso = parse_dmy_to_iso(v_eff.get().strip()) or dt_mod.date.today().isoformat()
+            eff_ym = dt_iso[:7]
+            dup_ids = [int(p["id"]) for p in plan if float(p["emi"]) > 0 and has_loan_payment_for_month(int(p["id"]), eff_ym)]
+            skip_dups = False
+            if dup_ids:
+                ans = messagebox.askyesnocancel(
+                    "Already Posted for This Month",
+                    f"{len(dup_ids)} loan(s) already have a payment recorded for {eff_ym}:\n"
+                    f"Loan IDs: {', '.join(str(x) for x in dup_ids[:10])}{'...' if len(dup_ids) > 10 else ''}\n\n"
+                    "Yes = Skip already-posted loans (recommended)\n"
+                    "No = Post anyway (allow duplicate month)\n"
+                    "Cancel = Abort",
+                    parent=pd,
+                )
+                if ans is None:
+                    return
+                skip_dups = bool(ans)
             posted = 0
             skipped = 0
+            dup_skipped = 0
             tot = 0.0
             errs: list[str] = []
             uname = str((self.current_user or {}).get("username") or "")
@@ -11269,6 +11297,9 @@ class AttendanceApp(tk.Tk):
                     skipped += 1
                     continue
                 lid = int(item_p["id"])
+                if skip_dups and lid in dup_ids:
+                    dup_skipped += 1
+                    continue
                 pays = list_salary_loan_payments(lid)
                 next_mo = max((int(p["month_number"]) for p in pays), default=0) + 1
                 try:
@@ -11283,10 +11314,10 @@ class AttendanceApp(tk.Tk):
                     tot = round(tot + amt, 2)
                 except Exception as exc:
                     errs.append(f"#{lid}: {exc}")
-            self._audit("LOAN_BULK_POST", "Salary Loan", comp, f"date={dt_iso}, posted={posted}, skipped={skipped}, total={tot:,.2f}")
+            self._audit("LOAN_BULK_POST", "Salary Loan", comp, f"date={dt_iso}, posted={posted}, skipped={skipped}, dup_skipped={dup_skipped}, total={tot:,.2f}")
             pd.destroy()
             self._refresh_salary_loans()
-            msg = f"Posted {posted} installment(s) for {eff_lbl} (Skipped: {skipped}).\nTotal Recovered: {tot:,.2f}"
+            msg = f"Posted {posted} installment(s) for {eff_lbl} (Skipped: {skipped}, Already Posted: {dup_skipped}).\nTotal Recovered: {tot:,.2f}"
             if errs:
                 msg += "\n\nErrors:\n" + "\n".join(errs[:5])
             messagebox.showinfo("Monthly Deductions Posted", msg)
@@ -11509,6 +11540,7 @@ class AttendanceApp(tk.Tk):
         ttk.Combobox(frm, textvariable=v_st, values=["Active", "Completed", "Closed"], state="readonly").grid(row=4, column=1, sticky="ew", padx=6, pady=4)
         ttk.Label(frm, text="Remarks:", style="Card.TLabel").grid(row=5, column=0, sticky="w", pady=4)
         ttk.Entry(frm, textvariable=v_rem).grid(row=5, column=1, sticky="ew", padx=6, pady=4)
+        ttk.Label(frm, text="Priority: Posted Payment  ->  Month Override  ->  Default EMI", style="Muted.TLabel").grid(row=6, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
         def _save_ed() -> None:
             try:
@@ -11525,7 +11557,7 @@ class AttendanceApp(tk.Tk):
                 messagebox.showerror("Update Error", str(exc), parent=dlg)
 
         bf = ttk.Frame(frm, style="Card.TFrame")
-        bf.grid(row=6, column=0, columnspan=2, sticky="e", pady=(12, 0))
+        bf.grid(row=7, column=0, columnspan=2, sticky="e", pady=(10, 0))
         ttk.Button(bf, text="Cancel", style="Secondary.TButton", command=dlg.destroy).pack(side="right", padx=(6, 0))
         ttk.Button(bf, text="Save Changes", style="Primary.TButton", command=_save_ed).pack(side="right")
 
@@ -11647,8 +11679,10 @@ class AttendanceApp(tk.Tk):
             if not c_lid or not c_amt:
                 raise ValueError("Excel must have 'Loan ID' and 'Monthly EMI Deduction' (or 'Amount') header columns in row 1.")
             uname = str((self.current_user or {}).get("username") or "")
+            eff_ym = dt_iso[:7]
             posted = 0
             skipped = 0
+            dup_skipped = 0
             total = 0.0
             for r in range(2, ws.max_row + 1):
                 lid_v = ws.cell(r, c_lid).value
@@ -11663,6 +11697,9 @@ class AttendanceApp(tk.Tk):
                 if amt <= 0:
                     skipped += 1
                     continue
+                if has_loan_payment_for_month(lid, eff_ym):
+                    dup_skipped += 1
+                    continue
                 pays = list_salary_loan_payments(lid)
                 next_mo = max((int(p["month_number"]) for p in pays), default=0) + 1
                 rmk = str(ws.cell(r, c_rem).value or f"Imported recovery ({fmt_dmy(dt_iso)})").strip() if c_rem else f"Imported recovery ({fmt_dmy(dt_iso)})"
@@ -11670,11 +11707,43 @@ class AttendanceApp(tk.Tk):
                 posted += 1
                 total = round(total + amt, 2)
             wb.close()
-            self._audit("LOAN_RECOVERY_IMPORT", "Salary Loan", Path(fp).name, f"posted={posted}, skipped={skipped}, total={total:,.2f}")
+            self._audit("LOAN_RECOVERY_IMPORT", "Salary Loan", Path(fp).name, f"posted={posted}, skipped={skipped}, dup_skipped={dup_skipped}, total={total:,.2f}")
             self._refresh_salary_loans()
-            messagebox.showinfo("Recovery Imported", f"Posted {posted} payment(s) (Skipped: {skipped}).\nTotal Recovered: {total:,.2f}\nDate: {fmt_dmy(dt_iso)}")
+            messagebox.showinfo("Recovery Imported", f"Posted {posted} payment(s) (Skipped 0: {skipped}, Already Posted {eff_ym}: {dup_skipped}).\nTotal Recovered: {total:,.2f}\nDate: {fmt_dmy(dt_iso)}")
         except Exception as exc:
             messagebox.showerror("Import Error", str(exc))
+
+    @staticmethod
+    def _build_multipage_pdf(pages_cmds: list[list[str]]) -> bytes:
+        """Build a pure-Python multi-page A4 PDF (Courier /F1, Helvetica-Bold /F2)."""
+        objs: list[bytes] = []
+        # 1: Catalog, 2: Pages, 3: F1, 4: F2
+        page_ids = [5 + i * 2 for i in range(len(pages_cmds))]
+        kids_str = " ".join(f"{pid} 0 R" for pid in page_ids)
+        objs.append(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+        objs.append(f"2 0 obj\n<< /Type /Pages /Kids [{kids_str}] /Count {len(pages_cmds)} >>\nendobj\n".encode("ascii"))
+        objs.append(b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>\nendobj\n")
+        objs.append(b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n")
+        for i, cmds in enumerate(pages_cmds):
+            pid = 5 + i * 2
+            cid = pid + 1
+            stream = "\n".join(cmds).encode("latin-1", "replace")
+            objs.append(
+                f"{pid} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
+                f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents {cid} 0 R >>\nendobj\n".encode("ascii")
+            )
+            objs.append(f"{cid} 0 obj\n<< /Length {len(stream)} >>\nstream\n".encode("ascii") + stream + b"\nendstream\nendobj\n")
+        pdf = bytearray(b"%PDF-1.4\n")
+        offsets = [0]
+        for obj in objs:
+            offsets.append(len(pdf))
+            pdf.extend(obj)
+        xref_pos = len(pdf)
+        pdf.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("ascii"))
+        for off in offsets[1:]:
+            pdf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+        pdf.extend(f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii"))
+        return bytes(pdf)
 
     def _export_loan_statement_pdf(self, loan_id: int | None = None) -> None:
         from attendance_engine import _pdf_esc
@@ -11698,49 +11767,54 @@ class AttendanceApp(tk.Tk):
         if not out_p:
             return
         comp = str(loan.get("company") or "Company")
-        cmds = [
-            "0.12 0.23 0.54 rg 30 780 535 42 re f",
-            "1 1 1 rg BT /F2 13 Tf 42 798 Td (" + _pdf_esc(f"{comp} - SALARY LOAN LEDGER / STATEMENT (#{loan_id})") + ") Tj ET",
-            "0.9 0.94 1 rg BT /F1 8.5 Tf 42 785 Td (" + _pdf_esc(f"Generated: {dt_mod.date.today().strftime('%d-%b-%Y')}") + ") Tj ET",
-            "0.08 0.08 0.08 rg BT /F2 9 Tf 36 756 Td (" + _pdf_esc(f"Employee: {loan['employee_name']} (Emp ID: {loan.get('emp_id') or '-'})   |   Branch: {loan.get('branch') or '-'}") + ") Tj ET",
-            "0.08 0.08 0.08 rg BT /F1 8.5 Tf 36 740 Td (" + _pdf_esc(f"Principal: {float(loan['principal']):,.2f}   |   Rate: {loan['interest_rate']}% ({loan['interest_type']})   |   Tenure: {loan['tenure_months']}m   |   EMI: {float(loan['emi_amount']):,.2f}") + ") Tj ET",
-            "0.08 0.08 0.08 rg BT /F1 8.5 Tf 36 726 Td (" + _pdf_esc(f"Start Date: {fmt_dmy(str(loan.get('start_date') or ''))}   |   Total Paid: {float(loan['total_paid']):,.2f}   |   Remaining: {float(loan['remaining_principal']):,.2f}   |   Status: {loan['status']}") + ") Tj ET",
-            "0.12 0.23 0.54 rg BT /F2 8 Tf 36 700 Td (Mo#   Date         Amount Paid   Interest    Principal    Remaining   Remarks) Tj ET",
-            "0.2 0.2 0.2 RG 0.5 w 30 694 m 565 694 l S",
-        ]
-        y = 678
+        per_p1 = 42
+        per_pn = 48
+        chunks: list[list[dict[str, object]]] = []
         if not pays:
-            cmds.append("0.4 0.4 0.4 rg BT /F1 8.5 Tf 36 678 Td (No payments recorded yet.) Tj ET")
+            chunks.append([])
         else:
-            for p in pays[:40]:
-                line = (
-                    f"{str(p['month_number']):<5} {fmt_dmy(str(p.get('date_received') or '')):<12} "
-                    f"{float(p['amount_paid']):>11,.2f} {float(p['interest_paid']):>10,.2f} "
-                    f"{float(p['principal_paid']):>11,.2f} {float(p['remaining_principal']):>11,.2f}  {str(p.get('remarks') or '')[:22]}"
-                )
-                cmds.append(f"0.05 0.05 0.05 rg BT /F1 7.5 Tf 36 {y} Td ({_pdf_esc(line)}) Tj ET")
-                y -= 14
-        stream = "\n".join(cmds).encode("latin-1", "replace")
-        objs = [
-            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
-            b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
-            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>\nendobj\n",
-            b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>\nendobj\n",
-            b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n",
-            f"6 0 obj\n<< /Length {len(stream)} >>\nstream\n".encode("ascii") + stream + b"\nendstream\nendobj\n",
-        ]
-        pdf = bytearray(b"%PDF-1.4\n")
-        offsets = [0]
-        for obj in objs:
-            offsets.append(len(pdf))
-            pdf.extend(obj)
-        xref_pos = len(pdf)
-        pdf.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("ascii"))
-        for off in offsets[1:]:
-            pdf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
-        pdf.extend(f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii"))
-        Path(out_p).write_bytes(bytes(pdf))
-        if messagebox.askyesno("Statement Saved", f"Saved Loan Statement PDF to:\n{out_p}\n\nOpen now?"):
+            chunks.append(pays[:per_p1])
+            rest = pays[per_p1:]
+            while rest:
+                chunks.append(rest[:per_pn])
+                rest = rest[per_pn:]
+        total_pages = len(chunks)
+        pages_cmds: list[list[str]] = []
+        for p_idx, chunk in enumerate(chunks, start=1):
+            cmds = [
+                "0.12 0.23 0.54 rg 30 780 535 42 re f",
+                "1 1 1 rg BT /F2 13 Tf 42 798 Td (" + _pdf_esc(f"{comp} - SALARY LOAN LEDGER / STATEMENT (#{loan_id})") + ") Tj ET",
+                "0.9 0.94 1 rg BT /F1 8.5 Tf 42 785 Td (" + _pdf_esc(f"Generated: {dt_mod.date.today().strftime('%d-%b-%Y')}   |   Page {p_idx} of {total_pages}") + ") Tj ET",
+            ]
+            if p_idx == 1:
+                cmds.extend([
+                    "0.08 0.08 0.08 rg BT /F2 9 Tf 36 756 Td (" + _pdf_esc(f"Employee: {loan['employee_name']} (Emp ID: {loan.get('emp_id') or '-'})   |   Branch: {loan.get('branch') or '-'}") + ") Tj ET",
+                    "0.08 0.08 0.08 rg BT /F1 8.5 Tf 36 740 Td (" + _pdf_esc(f"Principal: {float(loan['principal']):,.2f}   |   Rate: {loan['interest_rate']}% ({loan['interest_type']})   |   Tenure: {loan['tenure_months']}m   |   EMI: {float(loan['emi_amount']):,.2f}") + ") Tj ET",
+                    "0.08 0.08 0.08 rg BT /F1 8.5 Tf 36 726 Td (" + _pdf_esc(f"Start Date: {fmt_dmy(str(loan.get('start_date') or ''))}   |   Total Paid: {float(loan['total_paid']):,.2f}   |   Remaining: {float(loan['remaining_principal']):,.2f}   |   Status: {loan['status']}") + ") Tj ET",
+                    "0.12 0.23 0.54 rg BT /F2 8 Tf 36 700 Td (Mo#   Date         Amount Paid   Interest    Principal    Remaining   Remarks) Tj ET",
+                    "0.2 0.2 0.2 RG 0.5 w 30 694 m 565 694 l S",
+                ])
+                y = 678
+            else:
+                cmds.extend([
+                    "0.12 0.23 0.54 rg BT /F2 8 Tf 36 756 Td (Mo#   Date         Amount Paid   Interest    Principal    Remaining   Remarks) Tj ET",
+                    "0.2 0.2 0.2 RG 0.5 w 30 750 m 565 750 l S",
+                ])
+                y = 734
+            if not chunk and p_idx == 1:
+                cmds.append("0.4 0.4 0.4 rg BT /F1 8.5 Tf 36 678 Td (No payments recorded yet.) Tj ET")
+            else:
+                for p in chunk:
+                    line = (
+                        f"{str(p['month_number']):<5} {fmt_dmy(str(p.get('date_received') or '')):<12} "
+                        f"{float(p['amount_paid']):>11,.2f} {float(p['interest_paid']):>10,.2f} "
+                        f"{float(p['principal_paid']):>11,.2f} {float(p['remaining_principal']):>11,.2f}  {str(p.get('remarks') or '')[:22]}"
+                    )
+                    cmds.append(f"0.05 0.05 0.05 rg BT /F1 7.5 Tf 36 {y} Td ({_pdf_esc(line)}) Tj ET")
+                    y -= 14
+            pages_cmds.append(cmds)
+        Path(out_p).write_bytes(self._build_multipage_pdf(pages_cmds))
+        if messagebox.askyesno("Statement Saved", f"Saved {total_pages}-page Loan Statement PDF to:\n{out_p}\n\nOpen now?"):
             self._open_path(out_p)
 
     def _show_ff_clearance_dialog(self, targets: list[tuple[str, str]]) -> None:
@@ -12030,43 +12104,30 @@ class AttendanceApp(tk.Tk):
             cp = str(r.get("company") or "GENERAL").strip().upper() or "GENERAL"
             by_comp.setdefault(cp, []).append(r)
         saved: list[str] = []
+        per_page = 48
         for cp, c_rows in by_comp.items():
-            cmds = [
-                "0.12 0.23 0.54 rg 30 780 535 40 re f",
-                "1 1 1 rg BT /F2 13 Tf 42 796 Td (" + _pdf_esc(f"Salary Loan Summary - {cp}") + ") Tj ET",
-                "0.12 0.23 0.54 rg BT /F2 8 Tf 34 758 Td (ID    Emp       Name                        Principal     Paid      Remaining   Status) Tj ET",
-                "0.2 0.2 0.2 RG 0.5 w 30 752 m 565 752 l S",
-            ]
-            y = 736
-            for r in c_rows[:45]:
-                line = (
-                    f"{str(r['id']):<5} {str(r.get('emp_id') or '-'):<9} {str(r.get('employee_name') or '')[:24]:<26} "
-                    f"{float(r.get('principal') or 0):>10.2f} {float(r.get('total_paid') or 0):>10.2f} "
-                    f"{float(r.get('remaining_principal') or 0):>10.2f}  {str(r.get('status') or '')}"
-                )
-                cmds.append(f"0.05 0.05 0.05 rg BT /F1 8 Tf 34 {y} Td ({_pdf_esc(line)}) Tj ET")
-                y -= 14
-            stream = "\n".join(cmds).encode("latin-1", "replace")
-            objs = [
-                b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
-                b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
-                b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>\nendobj\n",
-                b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>\nendobj\n",
-                b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n",
-                f"6 0 obj\n<< /Length {len(stream)} >>\nstream\n".encode("ascii") + stream + b"\nendstream\nendobj\n",
-            ]
-            pdf = bytearray(b"%PDF-1.4\n")
-            offsets = [0]
-            for obj in objs:
-                offsets.append(len(pdf))
-                pdf.extend(obj)
-            xref_pos = len(pdf)
-            pdf.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("ascii"))
-            for off in offsets[1:]:
-                pdf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
-            pdf.extend(f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii"))
+            chunks = [c_rows[i:i + per_page] for i in range(0, len(c_rows), per_page)] or [[]]
+            tot_pg = len(chunks)
+            pages_cmds: list[list[str]] = []
+            for p_idx, chunk in enumerate(chunks, start=1):
+                cmds = [
+                    "0.12 0.23 0.54 rg 30 780 535 40 re f",
+                    "1 1 1 rg BT /F2 13 Tf 42 796 Td (" + _pdf_esc(f"Salary Loan Summary - {cp} (Page {p_idx} of {tot_pg})") + ") Tj ET",
+                    "0.12 0.23 0.54 rg BT /F2 8 Tf 34 758 Td (ID    Emp       Name                        Principal     Paid      Remaining   Status) Tj ET",
+                    "0.2 0.2 0.2 RG 0.5 w 30 752 m 565 752 l S",
+                ]
+                y = 736
+                for r in chunk:
+                    line = (
+                        f"{str(r['id']):<5} {str(r.get('emp_id') or '-'):<9} {str(r.get('employee_name') or '')[:24]:<26} "
+                        f"{float(r.get('principal') or 0):>10.2f} {float(r.get('total_paid') or 0):>10.2f} "
+                        f"{float(r.get('remaining_principal') or 0):>10.2f}  {str(r.get('status') or '')}"
+                    )
+                    cmds.append(f"0.05 0.05 0.05 rg BT /F1 8 Tf 34 {y} Td ({_pdf_esc(line)}) Tj ET")
+                    y -= 14
+                pages_cmds.append(cmds)
             out_f = Path(folder) / f"Loan_Summary_{re.sub(r'[^A-Za-z0-9_-]', '_', cp)}.pdf"
-            out_f.write_bytes(bytes(pdf))
+            out_f.write_bytes(self._build_multipage_pdf(pages_cmds))
             saved.append(str(out_f))
         messagebox.showinfo("Exported", f"Saved {len(saved)} PDF(s) to:\n{folder}")
 
