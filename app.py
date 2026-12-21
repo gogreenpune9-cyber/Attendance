@@ -10717,6 +10717,7 @@ class AttendanceApp(tk.Tk):
         v_pri = tk.StringVar()
         v_ten = tk.StringVar(value="12")
         v_sdate = tk.StringVar(value=dt_mod.date.today().strftime("%d-%b-%Y"))
+        v_emi_man = tk.StringVar()
         v_rem = tk.StringVar()
         v_emi_lbl = tk.StringVar(value="Estimated EMI: -")
 
@@ -10747,11 +10748,13 @@ class AttendanceApp(tk.Tk):
         ttk.Entry(frm, textvariable=v_pri).grid(row=5, column=1, sticky="ew", padx=6, pady=4)
         ttk.Label(frm, text="Tenure (Months) *:", style="Card.TLabel").grid(row=6, column=0, sticky="w", pady=4)
         ttk.Entry(frm, textvariable=v_ten).grid(row=6, column=1, sticky="ew", padx=6, pady=4)
-        ttk.Label(frm, text="Start Date:", style="Card.TLabel").grid(row=7, column=0, sticky="w", pady=4)
+        ttk.Label(frm, text="Effective Start Date:", style="Card.TLabel").grid(row=7, column=0, sticky="w", pady=4)
         self._make_date_entry(frm, v_sdate).grid(row=7, column=1, sticky="ew", padx=6, pady=4)
-        ttk.Label(frm, text="Remarks:", style="Card.TLabel").grid(row=8, column=0, sticky="w", pady=4)
-        ttk.Entry(frm, textvariable=v_rem).grid(row=8, column=1, sticky="ew", padx=6, pady=4)
-        ttk.Label(frm, textvariable=v_emi_lbl, style="Card.TLabel", font=("Segoe UI", 9, "bold")).grid(row=9, column=0, columnspan=2, sticky="w", pady=(8, 4))
+        ttk.Label(frm, text="Manual EMI (blank=auto):", style="Card.TLabel").grid(row=8, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=v_emi_man).grid(row=8, column=1, sticky="ew", padx=6, pady=4)
+        ttk.Label(frm, text="Remarks:", style="Card.TLabel").grid(row=9, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=v_rem).grid(row=9, column=1, sticky="ew", padx=6, pady=4)
+        ttk.Label(frm, textvariable=v_emi_lbl, style="Card.TLabel", font=("Segoe UI", 9, "bold")).grid(row=10, column=0, columnspan=2, sticky="w", pady=(8, 4))
 
         def _update_emi(*_a) -> None:
             try:
@@ -10779,6 +10782,8 @@ class AttendanceApp(tk.Tk):
             else:
                 eid_s, nm_s = "", raw_e
             try:
+                man_emi_raw = v_emi_man.get().strip()
+                emi_ovr = float(man_emi_raw) if man_emi_raw else None
                 lid = create_salary_loan(
                     emp_id=eid_s,
                     employee_name=nm_s,
@@ -10791,6 +10796,7 @@ class AttendanceApp(tk.Tk):
                     start_date=parse_dmy_to_iso(v_sdate.get().strip()),
                     remarks=v_rem.get().strip(),
                     created_by=str((self.current_user or {}).get("username") or ""),
+                    emi_override=emi_ovr,
                 )
                 self._audit("CREATED", "Salary Loan", f"#{lid} {nm_s}", f"Principal={v_pri.get()}, Tenure={v_ten.get()}m")
                 dlg.destroy()
@@ -10799,7 +10805,7 @@ class AttendanceApp(tk.Tk):
                 messagebox.showerror("Save Error", str(exc), parent=dlg)
 
         bf = ttk.Frame(frm, style="Card.TFrame")
-        bf.grid(row=10, column=0, columnspan=2, sticky="e", pady=(10, 0))
+        bf.grid(row=11, column=0, columnspan=2, sticky="e", pady=(10, 0))
         ttk.Button(bf, text="Cancel", style="Secondary.TButton", command=dlg.destroy).pack(side="right", padx=(6, 0))
         ttk.Button(bf, text="Save Loan", style="Primary.TButton", command=_save_loan).pack(side="right")
 
@@ -11025,26 +11031,100 @@ class AttendanceApp(tk.Tk):
 
     def _post_monthly_loan_deductions_ui(self) -> None:
         comp = self.loan_comp_var.get().strip() or "ALL"
-        active_cnt = len(list_salary_loans(status="Active", company=comp))
-        if not active_cnt:
+        loans = list_salary_loans(status="Active", company=comp)
+        if not loans:
             messagebox.showinfo("No Active Loans", f"No active loans found for {comp}.")
             return
-        if not messagebox.askyesno(
-            "Post Monthly Deductions",
-            f"Post 1 EMI installment for all {active_cnt} Active loan(s) ({comp}) dated {dt_mod.date.today().strftime('%d-%b-%Y')}?",
-        ):
-            return
-        res = post_monthly_loan_deductions(
-            date_received=dt_mod.date.today().isoformat(),
-            company=comp,
-            created_by=str((self.current_user or {}).get("username") or ""),
-        )
-        self._audit("LOAN_BULK_POST", "Salary Loan", comp, f"posted={res['posted']}, total={res['total_amount']:,.2f}")
-        self._refresh_salary_loans()
-        msg = f"Posted {res['posted']} installment(s).\nTotal Recovered: {res['total_amount']:,.2f}"
-        if res["errors"]:
-            msg += "\n\nErrors:\n" + "\n".join(res["errors"][:5])
-        messagebox.showinfo("Monthly Deductions Posted", msg)
+
+        pd = tk.Toplevel(self)
+        pd.title(f"Post Monthly Loan Deductions — {comp}")
+        self._setup_modal_dialog(pd, width=720, height=440, allow_minmax=True)
+        frm = ttk.Frame(pd, style="Card.TFrame", padding=12)
+        frm.pack(fill="both", expand=True)
+
+        top = ttk.Frame(frm, style="Card.TFrame")
+        top.pack(fill="x", pady=(0, 8))
+        v_eff = tk.StringVar(value=dt_mod.date.today().strftime("%d-%b-%Y"))
+        ttk.Label(top, text="Effective Date:", style="Card.TLabel").pack(side="left")
+        self._make_date_entry(top, v_eff).pack(side="left", padx=(6, 12))
+        ttk.Label(top, text="Double-click any row to edit EMI amount manually for this month.", style="Muted.TLabel").pack(side="left")
+
+        bf = ttk.Frame(frm, style="Card.TFrame")
+        bf.pack(side="bottom", fill="x", pady=(8, 0))
+
+        tr = ttk.Treeview(frm, columns=("id", "emp", "comp", "rem", "emi"), show="headings", style="Modern.Treeview", selectmode="browse")
+        for c, h, w in (("id", "Loan ID", 65), ("emp", "Employee", 200), ("comp", "Company", 80), ("rem", "Remaining", 105), ("emi", "EMI for This Month", 125)):
+            tr.heading(c, text=h)
+            tr.column(c, width=w, anchor="e" if c in ("rem", "emi") else "center")
+        tr.pack(fill="both", expand=True)
+
+        plan: list[dict[str, object]] = []
+        for ln in loans:
+            rem_v = float(ln.get("remaining_principal") or 0.0)
+            if rem_v <= 0.01:
+                continue
+            emi_v = round(min(float(ln.get("emi_amount") or 0.0), rem_v) if str(ln.get("interest_type")) == "none" else float(ln.get("emi_amount") or 0.0), 2)
+            plan.append({"id": int(ln["id"]), "emp": f"{ln.get('emp_id') or ''} - {ln['employee_name']}", "comp": ln.get("company", ""), "rem": rem_v, "emi": emi_v})
+            tr.insert("", "end", iid=f"pl_{len(plan)-1}", values=(plan[-1]["id"], plan[-1]["emp"], plan[-1]["comp"], f"{rem_v:,.2f}", f"{emi_v:,.2f}"))
+
+        def _edit_emi(_e=None) -> None:
+            sel_p = tr.selection()
+            if not sel_p:
+                return
+            idx_p = int(sel_p[0].split("_")[1])
+            item_p = plan[idx_p]
+            from tkinter import simpledialog
+            nv = simpledialog.askstring(
+                "Edit EMI Amount",
+                f"Loan #{item_p['id']} — {item_p['emp']}\nRemaining Principal: {item_p['rem']:,.2f}\nEnter EMI amount for effective month (0 = skip):",
+                initialvalue=f"{float(item_p['emi']):.2f}",
+                parent=pd,
+            )
+            if nv is None:
+                return
+            try:
+                val = max(0.0, float(nv.strip() or 0))
+                item_p["emi"] = round(val, 2)
+                tr.item(sel_p[0], values=(item_p["id"], item_p["emp"], item_p["comp"], f"{item_p['rem']:,.2f}", f"{val:,.2f}"))
+            except ValueError:
+                messagebox.showerror("Invalid Amount", "Enter a valid number.", parent=pd)
+
+        tr.bind("<Double-1>", _edit_emi)
+
+        def _confirm_post() -> None:
+            dt_iso = parse_dmy_to_iso(v_eff.get().strip()) or dt_mod.date.today().isoformat()
+            posted = 0
+            tot = 0.0
+            errs: list[str] = []
+            uname = str((self.current_user or {}).get("username") or "")
+            eff_lbl = fmt_dmy(dt_iso)
+            for item_p in plan:
+                amt = float(item_p["emi"])
+                if amt <= 0:
+                    continue
+                lid = int(item_p["id"])
+                pays = list_salary_loan_payments(lid)
+                next_mo = max((int(p["month_number"]) for p in pays), default=0) + 1
+                try:
+                    record_salary_loan_payment(
+                        loan_id=lid, month_number=next_mo, amount_paid=amt,
+                        date_received=dt_iso, remarks=f"Monthly deduction ({eff_lbl})", created_by=uname,
+                    )
+                    posted += 1
+                    tot = round(tot + amt, 2)
+                except Exception as exc:
+                    errs.append(f"#{lid}: {exc}")
+            self._audit("LOAN_BULK_POST", "Salary Loan", comp, f"date={dt_iso}, posted={posted}, total={tot:,.2f}")
+            pd.destroy()
+            self._refresh_salary_loans()
+            msg = f"Posted {posted} installment(s) for {eff_lbl}.\nTotal Recovered: {tot:,.2f}"
+            if errs:
+                msg += "\n\nErrors:\n" + "\n".join(errs[:5])
+            messagebox.showinfo("Monthly Deductions Posted", msg)
+
+        ttk.Button(bf, text="Edit Selected EMI...", style="Secondary.TButton", command=_edit_emi).pack(side="left")
+        ttk.Button(bf, text="Cancel", style="Secondary.TButton", command=pd.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(bf, text="Post Deductions Now", style="Primary.TButton", command=_confirm_post).pack(side="right")
 
     def _export_loan_recovery_excel(self) -> None:
         import openpyxl

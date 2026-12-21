@@ -4843,6 +4843,7 @@ def create_salary_loan(
     start_date: str = "",
     remarks: str = "",
     created_by: str = "",
+    emi_override: float | None = None,
     db_file: Path | None = None,
 ) -> int:
     """Create a new employee salary loan in the shared attendance database."""
@@ -4859,7 +4860,7 @@ def create_salary_loan(
     if itype not in ("reducing", "flat", "none"):
         itype = "reducing"
     rate = 0.0 if itype == "none" else max(0.0, float(interest_rate or 0.0))
-    emi = calc_loan_emi(p, rate, n, itype)
+    emi = round(float(emi_override), 2) if (emi_override is not None and float(emi_override) > 0) else calc_loan_emi(p, rate, n, itype)
     now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
     sd = (start_date or dt_mod.date.today().isoformat()).strip()
     conn = get_connection(db_file)
