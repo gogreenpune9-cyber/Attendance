@@ -23,6 +23,7 @@ from version import APP_VERSION
 
 from attendance_db import (
     ALL_APP_PERMISSIONS,
+    acquire_action_lock,
     add_comp_off,
     add_deviation,
     add_hr_lookup_value,
@@ -92,6 +93,7 @@ from attendance_db import (
     list_skipped_generation_employees,
     lock_month,
     log_admin_action,
+    log_app_error,
     log_sent_email,
     mark_deviations_complete,
     mark_employee_active_db,
@@ -103,6 +105,7 @@ from attendance_db import (
     query_final_attendance_summary,
     record_employee_transfer,
     record_salary_loan_payment,
+    release_action_lock,
     remove_skipped_generation_employees,
     reset_app_user_password,
     save_hr_employee_document,
@@ -260,7 +263,13 @@ class AttendanceApp(tk.Tk):
     def __init__(self) -> None:
         _enable_dpi_awareness()
         super().__init__()
-        self.title(f"AttendanceGen v{APP_VERSION}")
+        try:
+            _run_exe = Path(sys.executable) if getattr(sys, "frozen", False) else Path(__file__).resolve()
+            _bld_dt = dt_mod.datetime.fromtimestamp(_run_exe.stat().st_mtime).strftime("%d-%b-%Y")
+            _src_tag = f"{_run_exe.parent.name} • {_bld_dt}"
+        except Exception:
+            _src_tag = ""
+        self.title(f"AttendanceGen v{APP_VERSION}" + (f"  [{_src_tag}]" if _src_tag else ""))
         self.geometry("1180x760")
         self.minsize(1050, 680)
         self.configure(bg=BG_APP)
@@ -11058,6 +11067,7 @@ class AttendanceApp(tk.Tk):
         ov_bf.pack(fill="x", pady=(6, 0))
         ttk.Button(ov_bf, text="+ Set / Edit Month EMI", style="Primary.TButton", command=lambda: _set_ovr(False)).pack(side="left", padx=(0, 6))
         ttk.Button(ov_bf, text="Skip Month (0)", style="Secondary.TButton", command=lambda: _set_ovr(True)).pack(side="left", padx=(0, 6))
+        ttk.Label(ov_bf, text="Priority: Posted Payment -> Month Override -> Default EMI", style="Muted.TLabel").pack(side="left", padx=(10, 0))
         ttk.Button(ov_bf, text="Remove Override", style="Danger.TButton", command=_del_ovr).pack(side="right")
         _reload_ovrs()
 
@@ -11263,10 +11273,15 @@ class AttendanceApp(tk.Tk):
         tr.bind("<Double-1>", _edit_emi)
 
         def _confirm_post() -> None:
+            uname = str((self.current_user or {}).get("username") or "User")
+            ok_lk, lk_msg = acquire_action_lock("loan_bulk_post", uname)
+            if not ok_lk:
+                if not messagebox.askyesno("Action In Progress", f"{lk_msg}\n\nProceed anyway? (Risk of simultaneous Nextcloud write)", parent=pd):
+                    return
             try:
                 backup_database_snapshot("before_loan_bulk_post")
-            except Exception:
-                pass
+            except Exception as _be:
+                log_app_error("backup_before_loan_bulk_post", _be)
             dt_iso = parse_dmy_to_iso(v_eff.get().strip()) or dt_mod.date.today().isoformat()
             eff_ym = dt_iso[:7]
             dup_ids = [int(p["id"]) for p in plan if float(p["emi"]) > 0 and has_loan_payment_for_month(int(p["id"]), eff_ym)]
@@ -11315,6 +11330,7 @@ class AttendanceApp(tk.Tk):
                 except Exception as exc:
                     errs.append(f"#{lid}: {exc}")
             self._audit("LOAN_BULK_POST", "Salary Loan", comp, f"date={dt_iso}, posted={posted}, skipped={skipped}, dup_skipped={dup_skipped}, total={tot:,.2f}")
+            release_action_lock("loan_bulk_post", uname)
             pd.destroy()
             self._refresh_salary_loans()
             msg = f"Posted {posted} installment(s) for {eff_lbl} (Skipped: {skipped}, Already Posted: {dup_skipped}).\nTotal Recovered: {tot:,.2f}"
@@ -11659,11 +11675,14 @@ class AttendanceApp(tk.Tk):
         if not eff_in:
             return
         dt_iso = parse_dmy_to_iso(eff_in.strip()) or dt_mod.date.today().isoformat()
+        eff_ym = dt_iso[:7]
+        uname = str((self.current_user or {}).get("username") or "User")
+        ok_lk, lk_msg = acquire_action_lock("loan_recovery_import", uname)
+        if not ok_lk:
+            if not messagebox.askyesno("Action In Progress", f"{lk_msg}\n\nProceed anyway?"):
+                return
         try:
-            backup_database_snapshot("before_loan_recovery_import")
-        except Exception:
-            pass
-        try:
+            # Phase 1: Parse & validate ALL rows before writing anything (atomic import)
             wb = openpyxl.load_workbook(fp, data_only=True)
             ws = wb.active
             hdr = [str(ws.cell(1, c).value or "").strip().lower() for c in range(1, ws.max_column + 1)]
@@ -11677,13 +11696,11 @@ class AttendanceApp(tk.Tk):
             c_amt = _col("emi", "deduction", "actual", "amount", "paid")
             c_rem = _col("remark")
             if not c_lid or not c_amt:
+                wb.close()
                 raise ValueError("Excel must have 'Loan ID' and 'Monthly EMI Deduction' (or 'Amount') header columns in row 1.")
-            uname = str((self.current_user or {}).get("username") or "")
-            eff_ym = dt_iso[:7]
-            posted = 0
+            parsed_rows: list[tuple[int, float, str]] = []
+            bad_rows: list[str] = []
             skipped = 0
-            dup_skipped = 0
-            total = 0.0
             for r in range(2, ws.max_row + 1):
                 lid_v = ws.cell(r, c_lid).value
                 amt_v = ws.cell(r, c_amt).value
@@ -11693,25 +11710,56 @@ class AttendanceApp(tk.Tk):
                     lid = int(float(lid_v))
                     amt = float(amt_v or 0)
                 except ValueError:
+                    bad_rows.append(f"Row {r}: invalid Loan ID ({lid_v}) or amount ({amt_v})")
                     continue
                 if amt <= 0:
                     skipped += 1
                     continue
-                if has_loan_payment_for_month(lid, eff_ym):
+                rmk = str(ws.cell(r, c_rem).value or f"Imported recovery ({fmt_dmy(dt_iso)})").strip() if c_rem else f"Imported recovery ({fmt_dmy(dt_iso)})"
+                parsed_rows.append((lid, amt, rmk))
+            wb.close()
+            if bad_rows:
+                raise ValueError("No records imported due to invalid rows:\n" + "\n".join(bad_rows[:8]))
+
+            dup_ids = [lid for lid, _a, _rm in parsed_rows if has_loan_payment_for_month(lid, eff_ym)]
+            skip_dups = False
+            if dup_ids:
+                ans = messagebox.askyesnocancel(
+                    "Already Posted for This Month",
+                    f"{len(dup_ids)} loan(s) in this sheet already have a payment for {eff_ym}.\n\n"
+                    "Yes = Skip already-posted loans (recommended)\n"
+                    "No = Allow duplicate entry for this month\n"
+                    "Cancel = Abort import",
+                )
+                if ans is None:
+                    return
+                skip_dups = bool(ans)
+
+            try:
+                backup_database_snapshot("before_loan_recovery_import")
+            except Exception as _be:
+                log_app_error("backup_before_loan_recovery_import", _be)
+
+            posted = 0
+            dup_skipped = 0
+            total = 0.0
+            for lid, amt, rmk in parsed_rows:
+                if skip_dups and lid in dup_ids:
                     dup_skipped += 1
                     continue
                 pays = list_salary_loan_payments(lid)
                 next_mo = max((int(p["month_number"]) for p in pays), default=0) + 1
-                rmk = str(ws.cell(r, c_rem).value or f"Imported recovery ({fmt_dmy(dt_iso)})").strip() if c_rem else f"Imported recovery ({fmt_dmy(dt_iso)})"
                 record_salary_loan_payment(lid, next_mo, amt, date_received=dt_iso, remarks=rmk, created_by=uname)
                 posted += 1
                 total = round(total + amt, 2)
-            wb.close()
             self._audit("LOAN_RECOVERY_IMPORT", "Salary Loan", Path(fp).name, f"posted={posted}, skipped={skipped}, dup_skipped={dup_skipped}, total={total:,.2f}")
             self._refresh_salary_loans()
             messagebox.showinfo("Recovery Imported", f"Posted {posted} payment(s) (Skipped 0: {skipped}, Already Posted {eff_ym}: {dup_skipped}).\nTotal Recovered: {total:,.2f}\nDate: {fmt_dmy(dt_iso)}")
         except Exception as exc:
+            log_app_error("import_loan_recovery_excel", exc)
             messagebox.showerror("Import Error", str(exc))
+        finally:
+            release_action_lock("loan_recovery_import", uname)
 
     @staticmethod
     def _build_multipage_pdf(pages_cmds: list[list[str]]) -> bytes:
@@ -11930,7 +11978,13 @@ class AttendanceApp(tk.Tk):
         )
         if not fp:
             return
+        uname = str((self.current_user or {}).get("username") or "User")
+        ok_lk, lk_msg = acquire_action_lock("loan_excel_import", uname)
+        if not ok_lk:
+            if not messagebox.askyesno("Action In Progress", f"{lk_msg}\n\nProceed anyway?"):
+                return
         try:
+            # Phase 1: Parse & validate ALL rows before writing anything (atomic import)
             wb = openpyxl.load_workbook(fp, data_only=True)
             ws = wb.active
             hdr = [str(ws.cell(1, c).value or "").strip().lower() for c in range(1, ws.max_column + 1)]
@@ -11951,36 +12005,50 @@ class AttendanceApp(tk.Tk):
             c_sd = _col("start", "date")
             c_rem = _col("remark")
             if not c_nm or not c_pri:
+                wb.close()
                 raise ValueError("Excel must have 'Employee Name' and 'Principal' header columns in row 1.")
-            uname = str((self.current_user or {}).get("username") or "")
-            try:
-                backup_database_snapshot("before_loan_excel_import")
-            except Exception:
-                pass
-            added = 0
+            parsed_loans: list[tuple] = []
+            bad_rows: list[str] = []
             for r in range(2, ws.max_row + 1):
                 nm = str(ws.cell(r, c_nm).value or "").strip()
                 if not nm:
                     continue
-                pri_v = ws.cell(r, c_pri).value
-                if pri_v is None or float(pri_v) <= 0:
-                    continue
-                eid = str(ws.cell(r, c_eid).value or "").strip() if c_eid else ""
-                comp = str(ws.cell(r, c_comp).value or "").strip() if c_comp else ""
-                br = str(ws.cell(r, c_br).value or "").strip() if c_br else ""
-                ten = int(float(ws.cell(r, c_ten).value or 12)) if c_ten and ws.cell(r, c_ten).value else 12
-                rate = float(ws.cell(r, c_rate).value or 0) if c_rate and ws.cell(r, c_rate).value is not None else 0.0
-                it = str(ws.cell(r, c_type).value or "none").strip().lower() if c_type else ("none" if rate <= 0 else "reducing")
-                sd = parse_dmy_to_iso(str(ws.cell(r, c_sd).value or "")) if c_sd else dt_mod.date.today().isoformat()
-                rem = str(ws.cell(r, c_rem).value or "").strip() if c_rem else ""
-                create_salary_loan(eid, nm, comp, br, float(pri_v), ten, rate, it, sd, rem, created_by=uname)
-                added += 1
+                try:
+                    pri_v = ws.cell(r, c_pri).value
+                    if pri_v is None or float(pri_v) <= 0:
+                        continue
+                    eid = str(ws.cell(r, c_eid).value or "").strip() if c_eid else ""
+                    comp = str(ws.cell(r, c_comp).value or "").strip() if c_comp else ""
+                    br = str(ws.cell(r, c_br).value or "").strip() if c_br else ""
+                    ten = int(float(ws.cell(r, c_ten).value or 12)) if c_ten and ws.cell(r, c_ten).value else 12
+                    rate = float(ws.cell(r, c_rate).value or 0) if c_rate and ws.cell(r, c_rate).value is not None else 0.0
+                    it = str(ws.cell(r, c_type).value or "none").strip().lower() if c_type else ("none" if rate <= 0 else "reducing")
+                    sd = parse_dmy_to_iso(str(ws.cell(r, c_sd).value or "")) if c_sd else dt_mod.date.today().isoformat()
+                    rem = str(ws.cell(r, c_rem).value or "").strip() if c_rem else ""
+                    parsed_loans.append((eid, nm, comp, br, float(pri_v), ten, rate, it, sd, rem))
+                except Exception as _re:
+                    bad_rows.append(f"Row {r} ({nm}): {_re}")
             wb.close()
+            if bad_rows:
+                raise ValueError("No loans imported due to invalid rows:\n" + "\n".join(bad_rows[:8]))
+
+            try:
+                backup_database_snapshot("before_loan_excel_import")
+            except Exception as _be:
+                log_app_error("backup_before_loan_excel_import", _be)
+
+            added = 0
+            for eid, nm, comp, br, pri_f, ten, rate, it, sd, rem in parsed_loans:
+                create_salary_loan(eid, nm, comp, br, pri_f, ten, rate, it, sd, rem, created_by=uname)
+                added += 1
             self._audit("IMPORTED", "Salary Loan", Path(fp).name, f"added={added}")
             self._refresh_salary_loans()
             messagebox.showinfo("Import Complete", f"Imported {added} salary loan record(s).")
         except Exception as exc:
+            log_app_error("import_loans_excel", exc)
             messagebox.showerror("Import Error", str(exc))
+        finally:
+            release_action_lock("loan_excel_import", uname)
 
     def _send_selected_loan_mail(self) -> None:
         sel = self.loan_tree.selection()

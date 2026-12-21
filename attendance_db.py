@@ -660,6 +660,17 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS app_locks (
+            action_key TEXT PRIMARY KEY,
+            locked_by TEXT NOT NULL,
+            host_name TEXT NOT NULL DEFAULT '',
+            locked_at TEXT NOT NULL,
+            expires_at REAL NOT NULL
+        )
+        """
+    )
     for idx_sql in (
         "CREATE INDEX IF NOT EXISTS idx_att_ym_comp ON attendance_records(year, month, company)",
         "CREATE INDEX IF NOT EXISTS idx_att_emp_ym ON attendance_records(emp_id, year, month)",
@@ -4753,32 +4764,49 @@ def sync_db_safe(
             result["conflicts_archived"] = [str(p) for p in archived]
 
         m_setting = str(mirror_dir).strip() if mirror_dir is not None else get_mirror_db_setting()
+        target_mirror: Path | None = None
         if m_setting:
             m_path = Path(m_setting)
-            target_mirror = m_path if m_path.suffix.lower() == ".db" else (m_path / src.name)
+            cand = m_path if m_path.suffix.lower() == ".db" else (m_path / src.name)
+            same_phys = False
+            try:
+                if cand.exists() and src.exists():
+                    same_phys = os.path.samefile(src, cand)
+                else:
+                    same_phys = cand.resolve() == src.resolve()
+            except Exception:
+                same_phys = cand.resolve() == src.resolve()
+            if not same_phys:
+                target_mirror = cand
+            else:
+                result["mirror_db"] = str(cand)
+        if target_mirror is None:
+            # Fallback to an independent non-cloud local backup directory
+            local_base = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "AttendanceGen" / "Backups"
+            target_mirror = local_base / src.name
             result["mirror_db"] = str(target_mirror)
-            if target_mirror.resolve() != src.resolve():
-                target_mirror.parent.mkdir(parents=True, exist_ok=True)
-                tmp_mirror = target_mirror.with_suffix(".db.tmp")
-                if tmp_mirror.exists():
-                    try:
-                        tmp_mirror.unlink()
-                    except Exception:
-                        pass
-                s_conn = sqlite3.connect(str(src), timeout=30.0)
-                d_conn = sqlite3.connect(str(tmp_mirror), timeout=30.0)
+        if target_mirror.resolve() != src.resolve():
+            target_mirror.parent.mkdir(parents=True, exist_ok=True)
+            tmp_mirror = target_mirror.with_suffix(".db.tmp")
+            if tmp_mirror.exists():
                 try:
-                    s_conn.backup(d_conn)
-                    d_conn.commit()
-                    m_qc = d_conn.execute("PRAGMA quick_check;").fetchone()
-                    if not m_qc or str(m_qc[0]).lower() != "ok":
-                        raise RuntimeError(f"Mirror integrity check failed: {m_qc}")
-                finally:
-                    d_conn.close()
-                    s_conn.close()
-                os.replace(str(tmp_mirror), str(target_mirror))
-                result["mirror_synced"] = True
-                result["mirror_size"] = target_mirror.stat().st_size
+                    tmp_mirror.unlink()
+                except Exception:
+                    pass
+            s_conn = sqlite3.connect(str(src), timeout=30.0)
+            d_conn = sqlite3.connect(str(tmp_mirror), timeout=30.0)
+            try:
+                s_conn.backup(d_conn)
+                d_conn.commit()
+                m_qc = d_conn.execute("PRAGMA quick_check;").fetchone()
+                if not m_qc or str(m_qc[0]).lower() != "ok":
+                    raise RuntimeError(f"Mirror integrity check failed: {m_qc}")
+            finally:
+                d_conn.close()
+                s_conn.close()
+            os.replace(str(tmp_mirror), str(target_mirror))
+            result["mirror_synced"] = True
+            result["mirror_size"] = target_mirror.stat().st_size
 
         result["ok"] = result["integrity"].lower() == "ok"
         return result
@@ -5750,6 +5778,82 @@ def get_salary_loan_alerts(
                 })
 
     return {"missed": missed, "lwp_leave": lwp_leave, "closing_soon": closing_soon, "att_ym": f"{t_yr:04d}-{t_mo:02d}"}
+
+
+def log_app_error(context: str, exc: BaseException | str) -> str:
+    """Append an error entry to the rotating local error log (%LOCALAPPDATA%\\AttendanceGen\\error.log)."""
+    try:
+        log_dir = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "AttendanceGen"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_file = log_dir / "error.log"
+        if log_file.exists() and log_file.stat().st_size > 1_048_576:
+            old_f = log_dir / "error.log.old"
+            if old_f.exists():
+                old_f.unlink()
+            log_file.replace(old_f)
+        ts = dt_mod.datetime.now().isoformat(timespec="seconds")
+        entry = f"[{ts}] {context}: {exc}\n"
+        with log_file.open("a", encoding="utf-8", errors="replace") as fh:
+            fh.write(entry)
+        return str(log_file)
+    except Exception:
+        return ""
+
+
+def acquire_action_lock(
+    action_key: str,
+    user_name: str = "User",
+    ttl_seconds: int = 300,
+    db_file: Path | None = None,
+) -> tuple[bool, str]:
+    """Try to acquire a lightweight advisory lock in shared DB to warn on simultaneous Nextcloud edits."""
+    import socket as _sock
+    now_ts = time.time()
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    host = _sock.gethostname()
+    uname = (user_name or "User").strip()
+    conn = get_connection(db_file)
+    try:
+        row = conn.execute(
+            "SELECT locked_by, host_name, locked_at, expires_at FROM app_locks WHERE action_key = ?",
+            (action_key,),
+        ).fetchone()
+        if row and float(row[3] or 0) > now_ts and not (str(row[0]) == uname and str(row[1]) == host):
+            return False, f"Currently in use by {row[0]} ({row[1]}) since {row[2]}"
+        conn.execute(
+            """
+            INSERT INTO app_locks (action_key, locked_by, host_name, locked_at, expires_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(action_key) DO UPDATE SET
+                locked_by = excluded.locked_by,
+                host_name = excluded.host_name,
+                locked_at = excluded.locked_at,
+                expires_at = excluded.expires_at
+            """,
+            (action_key, uname, host, now_iso, now_ts + max(30, int(ttl_seconds))),
+        )
+        conn.commit()
+        return True, ""
+    except Exception as exc:
+        log_app_error(f"acquire_action_lock({action_key})", exc)
+        return True, ""
+    finally:
+        conn.close()
+
+
+def release_action_lock(action_key: str, user_name: str = "", db_file: Path | None = None) -> None:
+    """Release an advisory action lock."""
+    conn = get_connection(db_file)
+    try:
+        if user_name:
+            conn.execute("DELETE FROM app_locks WHERE action_key = ? AND locked_by = ?", (action_key, user_name.strip()))
+        else:
+            conn.execute("DELETE FROM app_locks WHERE action_key = ?", (action_key,))
+        conn.commit()
+    except Exception as exc:
+        log_app_error(f"release_action_lock({action_key})", exc)
+    finally:
+        conn.close()
 
 
 def has_loan_payment_for_month(loan_id: int, year_month: str, db_file: Path | None = None) -> bool:
