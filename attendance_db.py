@@ -5051,6 +5051,237 @@ def delete_salary_loan(loan_id: int, db_file: Path | None = None) -> int:
         conn.close()
 
 
+def update_salary_loan(
+    loan_id: int,
+    company: str | None = None,
+    branch: str | None = None,
+    start_date: str | None = None,
+    emi_amount: float | None = None,
+    status: str | None = None,
+    remarks: str | None = None,
+    db_file: Path | None = None,
+) -> dict[str, object]:
+    """Update editable metadata fields on a salary loan."""
+    lid = int(loan_id)
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        loan = conn.execute("SELECT * FROM salary_loans WHERE id = ?", (lid,)).fetchone()
+        if not loan:
+            raise ValueError(f"Loan #{lid} not found.")
+        sets: list[str] = ["updated_at = ?"]
+        args: list[object] = [now_iso]
+        if company is not None:
+            sets.append("company = ?")
+            args.append(company.strip().upper())
+        if branch is not None:
+            sets.append("branch = ?")
+            args.append(branch.strip())
+        if start_date is not None and start_date.strip():
+            sets.append("start_date = ?")
+            args.append(start_date.strip())
+        if emi_amount is not None and float(emi_amount) > 0:
+            sets.append("emi_amount = ?")
+            args.append(round(float(emi_amount), 2))
+        if status is not None and status.strip() in ("Active", "Completed", "Closed"):
+            sets.append("status = ?")
+            args.append(status.strip())
+        if remarks is not None:
+            sets.append("remarks = ?")
+            args.append(remarks.strip())
+        args.append(lid)
+        conn.execute(f"UPDATE salary_loans SET {', '.join(sets)} WHERE id = ?", args)
+        conn.commit()
+        row = conn.execute("SELECT * FROM salary_loans WHERE id = ?", (lid,)).fetchone()
+        return dict(row) if row else {}
+    finally:
+        conn.close()
+
+
+def topup_or_reschedule_salary_loan(
+    loan_id: int,
+    topup_amount: float = 0.0,
+    new_tenure_months: int | None = None,
+    new_emi: float | None = None,
+    reason: str = "",
+    updated_by: str = "",
+    db_file: Path | None = None,
+) -> dict[str, object]:
+    """Add top-up principal and/or reschedule remaining tenure & EMI while keeping payment history."""
+    lid = int(loan_id)
+    topup = round(max(0.0, float(topup_amount or 0.0)), 2)
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    today_s = dt_mod.date.today().isoformat()
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        loan = conn.execute("SELECT * FROM salary_loans WHERE id = ?", (lid,)).fetchone()
+        if not loan:
+            raise ValueError(f"Loan #{lid} not found.")
+        old_pri = float(loan["principal"] or 0.0)
+        old_rem = float(loan["remaining_principal"] or 0.0)
+        old_ten = int(loan["tenure_months"] or 12)
+        rate = float(loan["interest_rate"] or 0.0)
+        itype = str(loan["interest_type"] or "reducing")
+        paid_cnt = int(conn.execute("SELECT COUNT(*) FROM salary_loan_payments WHERE loan_id = ?", (lid,)).fetchone()[0] or 0)
+
+        new_pri = round(old_pri + topup, 2)
+        new_rem = round(old_rem + topup, 2)
+        ten_val = int(new_tenure_months) if (new_tenure_months is not None and int(new_tenure_months) > 0) else old_ten
+        rem_months = max(1, ten_val - paid_cnt) if new_tenure_months is None else max(1, int(new_tenure_months))
+        if new_emi is not None and float(new_emi) > 0:
+            emi_val = round(float(new_emi), 2)
+        else:
+            emi_val = calc_loan_emi(new_rem, rate, rem_months, itype) if new_rem > 0 else float(loan["emi_amount"] or 0.0)
+
+        audit_note = f"[{today_s} {(updated_by or 'HR')}]"
+        if topup > 0:
+            audit_note += f" TopUp +{topup:,.2f}"
+        if new_tenure_months is not None:
+            audit_note += f" Tenure->{ten_val}m"
+        audit_note += f" NewEMI={emi_val:,.2f}"
+        if reason.strip():
+            audit_note += f" ({reason.strip()})"
+        prev_remk = str(loan["remarks"] or "").strip()
+        comb_remk = f"{prev_remk} | {audit_note}".strip(" |") if prev_remk else audit_note
+        new_st = "Active" if new_rem > 0.01 else str(loan["status"] or "Completed")
+
+        conn.execute(
+            """
+            UPDATE salary_loans
+               SET principal = ?, remaining_principal = ?, tenure_months = ?,
+                   emi_amount = ?, status = ?, remarks = ?, updated_at = ?
+             WHERE id = ?
+            """,
+            (new_pri, new_rem, max(old_ten, ten_val) if topup > 0 else ten_val, emi_val, new_st, comb_remk, now_iso, lid),
+        )
+        conn.commit()
+        return {
+            "loan_id": lid,
+            "new_principal": new_pri,
+            "new_remaining": new_rem,
+            "new_emi": emi_val,
+            "tenure_months": max(old_ten, ten_val) if topup > 0 else ten_val,
+            "status": new_st,
+        }
+    finally:
+        conn.close()
+
+
+def get_employee_loan_summary(
+    status: str = "Active",
+    company: str = "ALL",
+    db_file: Path | None = None,
+) -> list[dict[str, object]]:
+    """Aggregate loan counts, disbursed principal, paid, monthly EMI, and balance per employee."""
+    loans = list_salary_loans(status=status, company=company, db_file=db_file)
+    by_emp: dict[str, dict[str, object]] = {}
+    for ln in loans:
+        eid = str(ln.get("emp_id") or "").strip()
+        nm = str(ln.get("employee_name") or "").strip()
+        key = (eid.upper() if eid else nm.upper())
+        agg = by_emp.setdefault(key, {
+            "emp_id": eid,
+            "employee_name": nm,
+            "company": str(ln.get("company") or ""),
+            "loan_count": 0,
+            "total_principal": 0.0,
+            "total_paid": 0.0,
+            "total_emi": 0.0,
+            "total_remaining": 0.0,
+        })
+        agg["loan_count"] = int(agg["loan_count"]) + 1
+        agg["total_principal"] = round(float(agg["total_principal"]) + float(ln.get("principal") or 0.0), 2)
+        agg["total_paid"] = round(float(agg["total_paid"]) + float(ln.get("total_paid") or 0.0), 2)
+        if str(ln.get("status") or "") == "Active":
+            agg["total_emi"] = round(float(agg["total_emi"]) + float(ln.get("emi_amount") or 0.0), 2)
+        agg["total_remaining"] = round(float(agg["total_remaining"]) + float(ln.get("remaining_principal") or 0.0), 2)
+    return sorted(by_emp.values(), key=lambda x: float(x["total_remaining"]), reverse=True)
+
+
+def get_ff_settlement_checklist(emp_id: str, db_file: Path | None = None) -> dict[str, object]:
+    """Return Full & Final (F&F) clearance summary for an employee."""
+    eid = str(emp_id or "").strip()
+    eid_norm = eid.upper().lstrip("0") or "0"
+    active_loans = get_active_loans_for_employee(eid, db_file=db_file)
+    if not active_loans and eid_norm != eid.upper():
+        active_loans = get_active_loans_for_employee(eid_norm, db_file=db_file)
+    loan_bal = round(sum(float(x.get("remaining_principal") or 0.0) for x in active_loans), 2)
+
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        # Pending Comp-OFFs
+        co_row = conn.execute(
+            """
+            SELECT COUNT(*), COALESCE(SUM(available_qty), 0)
+              FROM comp_off_register
+             WHERE (UPPER(TRIM(emp_id)) = ? OR LTRIM(UPPER(TRIM(emp_id)), '0') = ?)
+               AND LOWER(status) IN ('active', 'pending', 'available')
+            """,
+            (eid.upper(), eid_norm),
+        ).fetchone()
+        co_cnt = int(co_row[0] or 0) if co_row else 0
+        co_days = round(float(co_row[1] or 0.0), 2) if co_row else 0.0
+
+        # Documents stored
+        doc_rows = conn.execute(
+            """
+            SELECT doc_type, file_name
+              FROM hr_employee_documents
+             WHERE UPPER(TRIM(emp_id)) = ? OR LTRIM(UPPER(TRIM(emp_id)), '0') = ?
+             ORDER BY uploaded_at DESC
+            """,
+            (eid.upper(), eid_norm),
+        ).fetchall()
+        doc_types = sorted({str(r["doc_type"]) for r in doc_rows})
+
+        # Latest attendance month payable days
+        ym_row = conn.execute(
+            """
+            SELECT year, month FROM attendance_records
+             WHERE UPPER(TRIM(emp_id)) = ? OR LTRIM(UPPER(TRIM(emp_id)), '0') = ?
+             ORDER BY year DESC, month DESC LIMIT 1
+            """,
+            (eid.upper(), eid_norm),
+        ).fetchone()
+        last_ym = ""
+        last_payable = 0.0
+        if ym_row:
+            yr_l, mo_l = int(ym_row["year"]), int(ym_row["month"])
+            last_ym = f"{yr_l:04d}-{mo_l:02d}"
+            st_rows = conn.execute(
+                """
+                SELECT UPPER(TRIM(status)) AS st FROM attendance_records
+                 WHERE (UPPER(TRIM(emp_id)) = ? OR LTRIM(UPPER(TRIM(emp_id)), '0') = ?)
+                   AND year = ? AND month = ?
+                """,
+                (eid.upper(), eid_norm, yr_l, mo_l),
+            ).fetchall()
+            for sr in st_rows:
+                st_c = str(sr["st"] or "")
+                if st_c in ("P", "LM", "EG", "WFH", "CO", "WO", "PH", "PW", "HW", "L"):
+                    last_payable += 1.0
+                elif st_c in ("HD", "COHD", "QD"):
+                    last_payable += 0.5
+    finally:
+        conn.close()
+
+    return {
+        "emp_id": eid,
+        "active_loan_count": len(active_loans),
+        "active_loan_balance": loan_bal,
+        "active_loans": active_loans,
+        "pending_comp_off_count": co_cnt,
+        "pending_comp_off_days": co_days,
+        "doc_count": len(doc_rows),
+        "doc_types": doc_types,
+        "last_att_ym": last_ym,
+        "last_payable_days": round(last_payable, 2),
+    }
+
+
 
 def generate_loan_amortization_schedule(
     principal: float,
