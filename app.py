@@ -437,25 +437,33 @@ class AttendanceApp(tk.Tk):
         style.configure("TCombobox", fieldbackground=entry_bg, foreground=fg_main, background=sec_bg, bordercolor=border, padding=4)
         style.map("TCombobox", fieldbackground=[("readonly", entry_bg)], foreground=[("readonly", fg_main)])
 
-        # Treeview
+        # Treeview with fine light gridlines & borders (clam theme)
+        grid_line = "#E2E8F0" if self.theme_mode == "light" else "#334155"
         style.configure(
             "Modern.Treeview",
             background=bg_card,
             fieldbackground=bg_card,
             foreground=fg_main,
-            rowheight=28,
-            bordercolor=border,
+            rowheight=26,
+            bordercolor=grid_line,
+            lightcolor=grid_line,
+            darkcolor=grid_line,
             borderwidth=1,
+            relief="solid",
         )
         style.configure(
             "Modern.Treeview.Heading",
             background=th["tree_head"],
             foreground=th["tree_head_fg"],
             font=("Segoe UI", 9, "bold"),
-            relief="flat",
+            relief="solid",
+            bordercolor=grid_line,
+            borderwidth=1,
             padding=(8, 6),
         )
         style.map("Modern.Treeview", background=[("selected", ACCENT)], foreground=[("selected", "#FFFFFF")])
+        self._grid_even_bg = "#F1F5F9" if self.theme_mode == "light" else "#1E293B"
+        self._grid_odd_bg = bg_card
 
         # Progressbar
         style.configure("Modern.Horizontal.TProgressbar", troughcolor=border, background=EMERALD_ACCENT, thickness=6)
@@ -826,6 +834,7 @@ class AttendanceApp(tk.Tk):
                 cw = (cf.measure(longest[idx]) + 18) if longest[idx] else floor_w
                 best_w = min(max(cw, floor_w), max_col_width)
                 tree.column(col, width=best_w, minwidth=floor_w, stretch=False)
+            self._apply_tree_grid_stripes(tree)
         except Exception:
             pass
 
@@ -5771,6 +5780,19 @@ class AttendanceApp(tk.Tk):
         wb.save(out_p)
         messagebox.showinfo("Comp-OFF Exported", f"Saved {len(rows)} Comp-OFF record(s) to:\n{out_p}")
 
+    def _apply_tree_grid_stripes(self, tree: ttk.Treeview) -> None:
+        """Apply fine alternating light row bands to any Treeview while preserving existing semantic tags."""
+        if not tree or not tree.winfo_exists():
+            return
+        even_bg = getattr(self, "_grid_even_bg", "#F1F5F9")
+        odd_bg = getattr(self, "_grid_odd_bg", "#FFFFFF")
+        tree.tag_configure("_grid_even", background=even_bg)
+        tree.tag_configure("_grid_odd", background=odd_bg)
+        for idx, iid in enumerate(tree.get_children("")):
+            cur_tags = [t for t in tree.item(iid, "tags") if t not in ("_grid_even", "_grid_odd")]
+            g_tag = "_grid_even" if (idx % 2 == 1) else "_grid_odd"
+            tree.item(iid, tags=(g_tag, *cur_tags))
+
     def _make_date_entry(self, parent: tk.Widget, var: tk.StringVar, width: int = 16) -> ttk.Frame:
         """Create an Entry + Calendar button returning DD-MMM-YYYY."""
         f = ttk.Frame(parent, style="Card.TFrame")
@@ -7044,7 +7066,7 @@ class AttendanceApp(tk.Tk):
             *day_cols,
             "P", "A", "L", "WO", "PH", "CO", "LM", "EG", "HD", "WFH", "OT", "payable", "spp_entry",
         )
-        self.final_tree = ttk.Treeview(tree_frm, columns=cols, show="headings", selectmode="browse")
+        self.final_tree = ttk.Treeview(tree_frm, columns=cols, show="headings", style="Modern.Treeview", selectmode="browse")
         col_specs = [
             ("emp_id", "Emp ID", 75, "center"),
             ("name", "Employee Name", 170, "w"),
@@ -7173,6 +7195,7 @@ class AttendanceApp(tk.Tk):
         if not use_cache:
             self._autofit_tree_columns(self.final_tree)
             self._log(f"Final Attendance refreshed for {month:02d}/{year} ({comp}): {shown} employees.")
+        self._apply_tree_grid_stripes(self.final_tree)
         for d in range(1, 32):
             w_d = 38 if d <= days_in_mo else 0
             self.final_tree.column(f"d{d}", width=w_d, minwidth=w_d)
@@ -11328,6 +11351,7 @@ class AttendanceApp(tk.Tk):
             f"Active Loans: {act_cnt}   |   Total Disbursed: {tot_pri:,.2f}   |   "
             f"Total Paid: {tot_paid:,.2f}   |   Outstanding Principal: {tot_rem:,.2f}{al_txt}"
         )
+        self._apply_tree_grid_stripes(self.loan_tree)
 
     def _open_add_loan_dialog(self) -> None:
         mst = merged_master(self.policy)
