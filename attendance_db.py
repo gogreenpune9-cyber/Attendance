@@ -671,6 +671,19 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS final_spp_entries (
+            emp_id TEXT NOT NULL,
+            year INTEGER NOT NULL,
+            month INTEGER NOT NULL,
+            spp_entry TEXT NOT NULL DEFAULT '',
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (emp_id, year, month)
+        )
+        """
+    )
     for idx_sql in (
         "CREATE INDEX IF NOT EXISTS idx_att_ym_comp ON attendance_records(year, month, company)",
         "CREATE INDEX IF NOT EXISTS idx_att_emp_ym ON attendance_records(emp_id, year, month)",
@@ -3093,6 +3106,72 @@ def extract_final_attendance_snapshot(
         conn.close()
 
 
+def upsert_final_spp_entries(
+    entries: dict[str, str],
+    year: int,
+    month: int,
+    updated_by: str = "",
+    db_file: Path | None = None,
+) -> int:
+    """Save text-format Final SPP Entry values (e.g. '-1+0.5') keyed by emp_id for (year, month)."""
+    if not entries:
+        return 0
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    yr, mo = int(year), int(month)
+    payload = []
+    for raw_eid, val in entries.items():
+        eid = str(raw_eid or "").strip().upper()
+        if not eid:
+            continue
+        payload.append((eid, yr, mo, str(val or "").strip(), (updated_by or "").strip(), now_iso))
+    if not payload:
+        return 0
+    conn = get_connection(db_file)
+    try:
+        conn.executemany(
+            """
+            INSERT INTO final_spp_entries (emp_id, year, month, spp_entry, updated_by, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(emp_id, year, month) DO UPDATE SET
+                spp_entry = excluded.spp_entry,
+                updated_by = excluded.updated_by,
+                updated_at = excluded.updated_at
+            """,
+            payload,
+        )
+        conn.commit()
+        return len(payload)
+    finally:
+        conn.close()
+
+
+def get_final_spp_entries(
+    year: int,
+    month: int,
+    db_file: Path | None = None,
+) -> dict[str, str]:
+    """Return {emp_id: spp_entry_text} for (year, month), keyed by raw upper and stripped-zero ID."""
+    conn = get_connection(db_file)
+    try:
+        rows = conn.execute(
+            "SELECT emp_id, spp_entry FROM final_spp_entries WHERE year = ? AND month = ?",
+            (int(year), int(month)),
+        ).fetchall()
+        out: dict[str, str] = {}
+        for eid_r, val_r in rows:
+            k = str(eid_r or "").strip().upper()
+            v = str(val_r or "").strip()
+            if not k:
+                continue
+            out[k] = v
+            nk = k.lstrip("0") or "0"
+            if nk != k:
+                out.setdefault(nk, v)
+        return out
+    finally:
+        conn.close()
+
+
 def query_final_attendance_summary(
     year: int,
     month: int,
@@ -3180,6 +3259,11 @@ def query_final_attendance_summary(
                 entry["payable_days"] = entry["payable"]
             if str(r["updated_at"]) > str(entry["updated_at"]):
                 entry["updated_at"] = str(r["updated_at"])
+        spp_map = get_final_spp_entries(int(year), int(month), db_file=db_file)
+        for entry in by_emp.values():
+            raw_u = str(entry.get("emp_id") or "").strip().upper()
+            norm_u = str(entry.get("norm_id") or "").strip().upper()
+            entry["spp_entry"] = spp_map.get(raw_u) or spp_map.get(raw_u.lstrip("0") or "0") or spp_map.get(norm_u) or ""
         out = list(by_emp.values())
         out.sort(key=lambda x: (str(x.get("company", "")), str(x.get("name", "")).upper()))
         return out

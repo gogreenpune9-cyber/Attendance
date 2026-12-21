@@ -44,6 +44,7 @@ from attendance_db import (
     get_due_reviews_and_confirmations,
     get_employee_loan_deductions_for_month,
     get_final_attendance_snapshot_meta,
+    get_final_spp_entries,
     is_month_locked,
     save_skipped_generation_employees,
     list_admin_audit_logs,
@@ -61,6 +62,7 @@ from attendance_db import (
     set_hr_mail_action_state,
     snapshot_comp_off_state,
     upsert_attendance_rows,
+    upsert_final_spp_entries,
     upsert_hr_master_details,
     upsert_master_employees,
 )
@@ -4692,6 +4694,10 @@ def generate_payroll_summary(register_path: str, out_path: str | None = None, db
             loan_ded_map = get_employee_loan_deductions_for_month(yr_p, mo_p, db_file=db_file)
         except Exception:
             loan_ded_map = {}
+        try:
+            spp_map = get_final_spp_entries(yr_p, mo_p, db_file=db_file)
+        except Exception:
+            spp_map = {}
 
         emp_rows: list[dict[str, object]] = []
         comp_totals: dict[str, dict[str, float]] = {}
@@ -4740,10 +4746,12 @@ def generate_payroll_summary(register_path: str, out_path: str | None = None, db
                 )
                 eid_u = eid.upper()
                 loan_ded = round(float(loan_ded_map.get(eid_u) or loan_ded_map.get(eid_u.lstrip("0") or "0") or 0.0), 2)
+                spp_txt = spp_map.get(eid_u) or spp_map.get(eid_u.lstrip("0") or "0") or ""
                 row_d = {
                     "emp_id": eid, "name": name, "dept": dept, "company": comp,
                     "type": emp_type, "scheme": scheme, **counts,
                     "outstation_days": out_d, "extra_days": ext_d, "payable_days": round(payable, 2),
+                    "spp_entry": spp_txt,
                     "loan_deduction": loan_ded,
                 }
                 emp_rows.append(row_d)
@@ -4788,7 +4796,7 @@ def generate_payroll_summary(register_path: str, out_path: str | None = None, db
                     cel.alignment = center
 
         ws_e = out_wb.create_sheet("Employee_Payroll_Summary")
-        e_headers = ["Emp ID", "Name", "Department", "Company", "Type", "Scheme", *codes, "Outstation Days", "Extra Days", "Payable Days", "Loan Deduction"]
+        e_headers = ["Emp ID", "Name", "Department", "Company", "Type", "Scheme", *codes, "Outstation Days", "Extra Days", "Payable Days", "Final SPP Entry", "Loan Deduction"]
         ws_e.append(e_headers)
         for ci in range(1, len(e_headers) + 1):
             cel = ws_e.cell(row=1, column=ci)
@@ -4796,13 +4804,14 @@ def generate_payroll_summary(register_path: str, out_path: str | None = None, db
             cel.font = hdr_font
             cel.alignment = center
             cel.border = bdr
+        spp_col_e = len(e_headers) - 1
         for er in emp_rows:
-            vals = [er["emp_id"], er["name"], er["dept"], er["company"], er["type"], er["scheme"], *(er[k] for k in codes), er["outstation_days"], er["extra_days"], er["payable_days"], er["loan_deduction"]]
+            vals = [er["emp_id"], er["name"], er["dept"], er["company"], er["type"], er["scheme"], *(er[k] for k in codes), er["outstation_days"], er["extra_days"], er["payable_days"], er.get("spp_entry", ""), er["loan_deduction"]]
             ws_e.append(vals)
             for ci in range(1, len(e_headers) + 1):
                 cel = ws_e.cell(row=ws_e.max_row, column=ci)
                 cel.border = bdr
-                if ci == 1:
+                if ci in (1, spp_col_e):
                     cel.number_format = "@"
                 if ci >= 7:
                     cel.alignment = center
@@ -5174,12 +5183,50 @@ def upload_final_attendance_to_db(
     yr = int(year or det_yr)
     _assert_month_unlocked(yr, mo, db_file=db_file)
     imp_res = import_register_to_db(sheet_path, db_file=db_file)
+    # Extract optional "Final SPP Entry" text column verbatim (data_only=False keeps literal text like "-1+0.5")
+    spp_found: dict[str, str] = {}
+    wb_spp = openpyxl.load_workbook(sheet_path, data_only=False)
+    try:
+        for ws_s in wb_spp.worksheets:
+            if ws_s.title.strip().lower() in ("summary", "change log", "changes", "master", "employee_list"):
+                continue
+            hdr_r, c_eid, c_spp = None, None, None
+            for rr in range(1, min(10, ws_s.max_row + 1)):
+                row_vals = {
+                    str(ws_s.cell(rr, cc).value or "").strip().lower(): cc
+                    for cc in range(1, ws_s.max_column + 1)
+                }
+                if "emp id" in row_vals and ("final spp entry" in row_vals or "final spp" in row_vals or "spp entry" in row_vals):
+                    hdr_r = rr
+                    c_eid = row_vals["emp id"]
+                    c_spp = row_vals.get("final spp entry") or row_vals.get("final spp") or row_vals.get("spp entry")
+                    break
+            if hdr_r and c_eid and c_spp:
+                for rr in range(hdr_r + 1, ws_s.max_row + 1):
+                    eid_v = str(ws_s.cell(rr, c_eid).value or "").strip()
+                    if not eid_v:
+                        continue
+                    raw_spp = ws_s.cell(rr, c_spp).value
+                    if raw_spp is None:
+                        continue
+                    txt_spp = str(raw_spp).strip()
+                    if txt_spp.startswith("'"):
+                        txt_spp = txt_spp[1:]
+                    if txt_spp.startswith("="):
+                        txt_spp = txt_spp[1:]
+                    if txt_spp:
+                        spp_found[eid_v] = txt_spp
+    finally:
+        wb_spp.close()
+    spp_cnt = upsert_final_spp_entries(spp_found, yr, mo, updated_by=uploaded_by, db_file=db_file) if spp_found else 0
+
     snap = save_final_attendance_snapshot(yr, mo, p, uploaded_by=uploaded_by, note=note, db_file=db_file)
     return {
         "year": yr,
         "month": mo,
         "records": imp_res.get("records", 0),
         "employees": imp_res.get("employees", 0),
+        "spp_entries": spp_cnt,
         "file_name": snap["file_name"],
         "uploaded_at": snap["uploaded_at"],
     }
@@ -5263,6 +5310,10 @@ def export_final_attendance_from_db(
         loan_ded_map = get_employee_loan_deductions_for_month(int(year), int(month), db_file=db_file)
     except Exception:
         loan_ded_map = {}
+    try:
+        spp_map = get_final_spp_entries(int(year), int(month), db_file=db_file)
+    except Exception:
+        spp_map = {}
 
     total_emps = 0
     for c_name in sorted(by_comp.keys()):
@@ -5271,7 +5322,7 @@ def export_final_attendance_from_db(
         ws["A1"].font = Font(bold=True, size=12)
         headers = ["Sr", "Emp ID", "Department", "Name", "ESSL Name", "Company", "Type", "Scheme", "Region"]
         headers.extend(str(d) for d in range(1, days_in_mo + 1))
-        headers.extend(["Payable Days", "Loan Deduction"])
+        headers.extend(["Payable Days", "Final SPP Entry", "Loan Deduction"])
         for ci, h in enumerate(headers, start=1):
             cel = ws.cell(row=5, column=ci, value=h)
             cel.fill = hdr_fill
@@ -5308,8 +5359,13 @@ def export_final_attendance_from_db(
             p_cel.border = bdr
             p_cel.alignment = Alignment(horizontal="center")
             raw_u = str(erec["raw_id"] or "").strip().upper()
+            spp_txt = spp_map.get(raw_u) or spp_map.get(raw_u.lstrip("0") or "0") or ""
+            sp_cel = ws.cell(row=r_idx, column=11 + days_in_mo, value=spp_txt)
+            sp_cel.number_format = "@"
+            sp_cel.border = bdr
+            sp_cel.alignment = Alignment(horizontal="center")
             l_ded = round(float(loan_ded_map.get(raw_u) or loan_ded_map.get(raw_u.lstrip("0") or "0") or 0.0), 2)
-            ld_cel = ws.cell(row=r_idx, column=11 + days_in_mo, value=l_ded)
+            ld_cel = ws.cell(row=r_idx, column=12 + days_in_mo, value=l_ded)
             ld_cel.border = bdr
             ld_cel.alignment = Alignment(horizontal="right")
             r_idx += 1
@@ -5319,7 +5375,8 @@ def export_final_attendance_from_db(
         for d in range(1, days_in_mo + 1):
             ws.column_dimensions[get_column_letter(9 + d)].width = 6
         ws.column_dimensions[get_column_letter(10 + days_in_mo)].width = 13
-        ws.column_dimensions[get_column_letter(11 + days_in_mo)].width = 15
+        ws.column_dimensions[get_column_letter(11 + days_in_mo)].width = 16
+        ws.column_dimensions[get_column_letter(12 + days_in_mo)].width = 15
 
     out_p.parent.mkdir(parents=True, exist_ok=True)
     wb.save(out_p)

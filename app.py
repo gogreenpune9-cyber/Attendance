@@ -6562,7 +6562,7 @@ class AttendanceApp(tk.Tk):
         cols = (
             "emp_id", "name", "company", "department", "type",
             *day_cols,
-            "P", "A", "L", "WO", "PH", "CO", "LM", "EG", "HD", "WFH", "OT", "payable",
+            "P", "A", "L", "WO", "PH", "CO", "LM", "EG", "HD", "WFH", "OT", "payable", "spp_entry",
         )
         self.final_tree = ttk.Treeview(tree_frm, columns=cols, show="headings", selectmode="browse")
         col_specs = [
@@ -6584,6 +6584,7 @@ class AttendanceApp(tk.Tk):
             ("WFH", "WFH", 50, "center"),
             ("OT", "OT", 48, "center"),
             ("payable", "Payable Days", 90, "center"),
+            ("spp_entry", "Final SPP Entry", 115, "center"),
         ]
         for c_id, c_lbl, c_w, c_anc in col_specs:
             self.final_tree.heading(c_id, text=c_lbl)
@@ -6686,6 +6687,7 @@ class AttendanceApp(tk.Tk):
                 r.get("WFH", 0),
                 r.get("OT", 0),
                 r.get("payable_days", 0.0),
+                r.get("spp_entry", ""),
             ))
             shown += 1
         if not use_cache:
@@ -6759,7 +6761,8 @@ class AttendanceApp(tk.Tk):
                 "Final Attendance Uploaded",
                 f"Uploaded '{Path(path).name}' to DB for {month:02d}/{year}.\n\n"
                 f"Employees imported: {res.get('employees', 0)}\n"
-                f"Daily records saved: {res.get('records', 0)}\n\n"
+                f"Daily records saved: {res.get('records', 0)}\n"
+                f"Final SPP Entries saved: {res.get('spp_entries', 0)}\n\n"
                 "DB now uses this attendance as the final attendance for the month.",
             )
         except Exception as exc:
