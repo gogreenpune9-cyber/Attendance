@@ -2951,6 +2951,8 @@ def publish_app_release_to_db(
             """,
             (ver, src.name, sqlite3.Binary(blob), sha, len(blob), release_notes.strip(), pub_by, now_iso),
         )
+        # Keep ONLY the latest release BLOB so Nextcloud DB stays small & fast to sync
+        conn.execute("DELETE FROM app_releases WHERE version <> ?", (ver,))
         conn.commit()
         return {
             "version": ver,
@@ -4681,8 +4683,128 @@ def detect_nextcloud_db_conflicts(db_file: Path | None = None) -> list[Path]:
     return sorted(conflicts, key=lambda p: p.name.lower())
 
 
-def archive_db_conflicts(db_file: Path | None = None) -> list[Path]:
-    """Move detected Nextcloud conflict DB copies into backups/conflicts/ so the main DB folder stays clean."""
+def merge_conflict_db_into_live(conflict_db: Path, live_db: Path | None = None) -> dict[str, int]:
+    """Safely merge any missing/unique rows from a Nextcloud conflict copy into the live DB (never overwrites newer live rows)."""
+    c_path = Path(conflict_db)
+    l_path = Path(live_db) if live_db else db_path()
+    stats: dict[str, int] = {}
+    if not c_path.exists() or not l_path.exists():
+        return stats
+    try:
+        if os.path.samefile(c_path, l_path):
+            return stats
+    except Exception:
+        pass
+    l_conn = _open_tuned_conn(l_path)
+    c_conn = sqlite3.connect(str(c_path), timeout=30.0)
+    try:
+        c_tables = {r[0] for r in c_conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        l_tables = {r[0] for r in l_conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        for tbl in ("master_employees", "hr_master_details", "attendance_records", "comp_off_register", "companies", "salary_loans", "salary_loan_payments", "salary_loan_emi_overrides"):
+            if tbl not in c_tables or tbl not in l_tables:
+                continue
+            l_cols = [r[1] for r in l_conn.execute(f'PRAGMA table_info("{tbl}")').fetchall()]
+            c_cols = [r[1] for r in c_conn.execute(f'PRAGMA table_info("{tbl}")').fetchall()]
+            common = [c for c in l_cols if c in c_cols]
+            if not common:
+                continue
+            col_sql = ", ".join(f'"{c}"' for c in common)
+            ph_sql = ", ".join("?" for _ in common)
+            rows = c_conn.execute(f'SELECT {col_sql} FROM "{tbl}"').fetchall()
+            if not rows:
+                continue
+            before = l_conn.total_changes
+            l_conn.executemany(f'INSERT OR IGNORE INTO "{tbl}" ({col_sql}) VALUES ({ph_sql})', rows)
+            added = l_conn.total_changes - before
+            if added > 0:
+                stats[tbl] = added
+        l_conn.commit()
+    except Exception as exc:
+        log_app_error(f"merge_conflict_db_into_live({c_path.name})", exc)
+    finally:
+        c_conn.close()
+        l_conn.close()
+    return stats
+
+
+def deduplicate_and_compact_db(
+    db_file: Path | None = None,
+    keep_latest_release: bool = True,
+    vacuum: bool = True,
+) -> dict[str, object]:
+    """Deduplicate normalized records, purge stale app_releases BLOBs, and VACUUM to keep Nextcloud sync tiny & fast."""
+    target = Path(db_file) if db_file else db_path()
+    size_before = target.stat().st_size if target.exists() else 0
+    report: dict[str, object] = {
+        "db_path": str(target),
+        "size_before_mb": round(size_before / 1_048_576, 2),
+        "size_after_mb": round(size_before / 1_048_576, 2),
+        "releases_pruned": 0,
+        "dups_removed": {},
+        "integrity": "",
+        "vacuumed": False,
+    }
+    if not target.exists():
+        return report
+
+    conn = _open_tuned_conn(target)
+    dups: dict[str, int] = {}
+    try:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        # 1. Prune obsolete app_releases BLOBs (keep ONLY the latest release)
+        if keep_latest_release and "app_releases" in tables:
+            latest_r = conn.execute(
+                "SELECT version FROM app_releases ORDER BY published_at DESC LIMIT 1"
+            ).fetchone()
+            if latest_r:
+                cur = conn.execute("DELETE FROM app_releases WHERE version <> ?", (latest_r[0],))
+                report["releases_pruned"] = cur.rowcount
+
+        # 2. Deduplicate attendance_records on (emp_id, year, month, day) keeping highest rowid
+        if "attendance_records" in tables:
+            cur = conn.execute(
+                """
+                DELETE FROM attendance_records
+                 WHERE rowid NOT IN (
+                    SELECT MAX(rowid) FROM attendance_records GROUP BY emp_id, year, month, day
+                 )
+                """
+            )
+            if cur.rowcount > 0:
+                dups["attendance_records"] = cur.rowcount
+
+        # 3. Deduplicate comp_off_register exact duplicates on (emp_id, earn_date, earn_qty) keeping MAX(id)
+        if "comp_off_register" in tables:
+            cur = conn.execute(
+                """
+                DELETE FROM comp_off_register
+                 WHERE id NOT IN (
+                    SELECT MAX(id) FROM comp_off_register GROUP BY UPPER(TRIM(emp_id)), earn_date, earn_qty
+                 )
+                """
+            )
+            if cur.rowcount > 0:
+                dups["comp_off_register"] = cur.rowcount
+
+        conn.commit()
+        report["dups_removed"] = dups
+
+        # 4. VACUUM to reclaim dead pages (huge win for Nextcloud sync speed)
+        if vacuum:
+            conn.execute("VACUUM;")
+            report["vacuumed"] = True
+        qc = conn.execute("PRAGMA quick_check;").fetchone()
+        report["integrity"] = str(qc[0]) if qc else "unknown"
+    finally:
+        conn.close()
+
+    size_after = target.stat().st_size if target.exists() else 0
+    report["size_after_mb"] = round(size_after / 1_048_576, 2)
+    return report
+
+
+def archive_db_conflicts(db_file: Path | None = None, merge_first: bool = True) -> list[Path]:
+    """Optionally merge unique rows from detected Nextcloud conflict DB copies, then move them into backups/conflicts/."""
     target = Path(db_file) if db_file else db_path()
     conflicts = detect_nextcloud_db_conflicts(target)
     if not conflicts:
@@ -4692,6 +4814,13 @@ def archive_db_conflicts(db_file: Path | None = None) -> list[Path]:
     moved: list[Path] = []
     stamp = dt_mod.datetime.now().strftime("%Y%m%d_%H%M%S")
     for src in conflicts:
+        if merge_first:
+            try:
+                merged = merge_conflict_db_into_live(src, target)
+                if merged:
+                    log_app_error(f"conflict_merged({src.name})", str(merged))
+            except Exception as exc:
+                log_app_error(f"conflict_merge_failed({src.name})", exc)
         dst = dest_dir / f"{src.stem}_{stamp}{src.suffix}"
         try:
             shutil.move(str(src), str(dst))
