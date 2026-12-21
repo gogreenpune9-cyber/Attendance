@@ -3964,6 +3964,7 @@ class AttendanceApp(tk.Tk):
         t_flt = self.mst_type_flt.get().strip().upper() if hasattr(self, "mst_type_flt") else "ALL"
         s_flt = self.mst_scheme_flt.get().strip().upper() if hasattr(self, "mst_scheme_flt") else "ALL"
         st_flt = self.mst_status_flt.get().strip().upper() if hasattr(self, "mst_status_flt") else "ALL"
+        mst_f_d, mst_t_d = self._parse_date_range(getattr(self, "mst_from_var", None), getattr(self, "mst_to_var", None))
         cnt_all = 0
         cnt_act = 0
         cnt_left = 0
@@ -3989,6 +3990,13 @@ class AttendanceApp(tk.Tk):
                 continue
             nid_row = norm_id(eid)
             hr = hr_map.get(nid_row, {})
+            if mst_f_d or mst_t_d:
+                doj_s = str(hr.get("doj") or "")[:10]
+                ext_s = str(hr.get("exit_date") or "")[:10]
+                in_doj = bool(doj_s) and (not mst_f_d or doj_s >= mst_f_d) and (not mst_t_d or doj_s <= mst_t_d)
+                in_ext = bool(ext_s) and (not mst_f_d or ext_s >= mst_f_d) and (not mst_t_d or ext_s <= mst_t_d)
+                if not (in_doj or in_ext):
+                    continue
             em = get_employee_email(eid, self.policy) or str(hr.get("email_official") or hr.get("email_personal") or "")
             desig = str(hr.get("designation") or "")
             mgr = str(hr.get("reporting_manager") or "")
@@ -5428,7 +5436,7 @@ class AttendanceApp(tk.Tk):
 
         dlg.bind("<Destroy>", on_destroy, add="+")
 
-    def _open_date_picker(self, parent, target_var: tk.StringVar) -> None:
+    def _open_date_picker(self, parent, target_var: tk.StringVar, on_pick=None) -> None:
         """Open a clean Tkinter Calendar popup and set target_var in DD-MMM-YYYY format."""
         import calendar as _cal
         cur_iso = parse_dmy_to_iso(target_var.get().strip())
@@ -5457,6 +5465,8 @@ class AttendanceApp(tk.Tk):
         def _pick(d_val: dt_mod.date) -> None:
             target_var.set(d_val.strftime("%d-%b-%Y"))
             pop.destroy()
+            if on_pick:
+                on_pick()
 
         def _render() -> None:
             for w in grid_f.winfo_children():
@@ -5514,12 +5524,22 @@ class AttendanceApp(tk.Tk):
         _render()
 
     def _apply_quick_month_to_vars(self, f_var: tk.StringVar, t_var: tk.StringVar, mo_var: tk.StringVar, yr_var: tk.StringVar) -> None:
-        f_ym, t_ym = self._parse_month_range(f_var, t_var)
-        pick = t_ym or f_ym
+        f_d, t_d = self._parse_date_range(f_var, t_var)
+        pick = t_d or f_d
         if pick:
-            y_s, m_s = pick.split("-")
+            y_s, m_s, _d_s = pick.split("-")
             yr_var.set(str(int(y_s)))
             mo_var.set(str(int(m_s)))
+            if mo_var is getattr(self, "upd_mo_var", None):
+                self.upd_lo_var.set(str(int(f_d.split("-")[2])) if f_d else "1")
+                self.upd_hi_var.set(str(int(t_d.split("-")[2])) if t_d else "31")
+        else:
+            today = dt_mod.date.today()
+            yr_var.set(str(today.year))
+            mo_var.set(str(today.month))
+            if mo_var is getattr(self, "upd_mo_var", None):
+                self.upd_lo_var.set("1")
+                self.upd_hi_var.set("31")
 
     def _apply_quick_month_to_dev(self) -> None:
         f_ym, t_ym = self._parse_month_range(self.dev_from_var, self.dev_to_var)
@@ -5527,6 +5547,13 @@ class AttendanceApp(tk.Tk):
         if pick:
             y_s, m_s = pick.split("-")
             self.dev_month_var.set(f"{int(m_s):02d}/{int(y_s)}")
+        else:
+            avail = list_available_months()
+            if avail:
+                self.dev_month_var.set(f"{avail[0][1]:02d}/{avail[0][0]}")
+            else:
+                today = dt_mod.date.today()
+                self.dev_month_var.set(f"{today.month:02d}/{today.year}")
         self._refresh_deviations_tree()
 
     def _export_db_month_range_excel(
@@ -5660,18 +5687,18 @@ class AttendanceApp(tk.Tk):
 
     def _export_comp_off_range_excel(self) -> None:
         import openpyxl
-        f_ym, t_ym = self._parse_month_range(self.co_from_var, self.co_to_var)
+        f_d, t_d = self._parse_date_range(self.co_from_var, self.co_to_var)
         comp = self.co_comp_var.get().strip() or "ALL"
         rows = list_comp_offs(company_filter=comp)
-        if f_ym or t_ym:
+        if f_d or t_d:
             rows = [
                 r for r in rows
-                if (not f_ym or str(r.get("earn_date") or "")[:7] >= f_ym)
-                and (not t_ym or str(r.get("earn_date") or "")[:7] <= t_ym)
+                if (not f_d or str(r.get("earn_date") or "")[:10] >= f_d)
+                and (not t_d or str(r.get("earn_date") or "")[:10] <= t_d)
             ]
         out_p = filedialog.asksaveasfilename(
             title="Export Comp-OFF Register Range (.xlsx)",
-            initialfile=f"Comp_Off_{f_ym or 'ALL'}_to_{t_ym or 'ALL'}_{comp}.xlsx",
+            initialfile=f"Comp_Off_{f_d or 'ALL'}_to_{t_d or 'ALL'}_{comp}.xlsx",
             defaultextension=".xlsx",
             filetypes=[("Excel Workbook", "*.xlsx")],
         )
@@ -5769,24 +5796,43 @@ class AttendanceApp(tk.Tk):
         ttk.Button(bot, text="Close", style="Secondary.TButton", command=pop.destroy).pack(side="right")
 
     @staticmethod
-    def _parse_month_range(from_var: tk.StringVar | None, to_var: tk.StringVar | None) -> tuple[str, str]:
-        """Convert From/To 'MMM-YYYY' StringVars into normalized ('YYYY-MM', 'YYYY-MM')."""
-        def _to_ym(val: str) -> str:
+    def _parse_date_range(from_var: tk.StringVar | None, to_var: tk.StringVar | None) -> tuple[str, str]:
+        """Convert From/To date/month StringVars into normalized exact ('YYYY-MM-DD', 'YYYY-MM-DD')."""
+        import calendar as _cal
+
+        def _to_iso(val: str, is_end: bool = False) -> str:
             s = (val or "").strip()
             if not s:
                 return ""
-            for fmt in ("%b-%Y", "%B-%Y", "%Y-%m", "%m/%Y", "%b %Y", "%d-%b-%Y", "%Y-%m-%d"):
+            iso = parse_dmy_to_iso(s)
+            if iso and len(iso) == 10:
+                return iso
+            for fmt in ("%d-%b-%Y", "%d-%m-%Y", "%d/%m/%Y", "%d %b %Y", "%d/%b/%Y", "%Y-%m-%d", "%Y/%m/%d"):
                 try:
                     d = dt_mod.datetime.strptime(s, fmt)
-                    return f"{d.year:04d}-{d.month:02d}"
+                    return d.strftime("%Y-%m-%d")
+                except ValueError:
+                    pass
+            for fmt in ("%b-%Y", "%B-%Y", "%Y-%m", "%m/%Y", "%m-%Y", "%b %Y", "%b-%y"):
+                try:
+                    d = dt_mod.datetime.strptime(s, fmt)
+                    last_d = _cal.monthrange(d.year, d.month)[1] if is_end else 1
+                    return f"{d.year:04d}-{d.month:02d}-{last_d:02d}"
                 except ValueError:
                     pass
             return ""
-        f_ym = _to_ym(from_var.get() if from_var else "")
-        t_ym = _to_ym(to_var.get() if to_var else "")
-        if f_ym and t_ym and f_ym > t_ym:
-            f_ym, t_ym = t_ym, f_ym
-        return f_ym, t_ym
+
+        f_d = _to_iso(from_var.get() if from_var else "", is_end=False)
+        t_d = _to_iso(to_var.get() if to_var else "", is_end=True)
+        if f_d and t_d and f_d > t_d:
+            f_d, t_d = t_d, f_d
+        return f_d, t_d
+
+    @staticmethod
+    def _parse_month_range(from_var: tk.StringVar | None, to_var: tk.StringVar | None) -> tuple[str, str]:
+        """Convert From/To date or month StringVars into normalized ('YYYY-MM', 'YYYY-MM')."""
+        f_d, t_d = AttendanceApp._parse_date_range(from_var, to_var)
+        return (f_d[:7] if f_d else ""), (t_d[:7] if t_d else "")
 
     def _make_month_range_bar(
         self,
@@ -5795,24 +5841,28 @@ class AttendanceApp(tk.Tk):
         to_var: tk.StringVar,
         on_apply=None,
         on_export=None,
-        label: str = "Month Range:",
+        label: str = "Date Range:",
     ) -> ttk.Frame:
-        """Reusable compact From/To Month-Year calendar bar for filtering display & Excel export."""
+        """Reusable compact From/To Calendar Date Range bar (DD-MMM-YYYY) for display filtering & Excel export."""
         bar = ttk.Frame(parent, style="Card.TFrame")
         ttk.Label(bar, text=label, style="Card.TLabel").pack(side="left", padx=(0, 6))
         ttk.Label(bar, text="From:", style="Muted.TLabel").pack(side="left")
-        ttk.Entry(bar, textvariable=from_var, width=10).pack(side="left", padx=(3, 2))
+        ent_f = ttk.Entry(bar, textvariable=from_var, width=12)
+        ent_f.pack(side="left", padx=(3, 2))
         ttk.Button(
             bar, text="\U0001F4C5", width=3, style="Secondary.TButton",
-            command=lambda: self._open_month_picker(bar.winfo_toplevel(), from_var, on_pick=on_apply),
+            command=lambda: self._open_date_picker(bar.winfo_toplevel(), from_var, on_pick=on_apply),
         ).pack(side="left", padx=(0, 8))
         ttk.Label(bar, text="To:", style="Muted.TLabel").pack(side="left")
-        ttk.Entry(bar, textvariable=to_var, width=10).pack(side="left", padx=(3, 2))
+        ent_t = ttk.Entry(bar, textvariable=to_var, width=12)
+        ent_t.pack(side="left", padx=(3, 2))
         ttk.Button(
             bar, text="\U0001F4C5", width=3, style="Secondary.TButton",
-            command=lambda: self._open_month_picker(bar.winfo_toplevel(), to_var, on_pick=on_apply),
+            command=lambda: self._open_date_picker(bar.winfo_toplevel(), to_var, on_pick=on_apply),
         ).pack(side="left", padx=(0, 8))
         if on_apply:
+            ent_f.bind("<Return>", lambda _e: on_apply())
+            ent_t.bind("<Return>", lambda _e: on_apply())
             ttk.Button(bar, text="Apply", style="Secondary.TButton", command=on_apply).pack(side="left", padx=(0, 4))
             ttk.Button(
                 bar, text="Clear", style="Secondary.TButton",
@@ -6125,19 +6175,26 @@ class AttendanceApp(tk.Tk):
         for iid in self.co_dash_tree.get_children():
             self.co_dash_tree.delete(iid)
 
-        rows = list_comp_offs(
-            status_filter=self.co_status_var.get(),
-            company_filter=self.co_comp_var.get(),
-            month=mo,
-            year=yr,
-        )
-        co_f_ym, co_t_ym = self._parse_month_range(getattr(self, "co_from_var", None), getattr(self, "co_to_var", None))
-        if co_f_ym or co_t_ym:
+        co_f_d, co_t_d = self._parse_date_range(getattr(self, "co_from_var", None), getattr(self, "co_to_var", None))
+        if co_f_d or co_t_d:
+            rows = list_comp_offs(
+                status_filter=self.co_status_var.get(),
+                company_filter=self.co_comp_var.get(),
+                month=None,
+                year=None,
+            )
             rows = [
                 r for r in rows
-                if (not co_f_ym or str(r.get("earn_date") or "")[:7] >= co_f_ym)
-                and (not co_t_ym or str(r.get("earn_date") or "")[:7] <= co_t_ym)
+                if (not co_f_d or str(r.get("earn_date") or "")[:10] >= co_f_d)
+                and (not co_t_d or str(r.get("earn_date") or "")[:10] <= co_t_d)
             ]
+        else:
+            rows = list_comp_offs(
+                status_filter=self.co_status_var.get(),
+                company_filter=self.co_comp_var.get(),
+                month=mo,
+                year=yr,
+            )
         mst = merged_master(self.policy)
         term = self.co_search_var.get().strip().lower().split()
         soon_iso = (dt_mod.date.today() + dt_mod.timedelta(days=15)).isoformat()
@@ -7161,6 +7218,10 @@ class AttendanceApp(tk.Tk):
             yr_s, mo_s = pick.split("-")
             self.final_year_var.set(str(int(yr_s)))
             self.final_month_var.set(str(int(mo_s)))
+        else:
+            today = dt_mod.date.today()
+            self.final_year_var.set(str(today.year))
+            self.final_month_var.set(str(today.month))
         self._refresh_final_attendance()
 
     def _download_final_attendance_range(self) -> None:
@@ -11121,17 +11182,17 @@ class AttendanceApp(tk.Tk):
             status=self.loan_status_var.get().strip(),
             company=self.loan_comp_var.get().strip(),
         )
-        f_ym, t_ym = self._parse_month_range(
+        f_d, t_d = self._parse_date_range(
             getattr(self, "loan_from_var", None),
             getattr(self, "loan_to_var", None),
         )
-        if f_ym or t_ym:
+        if f_d or t_d:
             filtered: list[dict[str, object]] = []
             for r in rows:
-                sd_ym = str(r.get("start_date") or "").strip()[:7]
-                if f_ym and sd_ym < f_ym:
+                sd = str(r.get("start_date") or "").strip()[:10]
+                if f_d and sd < f_d:
                     continue
-                if t_ym and sd_ym > t_ym:
+                if t_d and sd > t_d:
                     continue
                 filtered.append(r)
             return filtered
