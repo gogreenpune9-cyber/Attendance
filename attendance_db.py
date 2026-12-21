@@ -2644,7 +2644,7 @@ def reset_app_user_password(
     conn = get_connection(db_file)
     try:
         cur = conn.execute(
-            "UPDATE app_users SET password_hash = ?, updated_at = ? WHERE username = ?",
+            "UPDATE app_users SET password_hash = ?, updated_at = ? WHERE LOWER(TRIM(username)) = ?",
             (pw_h, now_iso, uname),
         )
         conn.commit()

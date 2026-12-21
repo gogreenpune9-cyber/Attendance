@@ -8971,11 +8971,22 @@ class AttendanceApp(tk.Tk):
 
             def _save_pw() -> None:
                 try:
-                    reset_app_user_password(uname, npw.get())
+                    if not reset_app_user_password(uname, npw.get()):
+                        messagebox.showwarning("Not Found", f"User '{uname}' not found in DB.", parent=pw_dlg)
+                        return
                     self._audit("PASSWORD_RESET", "App User", uname, "Password changed")
+                    try:
+                        sync_db_safe()
+                    except Exception as _se:
+                        log_app_error("sync_after_password_reset", _se)
                     pw_dlg.destroy()
                     _reload()
-                    messagebox.showinfo("Password Updated", f"Password reset for '{uname}'.", parent=dlg)
+                    messagebox.showinfo(
+                        "Password Updated",
+                        f"Password reset for '{uname}' and DB synced.\n\n"
+                        "Note: Ask the user to close AttendanceGen, wait for Nextcloud's green checkmark, and reopen to sign in with the new password.",
+                        parent=dlg,
+                    )
                 except ValueError as exc:
                     messagebox.showwarning("Invalid Password", str(exc), parent=pw_dlg)
 
