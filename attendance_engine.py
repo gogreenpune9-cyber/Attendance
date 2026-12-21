@@ -40,6 +40,7 @@ from attendance_db import (
     get_comp_off_summary,
     get_company_codes,
     get_connection,
+    get_db_left_ids,
     get_due_reviews_and_confirmations,
     get_final_attendance_snapshot_meta,
     is_month_locked,
@@ -100,6 +101,8 @@ STATUS_COLORS: dict[str, str] = {
     "HD_NA": "F8CBAD",
     "QD": "FFF2CC",
     "LR": "F4CCCC",
+    "NJ": "E2E8F0",
+    "LEFT": "CBD5E1",
 }
 
 STATUS_FILLS: dict[str, PatternFill] = {
@@ -132,7 +135,7 @@ def get_status_fills(policy: PolicyConfig | None = None) -> dict[str, PatternFil
 
 ALL_STATUS_CODES = [
     "P", "LM", "EG", "HD", "A", "WO", "PW", "HW", "PH", "L", "WFH",
-    "CIN", "LWP", "CO", "COHD", "P-NT", "L_NA", "HD_NA", "QD", "LR",
+    "CIN", "LWP", "CO", "COHD", "P-NT", "L_NA", "HD_NA", "QD", "LR", "NJ", "LEFT",
 ]
 
 RD_IDS: set[str] = {k for k, v in MASTER_DATA.items() if v[1].strip().lower() == "r & d"}
@@ -1509,6 +1512,10 @@ def generate_attendance(
             day_col, policy, ph_set, master_map, dept_rules_map, fills,
             efsr_ds=efsr_ds,
         )
+        try:
+            _apply_doj_and_left_to_wb(wb_out, yr, mo, calc_max_day, policy, fills)
+        except Exception as exc:
+            log(f"Warning: NJ/LEFT marking skipped ({exc})")
 
         wb_out.save(out_path)
         try:
@@ -1968,6 +1975,11 @@ def update_finalised_attendance(
                         yr, mo, ph_set, fills=fills, policy=policy,
                     )
 
+        try:
+            _apply_doj_and_left_to_wb(wb_fin, yr, mo, eff_hi, policy, fills, target_set=target_set)
+        except Exception as exc:
+            log(f"Warning: NJ/LEFT marking skipped ({exc})")
+
         wb_fin.save(finalised_path)
         try:
             import_register_to_db(finalised_path)
@@ -2039,6 +2051,121 @@ def delete_employees_from_finalised_excel(
         return {"deleted": deleted_rows, "sheets": touched_sheets, "backup_path": backup_p}
     finally:
         wb.close()
+
+
+def _parse_iso_or_dmy_date(val: object) -> dt_mod.date | None:
+    if val is None:
+        return None
+    if isinstance(val, dt_mod.datetime):
+        return val.date()
+    if isinstance(val, dt_mod.date):
+        return val
+    s = str(val).strip()
+    if not s:
+        return None
+    iso = parse_dmy_to_iso(s)
+    for fmt in ("%Y-%m-%d", "%d-%b-%Y", "%d-%m-%Y", "%Y/%m/%d"):
+        try:
+            return dt_mod.datetime.strptime(iso if fmt == "%Y-%m-%d" else s, fmt).date()
+        except Exception:
+            pass
+    return None
+
+
+def _apply_doj_and_left_to_wb(
+    wb: openpyxl.Workbook,
+    yr: int,
+    mo: int,
+    max_day: int,
+    policy: PolicyConfig | None,
+    fills: dict[str, PatternFill] | None = None,
+    target_set: set[str] | None = None,
+    db_file: Path | None = None,
+) -> int:
+    """Mark days before DOJ as 'NJ' and days after Exit Date (or full month if LEFT) as 'LEFT'."""
+    if max_day < 1:
+        return 0
+    hr_map = {str(r["emp_id"]): r for r in list_hr_master_details(include_left=True, db_file=db_file)}
+    db_left_ids = get_db_left_ids(db_file=db_file)
+    mst_exit: dict[str, tuple[int, str]] = {}
+    try:
+        conn = get_connection(db_file)
+        try:
+            for r in conn.execute("SELECT emp_id, is_left, exit_date FROM master_employees WHERE is_left = 1 OR exit_date != ''").fetchall():
+                mst_exit[str(r[0]).strip()] = (int(r[1] or 0), str(r[2] or "").strip())
+        finally:
+            conn.close()
+    except Exception:
+        pass
+
+    eff_fills = fills if fills is not None else STATUS_FILLS
+    days_in_mo = calendar.monthrange(yr, mo)[1]
+    hi_d = min(max_day, days_in_mo)
+    marked = 0
+
+    sheets = _iter_attendance_sheets(wb)
+    for ws, _, _ in sheets:
+        fdc = _first_day_col(ws)
+        for r in range(6, ws.max_row + 1):
+            raw_id = _cell_text(ws, r, 2).strip()
+            nid = norm_id(raw_id)
+            if not nid:
+                continue
+            if target_set is not None and nid not in target_set:
+                continue
+            hr = hr_map.get(nid, {})
+            m_left, m_exit = mst_exit.get(nid, (0, ""))
+
+            # 1. Not Joined ('NJ') before DOJ
+            doj_dt = _parse_iso_or_dmy_date(hr.get("doj"))
+            if doj_dt is not None:
+                if (doj_dt.year, doj_dt.month) == (yr, mo) and doj_dt.day > 1:
+                    nj_end = min(hi_d, doj_dt.day - 1)
+                    note_nj = f"Not Joined (DOJ: {doj_dt.strftime('%d-%b-%Y')})"
+                    for d in range(1, nj_end + 1):
+                        cel = ws.cell(row=r, column=fdc + d - 1)
+                        _apply_status_cell(cel, "NJ", note_nj, paint=True, fills=eff_fills)
+                        marked += 1
+                elif (doj_dt.year, doj_dt.month) > (yr, mo):
+                    note_nj = f"Not Joined (DOJ: {doj_dt.strftime('%d-%b-%Y')})"
+                    for d in range(1, hi_d + 1):
+                        cel = ws.cell(row=r, column=fdc + d - 1)
+                        _apply_status_cell(cel, "NJ", note_nj, paint=True, fills=eff_fills)
+                        marked += 1
+
+            # 2. LEFT ('LEFT') after exit date (or entire month if marked LEFT without exit date in/after month)
+            is_left_emp = (
+                is_left_id(nid, policy)
+                or (nid in db_left_ids)
+                or bool(hr.get("is_left"))
+                or bool(m_left)
+            )
+            if is_left_emp:
+                exit_raw = str(hr.get("date_of_exit") or m_exit or "").strip()
+                if not exit_raw and policy is not None:
+                    lbl = str(policy.custom_left_ids.get(nid, ""))
+                    if "(Exit:" in lbl:
+                        exit_raw = lbl.split("(Exit:", 1)[1].rstrip(")").strip()
+                exit_dt = _parse_iso_or_dmy_date(exit_raw)
+                if exit_dt is not None:
+                    if (exit_dt.year, exit_dt.month) == (yr, mo):
+                        note_l = f"LEFT (Exit: {exit_dt.strftime('%d-%b-%Y')})"
+                        for d in range(max(1, exit_dt.day + 1), hi_d + 1):
+                            cel = ws.cell(row=r, column=fdc + d - 1)
+                            _apply_status_cell(cel, "LEFT", note_l, paint=True, fills=eff_fills)
+                            marked += 1
+                    elif (exit_dt.year, exit_dt.month) < (yr, mo):
+                        note_l = f"LEFT (Exit: {exit_dt.strftime('%d-%b-%Y')})"
+                        for d in range(1, hi_d + 1):
+                            cel = ws.cell(row=r, column=fdc + d - 1)
+                            _apply_status_cell(cel, "LEFT", note_l, paint=True, fills=eff_fills)
+                            marked += 1
+                else:
+                    for d in range(1, hi_d + 1):
+                        cel = ws.cell(row=r, column=fdc + d - 1)
+                        _apply_status_cell(cel, "LEFT", "LEFT", paint=True, fills=eff_fills)
+                        marked += 1
+    return marked
 
 
 def parse_date_list(s: str, days_in_mo: int) -> list[int]:
