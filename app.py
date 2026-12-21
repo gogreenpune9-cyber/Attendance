@@ -3219,11 +3219,17 @@ class AttendanceApp(tk.Tk):
 
         self.mst_from_var = tk.StringVar()
         self.mst_to_var = tk.StringVar()
+        self.mst_date_field_var = tk.StringVar(value="DOJ / Exit (Any)")
         self._make_month_range_bar(
             wrap, self.mst_from_var, self.mst_to_var,
             on_apply=self._refresh_master_tree,
             on_export=self._export_master_analysis_range_excel,
-            label="Analysis Month Range (DOJ / Exit):",
+            label="Analysis:",
+            field_var=self.mst_date_field_var,
+            field_options=[
+                "DOJ / Exit (Any)", "DOJ", "DOL / Exit Date",
+                "DOB", "3-Month Review", "6-Month Review", "Confirmation Date",
+            ],
         ).pack(fill="x", pady=(0, 6))
 
         self._mst_st_btns: dict[str, ttk.Button] = {}
@@ -3991,11 +3997,8 @@ class AttendanceApp(tk.Tk):
             nid_row = norm_id(eid)
             hr = hr_map.get(nid_row, {})
             if mst_f_d or mst_t_d:
-                doj_s = str(hr.get("doj") or "")[:10]
-                ext_s = str(hr.get("exit_date") or "")[:10]
-                in_doj = bool(doj_s) and (not mst_f_d or doj_s >= mst_f_d) and (not mst_t_d or doj_s <= mst_t_d)
-                in_ext = bool(ext_s) and (not mst_f_d or ext_s >= mst_f_d) and (not mst_t_d or ext_s <= mst_t_d)
-                if not (in_doj or in_ext):
+                mf = self.mst_date_field_var.get() if hasattr(self, "mst_date_field_var") else "DOJ / Exit (Any)"
+                if not self._hr_matches_date_range(hr, mf, mst_f_d, mst_t_d):
                     continue
             em = get_employee_email(eid, self.policy) or str(hr.get("email_official") or hr.get("email_personal") or "")
             desig = str(hr.get("designation") or "")
@@ -4978,11 +4981,14 @@ class AttendanceApp(tk.Tk):
         self.dev_search_var.trace_add("write", lambda *_: self._refresh_deviations_tree())
         self.dev_from_var = tk.StringVar()
         self.dev_to_var = tk.StringVar()
+        self.dev_date_field_var = tk.StringVar(value="Deviation Date")
         self._make_month_range_bar(
             wrap, self.dev_from_var, self.dev_to_var,
             on_apply=lambda: self._apply_quick_month_to_dev(),
             on_export=self._export_deviations_range_excel,
-            label="Month Range:",
+            label="Date Range:",
+            field_var=self.dev_date_field_var,
+            field_options=["Deviation Date", "Completed Date"],
         ).pack(fill="x", pady=(0, 4))
 
         bot = ttk.Frame(wrap, style="Card.TFrame")
@@ -5603,14 +5609,40 @@ class AttendanceApp(tk.Tk):
         wb.save(out_p)
         messagebox.showinfo("Export Complete", f"Saved {cnt} row(s) ({f_ym} to {t_ym}) to:\n{out_p}")
 
+    @staticmethod
+    def _hr_matches_date_range(hr: dict, field_label: str, f_iso: str, t_iso: str) -> bool:
+        """Check if an HR master record matches [f_iso, t_iso] on the chosen date field."""
+        def _in(d_val: object) -> bool:
+            s = str(d_val or "").strip()[:10]
+            if not s or len(s) < 10:
+                return False
+            return (not f_iso or s >= f_iso) and (not t_iso or s <= t_iso)
+
+        fl = (field_label or "DOJ / Exit (Any)").strip()
+        if fl == "DOJ":
+            return _in(hr.get("doj"))
+        if fl == "DOL / Exit Date":
+            return _in(hr.get("exit_date"))
+        if fl == "DOB":
+            return _in(hr.get("dob"))
+        if fl == "3-Month Review":
+            return _in(hr.get("review_3m_date"))
+        if fl == "6-Month Review":
+            return _in(hr.get("review_6m_date"))
+        if fl == "Confirmation Date":
+            return _in(hr.get("confirmation_date"))
+        return _in(hr.get("doj")) or _in(hr.get("exit_date"))
+
     def _export_master_analysis_range_excel(self) -> None:
         import openpyxl
-        f_ym, t_ym = self._parse_month_range(self.mst_from_var, self.mst_to_var)
-        hr_rows = list_hr_master_details()
+        f_d, t_d = self._parse_date_range(self.mst_from_var, self.mst_to_var)
+        mf = self.mst_date_field_var.get() if hasattr(self, "mst_date_field_var") else "DOJ / Exit (Any)"
+        hr_rows = list_hr_master_details(include_left=True)
         mst_map = merged_master(self.policy)
+        safe_mf = re.sub(r"[^A-Za-z0-9]+", "_", mf).strip("_")
         out_p = filedialog.asksaveasfilename(
-            title="Export Employee Master Analysis (.xlsx)",
-            initialfile=f"Employee_Master_Analysis_{f_ym or 'ALL'}_to_{t_ym or 'ALL'}.xlsx",
+            title=f"Export Employee Master Analysis ({mf})",
+            initialfile=f"Employee_Master_{safe_mf}_{f_d or 'ALL'}_to_{t_d or 'ALL'}.xlsx",
             defaultextension=".xlsx",
             filetypes=[("Excel Workbook", "*.xlsx")],
         )
@@ -5619,33 +5651,29 @@ class AttendanceApp(tk.Tk):
         wb = openpyxl.Workbook()
         ws = wb.active
         ws.title = "Master_Analysis"
-        ws.append(["Emp ID", "Employee Name", "Company", "Department", "Designation", "Region", "Base Location", "DOJ", "Exit Date", "Status", "3M Review", "6M Review", "Confirmation Date"])
+        ws.append(["Emp ID", "Employee Name", "Company", "Department", "Designation", "Region", "Base Location", "DOB", "DOJ", "DOL / Exit Date", "Status", "3M Review", "6M Review", "Confirmation Date"])
         cnt = 0
         for hr in hr_rows:
             eid = str(hr.get("emp_id") or "").strip()
             rec = mst_map.get(norm_id(eid))
-            doj_ym = str(hr.get("doj") or "")[:7]
-            exit_ym = str(hr.get("exit_date") or "")[:7]
-            if f_ym or t_ym:
-                in_doj = bool(doj_ym) and (not f_ym or doj_ym >= f_ym) and (not t_ym or doj_ym <= t_ym)
-                in_ext = bool(exit_ym) and (not f_ym or exit_ym >= f_ym) and (not t_ym or exit_ym <= t_ym)
-                if not (in_doj or in_ext):
-                    continue
+            if (f_d or t_d) and not self._hr_matches_date_range(hr, mf, f_d, t_d):
+                continue
             st_lbl = "LEFT" if (hr.get("is_left") or is_left_id(norm_id(eid), self.policy)) else "Active"
             ws.append([
-                eid, str(hr.get("employee_name") or (rec[0] if rec else "")),
+                eid, str(hr.get("emp_name_aadhar") or hr.get("employee_name") or (rec[0] if rec else "")),
                 str(hr.get("company") or (rec[5] if rec else "")),
                 str(hr.get("department") or (rec[1] if rec else "")),
                 str(hr.get("designation") or ""),
                 str(hr.get("region") or (rec[6] if rec else "")),
-                str(hr.get("base_location") or (rec[7] if rec else "")),
+                str(hr.get("location") or hr.get("base_location") or (rec[7] if rec else "")),
+                fmt_dmy(str(hr.get("dob") or "")),
                 fmt_dmy(str(hr.get("doj") or "")), fmt_dmy(str(hr.get("exit_date") or "")), st_lbl,
                 fmt_dmy(str(hr.get("review_3m_date") or "")), fmt_dmy(str(hr.get("review_6m_date") or "")),
                 fmt_dmy(str(hr.get("confirmation_date") or "")),
             ])
             cnt += 1
         wb.save(out_p)
-        messagebox.showinfo("Analysis Exported", f"Saved {cnt} employee record(s) to:\n{out_p}")
+        messagebox.showinfo("Analysis Exported", f"Saved {cnt} employee record(s) matched on '{mf}' to:\n{out_p}")
 
     def _export_deviations_range_excel(self) -> None:
         import openpyxl
@@ -5670,8 +5698,14 @@ class AttendanceApp(tk.Tk):
         ws.append(["Month", "Emp ID", "Employee Name", "Company", "Date", "Status", "Days", "Note", "State", "Completed At"])
         cy, cm = y1, m1
         cnt = 0
+        dev_mf = self.dev_date_field_var.get() if hasattr(self, "dev_date_field_var") else "Deviation Date"
+        dev_f_d, dev_t_d = self._parse_date_range(self.dev_from_var, self.dev_to_var)
+        dev_col = "completed_at" if dev_mf == "Completed Date" else "att_date"
         while (cy, cm) <= (y2, m2):
             for d in list_deviations(cy, cm, company_filter=comp):
+                dv_s = str(d.get(dev_col) or "")[:10]
+                if (dev_f_d or dev_t_d) and (not dv_s or (dev_f_d and dv_s < dev_f_d) or (dev_t_d and dv_s > dev_t_d)):
+                    continue
                 ws.append([
                     f"{cy:04d}-{cm:02d}", d.get("emp_id", ""), d.get("emp_name", ""), d.get("company", ""),
                     d.get("att_date", ""), d.get("status", ""), d.get("days", ""), d.get("note", ""),
@@ -5690,11 +5724,14 @@ class AttendanceApp(tk.Tk):
         f_d, t_d = self._parse_date_range(self.co_from_var, self.co_to_var)
         comp = self.co_comp_var.get().strip() or "ALL"
         rows = list_comp_offs(company_filter=comp)
+        co_mf = self.co_date_field_var.get() if hasattr(self, "co_date_field_var") else "Earn Date"
+        co_col = "expiry_date" if co_mf == "Expiry Date" else ("used_date_a" if co_mf == "Used Date" else "earn_date")
         if f_d or t_d:
             rows = [
                 r for r in rows
-                if (not f_d or str(r.get("earn_date") or "")[:10] >= f_d)
-                and (not t_d or str(r.get("earn_date") or "")[:10] <= t_d)
+                if str(r.get(co_col) or "")[:10]
+                and (not f_d or str(r.get(co_col) or "")[:10] >= f_d)
+                and (not t_d or str(r.get(co_col) or "")[:10] <= t_d)
             ]
         out_p = filedialog.asksaveasfilename(
             title="Export Comp-OFF Register Range (.xlsx)",
@@ -5842,10 +5879,18 @@ class AttendanceApp(tk.Tk):
         on_apply=None,
         on_export=None,
         label: str = "Date Range:",
+        field_var: tk.StringVar | None = None,
+        field_options: list[str] | None = None,
     ) -> ttk.Frame:
-        """Reusable compact From/To Calendar Date Range bar (DD-MMM-YYYY) for display filtering & Excel export."""
+        """Reusable compact From/To Calendar Date Range bar (DD-MMM-YYYY) with optional Match-Field selector."""
         bar = ttk.Frame(parent, style="Card.TFrame")
         ttk.Label(bar, text=label, style="Card.TLabel").pack(side="left", padx=(0, 6))
+        if field_var is not None and field_options:
+            ttk.Label(bar, text="Match:", style="Muted.TLabel").pack(side="left")
+            cb_f = ttk.Combobox(bar, textvariable=field_var, values=field_options, state="readonly", width=16)
+            cb_f.pack(side="left", padx=(3, 8))
+            if on_apply:
+                cb_f.bind("<<ComboboxSelected>>", lambda _e: on_apply())
         ttk.Label(bar, text="From:", style="Muted.TLabel").pack(side="left")
         ent_f = ttk.Entry(bar, textvariable=from_var, width=12)
         ent_f.pack(side="left", padx=(3, 2))
@@ -6015,11 +6060,14 @@ class AttendanceApp(tk.Tk):
         cb_st.bind("<<ComboboxSelected>>", lambda _e: self._refresh_co_tree())
         self.co_from_var = tk.StringVar()
         self.co_to_var = tk.StringVar()
+        self.co_date_field_var = tk.StringVar(value="Earn Date")
         self._make_month_range_bar(
             wrap, self.co_from_var, self.co_to_var,
             on_apply=self._refresh_co_tree,
             on_export=self._export_comp_off_range_excel,
-            label="Earn Month Range:",
+            label="Date Range:",
+            field_var=self.co_date_field_var,
+            field_options=["Earn Date", "Expiry Date", "Used Date"],
         ).pack(fill="x", pady=(0, 6))
 
         ttk.Label(flt, text="Company:", style="Card.TLabel").pack(side="left", padx=(6, 3))
@@ -6177,6 +6225,8 @@ class AttendanceApp(tk.Tk):
 
         co_f_d, co_t_d = self._parse_date_range(getattr(self, "co_from_var", None), getattr(self, "co_to_var", None))
         if co_f_d or co_t_d:
+            co_mf = self.co_date_field_var.get() if hasattr(self, "co_date_field_var") else "Earn Date"
+            co_col = "expiry_date" if co_mf == "Expiry Date" else ("used_date_a" if co_mf == "Used Date" else "earn_date")
             rows = list_comp_offs(
                 status_filter=self.co_status_var.get(),
                 company_filter=self.co_comp_var.get(),
@@ -6185,8 +6235,9 @@ class AttendanceApp(tk.Tk):
             )
             rows = [
                 r for r in rows
-                if (not co_f_d or str(r.get("earn_date") or "")[:10] >= co_f_d)
-                and (not co_t_d or str(r.get("earn_date") or "")[:10] <= co_t_d)
+                if str(r.get(co_col) or "")[:10]
+                and (not co_f_d or str(r.get(co_col) or "")[:10] >= co_f_d)
+                and (not co_t_d or str(r.get(co_col) or "")[:10] <= co_t_d)
             ]
         else:
             rows = list_comp_offs(
@@ -11102,11 +11153,14 @@ class AttendanceApp(tk.Tk):
 
         self.loan_from_var = tk.StringVar()
         self.loan_to_var = tk.StringVar()
+        self.loan_date_field_var = tk.StringVar(value="Start Date")
         self._make_month_range_bar(
             wrap, self.loan_from_var, self.loan_to_var,
             on_apply=self._refresh_salary_loans,
             on_export=self._export_loans_excel,
-            label="Loan Start Month Range:",
+            label="Date Range:",
+            field_var=self.loan_date_field_var,
+            field_options=["Start Date", "Last Payment Date"],
         ).pack(fill="x", pady=(0, 6))
 
         # Action Bars (pinned bottom)
@@ -11187,12 +11241,19 @@ class AttendanceApp(tk.Tk):
             getattr(self, "loan_to_var", None),
         )
         if f_d or t_d:
+            l_mf = self.loan_date_field_var.get() if hasattr(self, "loan_date_field_var") else "Start Date"
             filtered: list[dict[str, object]] = []
             for r in rows:
-                sd = str(r.get("start_date") or "").strip()[:10]
-                if f_d and sd < f_d:
+                if l_mf == "Last Payment Date":
+                    pays = list_salary_loan_payments(int(r["id"]))
+                    dt_s = max((str(p.get("date_received") or "")[:10] for p in pays), default="")
+                else:
+                    dt_s = str(r.get("start_date") or "").strip()[:10]
+                if not dt_s:
                     continue
-                if t_d and sd > t_d:
+                if f_d and dt_s < f_d:
+                    continue
+                if t_d and dt_s > t_d:
                     continue
                 filtered.append(r)
             return filtered
