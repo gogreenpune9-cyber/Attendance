@@ -42,6 +42,7 @@ from attendance_db import (
     get_connection,
     get_db_left_ids,
     get_due_reviews_and_confirmations,
+    get_employee_loan_deductions_for_month,
     get_final_attendance_snapshot_meta,
     is_month_locked,
     save_skipped_generation_employees,
@@ -4551,7 +4552,7 @@ def run_preflight_check(
     }
 
 
-def generate_payroll_summary(register_path: str, out_path: str | None = None) -> dict[str, object]:
+def generate_payroll_summary(register_path: str, out_path: str | None = None, db_file: Path | None = None) -> dict[str, object]:
     """Compute company-wise and employee-wise monthly payroll summary from a Finalised Attendance workbook."""
     if not register_path or not os.path.exists(register_path):
         raise FileNotFoundError(f"Attendance file not found: {register_path}")
@@ -4561,6 +4562,32 @@ def generate_payroll_summary(register_path: str, out_path: str | None = None) ->
         sheets = _iter_attendance_sheets(wb)
         if not sheets:
             raise ValueError("No valid attendance sheets found in workbook.")
+
+        # Detect (year, month) for effective loan deduction lookup
+        yr_p, mo_p = dt_mod.date.today().year, dt_mod.date.today().month
+        for ws_t, _, _ in sheets:
+            title_txt = " ".join(_cell_text(ws_t, rr, 1) for rr in (1, 2)).strip()
+            yr_found, mo_found = _parse_month_year_from_text(title_txt) if "_parse_month_year_from_text" in globals() else (0, 0)
+            if not (yr_found and mo_found):
+                m_ym = re.search(
+                    r"\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s*[-/]?\s*(20\d{2})\b",
+                    title_txt,
+                    re.I,
+                )
+                if m_ym:
+                    mon_k = m_ym.group(1)[:3].lower()
+                    mon_list = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+                    if mon_k in mon_list:
+                        mo_found = mon_list.index(mon_k) + 1
+                        yr_found = int(m_ym.group(2))
+            if yr_found and mo_found:
+                yr_p, mo_p = yr_found, mo_found
+                break
+
+        try:
+            loan_ded_map = get_employee_loan_deductions_for_month(yr_p, mo_p, db_file=db_file)
+        except Exception:
+            loan_ded_map = {}
 
         emp_rows: list[dict[str, object]] = []
         comp_totals: dict[str, dict[str, float]] = {}
@@ -4607,20 +4634,24 @@ def generate_payroll_summary(register_path: str, out_path: str | None = None) ->
                     + 0.5 * (counts["HD"] + counts["COHD"] + counts["HW"])
                     + ext_d
                 )
+                eid_u = eid.upper()
+                loan_ded = round(float(loan_ded_map.get(eid_u) or loan_ded_map.get(eid_u.lstrip("0") or "0") or 0.0), 2)
                 row_d = {
                     "emp_id": eid, "name": name, "dept": dept, "company": comp,
                     "type": emp_type, "scheme": scheme, **counts,
                     "outstation_days": out_d, "extra_days": ext_d, "payable_days": round(payable, 2),
+                    "loan_deduction": loan_ded,
                 }
                 emp_rows.append(row_d)
 
-                ct = comp_totals.setdefault(comp, {**{k: 0.0 for k in codes}, "employees": 0.0, "outstation_days": 0.0, "extra_days": 0.0, "payable_days": 0.0})
+                ct = comp_totals.setdefault(comp, {**{k: 0.0 for k in codes}, "employees": 0.0, "outstation_days": 0.0, "extra_days": 0.0, "payable_days": 0.0, "loan_deduction": 0.0})
                 ct["employees"] += 1
                 for k in codes:
                     ct[k] += counts[k]
                 ct["outstation_days"] += out_d
                 ct["extra_days"] += ext_d
                 ct["payable_days"] += payable
+                ct["loan_deduction"] = round(ct["loan_deduction"] + loan_ded, 2)
     finally:
         wb.close()
 
@@ -4634,7 +4665,7 @@ def generate_payroll_summary(register_path: str, out_path: str | None = None) ->
         hdr_font = Font(color="FFFFFF", bold=True)
         center = Alignment(horizontal="center", vertical="center")
 
-        c_headers = ["Company", "Employees", "P", "LM", "EG", "HD", "A", "WO", "PH", "L", "WFH", "CO", "COHD", "PW", "HW", "P-NT", "Outstation Days", "Extra Days", "Payable Days"]
+        c_headers = ["Company", "Employees", "P", "LM", "EG", "HD", "A", "WO", "PH", "L", "WFH", "CO", "COHD", "PW", "HW", "P-NT", "Outstation Days", "Extra Days", "Payable Days", "Loan Deduction"]
         ws_c.append(c_headers)
         for ci in range(1, len(c_headers) + 1):
             cel = ws_c.cell(row=1, column=ci)
@@ -4644,7 +4675,7 @@ def generate_payroll_summary(register_path: str, out_path: str | None = None) ->
             cel.border = bdr
 
         for comp, ct in sorted(comp_totals.items()):
-            vals = [comp, int(ct["employees"]), *(int(ct[k]) for k in codes), round(ct["outstation_days"], 2), round(ct["extra_days"], 2), round(ct["payable_days"], 2)]
+            vals = [comp, int(ct["employees"]), *(int(ct[k]) for k in codes), round(ct["outstation_days"], 2), round(ct["extra_days"], 2), round(ct["payable_days"], 2), round(ct["loan_deduction"], 2)]
             ws_c.append(vals)
             for ci in range(1, len(c_headers) + 1):
                 cel = ws_c.cell(row=ws_c.max_row, column=ci)
@@ -4653,7 +4684,7 @@ def generate_payroll_summary(register_path: str, out_path: str | None = None) ->
                     cel.alignment = center
 
         ws_e = out_wb.create_sheet("Employee_Payroll_Summary")
-        e_headers = ["Emp ID", "Name", "Department", "Company", "Type", "Scheme", *codes, "Outstation Days", "Extra Days", "Payable Days"]
+        e_headers = ["Emp ID", "Name", "Department", "Company", "Type", "Scheme", *codes, "Outstation Days", "Extra Days", "Payable Days", "Loan Deduction"]
         ws_e.append(e_headers)
         for ci in range(1, len(e_headers) + 1):
             cel = ws_e.cell(row=1, column=ci)
@@ -4662,7 +4693,7 @@ def generate_payroll_summary(register_path: str, out_path: str | None = None) ->
             cel.alignment = center
             cel.border = bdr
         for er in emp_rows:
-            vals = [er["emp_id"], er["name"], er["dept"], er["company"], er["type"], er["scheme"], *(er[k] for k in codes), er["outstation_days"], er["extra_days"], er["payable_days"]]
+            vals = [er["emp_id"], er["name"], er["dept"], er["company"], er["type"], er["scheme"], *(er[k] for k in codes), er["outstation_days"], er["extra_days"], er["payable_days"], er["loan_deduction"]]
             ws_e.append(vals)
             for ci in range(1, len(e_headers) + 1):
                 cel = ws_e.cell(row=ws_e.max_row, column=ci)
@@ -4675,7 +4706,7 @@ def generate_payroll_summary(register_path: str, out_path: str | None = None) ->
         for ws_x in (ws_c, ws_e):
             ws_x.freeze_panes = "A2"
             for ci in range(1, ws_x.max_column + 1):
-                ws_x.column_dimensions[get_column_letter(ci)].width = 16 if ci <= 4 else 11
+                ws_x.column_dimensions[get_column_letter(ci)].width = 16 if ci <= 4 or ci == ws_x.max_column else 11
         out_wb.save(out_path)
 
     return {
@@ -4683,6 +4714,7 @@ def generate_payroll_summary(register_path: str, out_path: str | None = None) ->
         "companies": comp_totals,
         "rows": emp_rows,
         "out_path": out_path or "",
+        "loan_month": f"{yr_p:04d}-{mo_p:02d}",
     }
 
 
@@ -5123,6 +5155,11 @@ def export_final_attendance_from_db(
     bdr = Border(left=thin, right=thin, top=thin, bottom=thin)
     mo_lbl = dt_mod.date(int(year), int(month), 1).strftime("%B %Y")
 
+    try:
+        loan_ded_map = get_employee_loan_deductions_for_month(int(year), int(month), db_file=db_file)
+    except Exception:
+        loan_ded_map = {}
+
     total_emps = 0
     for c_name in sorted(by_comp.keys()):
         ws = wb.create_sheet(c_name)
@@ -5130,7 +5167,7 @@ def export_final_attendance_from_db(
         ws["A1"].font = Font(bold=True, size=12)
         headers = ["Sr", "Emp ID", "Department", "Name", "ESSL Name", "Company", "Type", "Scheme", "Region"]
         headers.extend(str(d) for d in range(1, days_in_mo + 1))
-        headers.append("Payable Days")
+        headers.extend(["Payable Days", "Loan Deduction"])
         for ci, h in enumerate(headers, start=1):
             cel = ws.cell(row=5, column=ci, value=h)
             cel.fill = hdr_fill
@@ -5166,12 +5203,19 @@ def export_final_attendance_from_db(
             p_cel = ws.cell(row=r_idx, column=10 + days_in_mo, value=round(pay, 2))
             p_cel.border = bdr
             p_cel.alignment = Alignment(horizontal="center")
+            raw_u = str(erec["raw_id"] or "").strip().upper()
+            l_ded = round(float(loan_ded_map.get(raw_u) or loan_ded_map.get(raw_u.lstrip("0") or "0") or 0.0), 2)
+            ld_cel = ws.cell(row=r_idx, column=11 + days_in_mo, value=l_ded)
+            ld_cel.border = bdr
+            ld_cel.alignment = Alignment(horizontal="right")
             r_idx += 1
         ws.freeze_panes = "E6"
         for ci in range(1, 10):
             ws.column_dimensions[get_column_letter(ci)].width = 16 if ci in (3, 4, 5) else 10
         for d in range(1, days_in_mo + 1):
             ws.column_dimensions[get_column_letter(9 + d)].width = 6
+        ws.column_dimensions[get_column_letter(10 + days_in_mo)].width = 13
+        ws.column_dimensions[get_column_letter(11 + days_in_mo)].width = 15
 
     out_p.parent.mkdir(parents=True, exist_ok=True)
     wb.save(out_p)

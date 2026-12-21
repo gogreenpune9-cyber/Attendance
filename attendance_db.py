@@ -645,6 +645,21 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS salary_loan_emi_overrides (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            loan_id INTEGER NOT NULL,
+            year_month TEXT NOT NULL,
+            override_emi REAL NOT NULL,
+            reason TEXT NOT NULL DEFAULT '',
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL,
+            UNIQUE(loan_id, year_month),
+            FOREIGN KEY(loan_id) REFERENCES salary_loans(id) ON DELETE CASCADE
+        )
+        """
+    )
     for idx_sql in (
         "CREATE INDEX IF NOT EXISTS idx_att_ym_comp ON attendance_records(year, month, company)",
         "CREATE INDEX IF NOT EXISTS idx_att_emp_ym ON attendance_records(emp_id, year, month)",
@@ -661,6 +676,7 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
         "CREATE INDEX IF NOT EXISTS idx_loan_emp_status ON salary_loans(emp_id, status)",
         "CREATE INDEX IF NOT EXISTS idx_loan_comp ON salary_loans(company)",
         "CREATE INDEX IF NOT EXISTS idx_loan_pay_lid ON salary_loan_payments(loan_id, month_number)",
+        "CREATE INDEX IF NOT EXISTS idx_loan_ovr_lid_ym ON salary_loan_emi_overrides(loan_id, year_month)",
     ):
         conn.execute(idx_sql)
     conn.commit()
@@ -5026,6 +5042,7 @@ def record_salary_loan_payment(
 def delete_salary_loan(loan_id: int, db_file: Path | None = None) -> int:
     conn = get_connection(db_file)
     try:
+        conn.execute("DELETE FROM salary_loan_emi_overrides WHERE loan_id = ?", (int(loan_id),))
         conn.execute("DELETE FROM salary_loan_payments WHERE loan_id = ?", (int(loan_id),))
         cur = conn.execute("DELETE FROM salary_loans WHERE id = ?", (int(loan_id),))
         conn.commit()
@@ -5198,16 +5215,324 @@ def undo_last_salary_loan_payment(loan_id: int, db_file: Path | None = None) -> 
         conn.close()
 
 
+def _norm_ym(val: str) -> str:
+    """Normalize a date or year-month string to 'YYYY-MM'."""
+    s = (val or "").strip()
+    if len(s) >= 7 and s[4] == "-" and s[:4].isdigit() and s[5:7].isdigit():
+        return f"{int(s[:4]):04d}-{int(s[5:7]):02d}"
+    for fmt in ("%d-%b-%Y", "%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%b-%Y", "%B %Y"):
+        try:
+            d = dt_mod.datetime.strptime(s, fmt)
+            return f"{d.year:04d}-{d.month:02d}"
+        except ValueError:
+            pass
+    today = dt_mod.date.today()
+    return f"{today.year:04d}-{today.month:02d}"
+
+
+def set_salary_loan_emi_override(
+    loan_id: int,
+    year_month: str,
+    override_emi: float,
+    reason: str = "",
+    updated_by: str = "",
+    db_file: Path | None = None,
+) -> dict[str, object]:
+    """Save or update a per-month manual EMI override (0 = skip / moratorium)."""
+    lid = int(loan_id)
+    ym = _norm_ym(year_month)
+    amt = round(max(0.0, float(override_emi)), 2)
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    conn = get_connection(db_file)
+    try:
+        conn.execute(
+            """
+            INSERT INTO salary_loan_emi_overrides (loan_id, year_month, override_emi, reason, updated_by, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(loan_id, year_month) DO UPDATE SET
+                override_emi = excluded.override_emi,
+                reason = excluded.reason,
+                updated_by = excluded.updated_by,
+                updated_at = excluded.updated_at
+            """,
+            (lid, ym, amt, (reason or "").strip(), (updated_by or "").strip(), now_iso),
+        )
+        conn.commit()
+        return {"loan_id": lid, "year_month": ym, "override_emi": amt, "reason": (reason or "").strip(), "updated_at": now_iso}
+    finally:
+        conn.close()
+
+
+def delete_salary_loan_emi_override(
+    loan_id: int,
+    year_month: str,
+    db_file: Path | None = None,
+) -> int:
+    """Remove a per-month EMI override so the loan reverts to its default EMI."""
+    lid = int(loan_id)
+    ym = _norm_ym(year_month)
+    conn = get_connection(db_file)
+    try:
+        cur = conn.execute(
+            "DELETE FROM salary_loan_emi_overrides WHERE loan_id = ? AND year_month = ?",
+            (lid, ym),
+        )
+        conn.commit()
+        return cur.rowcount
+    finally:
+        conn.close()
+
+
+def list_salary_loan_emi_overrides(
+    loan_id: int | None = None,
+    year_month: str = "",
+    db_file: Path | None = None,
+) -> list[dict[str, object]]:
+    """List saved per-month EMI overrides / skip months."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        wheres: list[str] = []
+        args: list[object] = []
+        if loan_id is not None:
+            wheres.append("loan_id = ?")
+            args.append(int(loan_id))
+        if year_month:
+            wheres.append("year_month = ?")
+            args.append(_norm_ym(year_month))
+        wsql = f"WHERE {' AND '.join(wheres)}" if wheres else ""
+        rows = conn.execute(
+            f"SELECT * FROM salary_loan_emi_overrides {wsql} ORDER BY year_month ASC, loan_id ASC",
+            args,
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def get_effective_loan_emi(
+    loan_row: dict[str, object],
+    year_month: str,
+    db_file: Path | None = None,
+) -> tuple[float, bool, str]:
+    """Return (effective_emi, is_override, reason) for a loan in the given YYYY-MM."""
+    ym = _norm_ym(year_month)
+    lid = int(loan_row["id"])
+    rem = float(loan_row.get("remaining_principal") or 0.0)
+    ovrs = list_salary_loan_emi_overrides(loan_id=lid, year_month=ym, db_file=db_file)
+    if ovrs:
+        amt = round(max(0.0, float(ovrs[0].get("override_emi") or 0.0)), 2)
+        rsn = str(ovrs[0].get("reason") or "").strip()
+        if amt > 0 and str(loan_row.get("interest_type") or "") == "none":
+            amt = round(min(amt, rem), 2)
+        return amt, True, rsn
+    base_emi = float(loan_row.get("emi_amount") or 0.0)
+    if str(loan_row.get("interest_type") or "") == "none":
+        base_emi = round(min(base_emi, rem), 2)
+    return round(max(0.0, base_emi), 2), False, ""
+
+
+def get_employee_loan_deductions_for_month(
+    year: int,
+    month: int,
+    db_file: Path | None = None,
+) -> dict[str, float]:
+    """Return {emp_id: total_loan_deduction} for (year, month).
+
+    Uses actually posted payments in that YYYY-MM if present for a loan;
+    otherwise uses the planned effective EMI (respecting per-month overrides / skip months)
+    for Active loans whose start_date is on or before the end of that month.
+    """
+    ym = f"{int(year):04d}-{int(month):02d}"
+    import calendar as _cal
+    last_day = _cal.monthrange(int(year), int(month))[1]
+    end_iso = f"{ym}-{last_day:02d}"
+
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        loans = [dict(r) for r in conn.execute("SELECT * FROM salary_loans").fetchall()]
+        pay_rows = conn.execute(
+            "SELECT loan_id, amount_paid FROM salary_loan_payments WHERE substr(date_received, 1, 7) = ?",
+            (ym,),
+        ).fetchall()
+        posted_by_loan: dict[int, float] = {}
+        for pr in pay_rows:
+            lid_p = int(pr["loan_id"])
+            posted_by_loan[lid_p] = round(posted_by_loan.get(lid_p, 0.0) + float(pr["amount_paid"] or 0.0), 2)
+        ovr_rows = conn.execute(
+            "SELECT loan_id, override_emi FROM salary_loan_emi_overrides WHERE year_month = ?",
+            (ym,),
+        ).fetchall()
+        ovr_by_loan = {int(r["loan_id"]): float(r["override_emi"] or 0.0) for r in ovr_rows}
+    finally:
+        conn.close()
+
+    ded_map: dict[str, float] = {}
+    for ln in loans:
+        eid = str(ln.get("emp_id") or "").strip()
+        if not eid:
+            continue
+        lid = int(ln["id"])
+        amt = 0.0
+        if lid in posted_by_loan:
+            amt = posted_by_loan[lid]
+        elif str(ln.get("status") or "") == "Active" and float(ln.get("remaining_principal") or 0.0) > 0.01:
+            sd = str(ln.get("start_date") or "").strip()[:10]
+            if sd and sd > end_iso:
+                continue
+            if lid in ovr_by_loan:
+                amt = round(max(0.0, ovr_by_loan[lid]), 2)
+            else:
+                emi = float(ln.get("emi_amount") or 0.0)
+                rem = float(ln.get("remaining_principal") or 0.0)
+                amt = round(min(emi, rem) if str(ln.get("interest_type") or "") == "none" else emi, 2)
+        if amt > 0:
+            # Key by stripped raw ID and normalized stripped-leading-zero form
+            key_u = eid.upper()
+            ded_map[key_u] = round(ded_map.get(key_u, 0.0) + amt, 2)
+            norm_k = key_u.lstrip("0") or "0"
+            if norm_k != key_u:
+                ded_map[norm_k] = round(ded_map.get(norm_k, 0.0) + amt, 2)
+    return ded_map
+
+
+def get_salary_loan_alerts(
+    year: int | None = None,
+    month: int | None = None,
+    lwp_threshold: int = 5,
+    db_file: Path | None = None,
+) -> dict[str, list[dict[str, object]]]:
+    """Compute aging & overdue alerts for Active salary loans:
+    - missed: loans behind schedule relative to start_date (excluding explicit skip overrides)
+    - lwp_leave: active loans whose employee has >= lwp_threshold A/L days in the target month
+    - closing_soon: active loans with <= 2 remaining EMIs
+    """
+    today = dt_mod.date.today()
+    t_yr = int(year or today.year)
+    t_mo = int(month or today.month)
+
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        active_loans = [
+            dict(r) for r in conn.execute(
+                "SELECT * FROM salary_loans WHERE status = 'Active' AND remaining_principal > 0.01 ORDER BY id DESC"
+            ).fetchall()
+        ]
+        pays_by_loan: dict[int, list[dict[str, object]]] = {}
+        for pr in conn.execute("SELECT * FROM salary_loan_payments ORDER BY month_number ASC").fetchall():
+            pays_by_loan.setdefault(int(pr["loan_id"]), []).append(dict(pr))
+        skips_by_loan: dict[int, set[str]] = {}
+        for ov in conn.execute("SELECT loan_id, year_month FROM salary_loan_emi_overrides WHERE override_emi <= 0").fetchall():
+            skips_by_loan.setdefault(int(ov["loan_id"]), set()).add(str(ov["year_month"]))
+
+        # Find latest attendance month if not explicitly given
+        if year is None or month is None:
+            ym_row = conn.execute(
+                "SELECT year, month FROM attendance_records ORDER BY year DESC, month DESC LIMIT 1"
+            ).fetchone()
+            if ym_row:
+                t_yr, t_mo = int(ym_row["year"]), int(ym_row["month"])
+
+        att_counts: dict[str, dict[str, int]] = {}
+        for ar in conn.execute(
+            """
+            SELECT emp_id, UPPER(TRIM(status)) AS st, COUNT(*) AS cnt
+              FROM attendance_records
+             WHERE year = ? AND month = ? AND UPPER(TRIM(status)) IN ('A', 'L')
+             GROUP BY emp_id, UPPER(TRIM(status))
+            """,
+            (t_yr, t_mo),
+        ).fetchall():
+            ek = str(ar["emp_id"] or "").strip().upper()
+            d_c = att_counts.setdefault(ek, {"A": 0, "L": 0})
+            d_c[str(ar["st"])] = int(ar["cnt"])
+            nk = ek.lstrip("0") or "0"
+            if nk != ek:
+                att_counts[nk] = d_c
+    finally:
+        conn.close()
+
+    missed: list[dict[str, object]] = []
+    lwp_leave: list[dict[str, object]] = []
+    closing_soon: list[dict[str, object]] = []
+
+    for ln in active_loans:
+        lid = int(ln["id"])
+        eid = str(ln.get("emp_id") or "").strip()
+        nm = str(ln.get("employee_name") or "")
+        comp = str(ln.get("company") or "")
+        rem = float(ln.get("remaining_principal") or 0.0)
+        emi = float(ln.get("emi_amount") or 0.0)
+        pays = pays_by_loan.get(lid, [])
+        paid_cnt = len(pays)
+        last_paid = str(pays[-1].get("date_received") or "") if pays else ""
+        skips = skips_by_loan.get(lid, set())
+
+        # 1. Missed / overdue months calculation
+        sd_str = str(ln.get("start_date") or "").strip()[:10]
+        try:
+            sd = dt_mod.date.fromisoformat(sd_str)
+        except ValueError:
+            sd = today
+        if sd <= today:
+            months_elapsed = (today.year - sd.year) * 12 + (today.month - sd.month) + 1
+            # Cap at tenure so completed-tenure overdue loans don't inflate endlessly
+            months_elapsed = min(months_elapsed, max(1, int(ln.get("tenure_months") or months_elapsed)))
+            # Count skip months within [sd, today]
+            sd_ym = f"{sd.year:04d}-{sd.month:02d}"
+            td_ym = f"{today.year:04d}-{today.month:02d}"
+            skip_in_range = sum(1 for ym_s in skips if sd_ym <= ym_s <= td_ym)
+            expected = max(0, months_elapsed - skip_in_range)
+            if expected > paid_cnt:
+                missed.append({
+                    "id": lid, "emp_id": eid, "employee_name": nm, "company": comp,
+                    "expected_months": expected, "paid_months": paid_cnt,
+                    "skipped_months": skip_in_range, "missed_count": expected - paid_cnt,
+                    "remaining_principal": round(rem, 2), "emi_amount": round(emi, 2),
+                    "last_paid_date": last_paid,
+                })
+
+        # 2. Long Leave / Absent (LWP risk)
+        ek = eid.upper()
+        ac = att_counts.get(ek) or att_counts.get(ek.lstrip("0") or "0")
+        if ac:
+            tot_al = ac.get("A", 0) + ac.get("L", 0)
+            if tot_al >= lwp_threshold:
+                lwp_leave.append({
+                    "id": lid, "emp_id": eid, "employee_name": nm, "company": comp,
+                    "year_month": f"{t_yr:04d}-{t_mo:02d}",
+                    "absent_days": ac.get("A", 0), "leave_days": ac.get("L", 0),
+                    "total_al": tot_al, "remaining_principal": round(rem, 2), "emi_amount": round(emi, 2),
+                })
+
+        # 3. Closing soon (<= 2 EMIs remaining)
+        if emi > 0:
+            est_emis = round(rem / emi, 2)
+            if est_emis <= 2.05:
+                closing_soon.append({
+                    "id": lid, "emp_id": eid, "employee_name": nm, "company": comp,
+                    "remaining_principal": round(rem, 2), "emi_amount": round(emi, 2),
+                    "est_emis_left": max(1, int(-(-rem // emi))) if rem > 0 else 0,
+                    "paid_months": paid_cnt, "tenure_months": int(ln.get("tenure_months") or 0),
+                })
+
+    return {"missed": missed, "lwp_leave": lwp_leave, "closing_soon": closing_soon, "att_ym": f"{t_yr:04d}-{t_mo:02d}"}
+
+
 def post_monthly_loan_deductions(
     date_received: str = "",
     company: str = "ALL",
     created_by: str = "",
     db_file: Path | None = None,
 ) -> dict[str, object]:
-    """Post one EMI installment for every currently Active loan matching the company filter."""
+    """Post one EMI installment for every currently Active loan matching the company filter (respects per-month overrides/skips)."""
     dt_rec = (date_received or dt_mod.date.today().isoformat()).strip()
+    ym = _norm_ym(dt_rec)
     loans = list_salary_loans(status="Active", company=company, db_file=db_file)
     posted = 0
+    skipped = 0
     total_amt = 0.0
     errors: list[str] = []
     for ln in loans:
@@ -5215,20 +5540,23 @@ def post_monthly_loan_deductions(
         rem = float(ln.get("remaining_principal") or 0.0)
         if rem <= 0.01:
             continue
+        pay_amt, is_ovr, rsn = get_effective_loan_emi(ln, ym, db_file=db_file)
+        if pay_amt <= 0:
+            skipped += 1
+            continue
         pays = list_salary_loan_payments(lid, db_file=db_file)
         next_mo = max((int(p["month_number"]) for p in pays), default=0) + 1
-        emi = float(ln.get("emi_amount") or 0.0)
-        pay_amt = round(min(emi, rem) if str(ln.get("interest_type")) == "none" else emi, 2)
-        if pay_amt <= 0:
-            continue
+        note = f"Monthly payroll deduction ({ym})"
+        if is_ovr:
+            note += f" [Override{': ' + rsn if rsn else ''}]"
         try:
             record_salary_loan_payment(
                 loan_id=lid, month_number=next_mo, amount_paid=pay_amt,
-                date_received=dt_rec, remarks="Monthly payroll deduction",
+                date_received=dt_rec, remarks=note,
                 created_by=created_by, db_file=db_file,
             )
             posted += 1
             total_amt = round(total_amt + pay_amt, 2)
         except Exception as exc:
             errors.append(f"#{lid} ({ln.get('employee_name')}): {exc}")
-    return {"posted": posted, "total_amount": total_amt, "errors": errors}
+    return {"posted": posted, "skipped": skipped, "total_amount": total_amt, "errors": errors}

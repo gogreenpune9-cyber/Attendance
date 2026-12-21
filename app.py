@@ -47,12 +47,14 @@ from attendance_db import (
     extract_app_release_exe,
     foreclose_salary_loan,
     generate_loan_amortization_schedule,
+    delete_salary_loan_emi_override,
     get_active_loans_for_employee,
     get_comp_off_summary,
     get_company_codes,
     get_db_dir_setting,
     get_db_left_ids,
     get_due_reviews_and_confirmations,
+    get_effective_loan_emi,
     get_final_attendance_snapshot_meta,
     get_hr_employee_document_blob,
     get_hr_lookup_options,
@@ -63,6 +65,7 @@ from attendance_db import (
     get_latest_app_release_meta,
     get_mirror_db_setting,
     get_salary_loan,
+    get_salary_loan_alerts,
     HR_DOCUMENT_TYPES,
     has_admin_user,
     has_app_users,
@@ -78,6 +81,7 @@ from attendance_db import (
     list_hr_master_details,
     list_hr_review_forms,
     list_locked_months,
+    list_salary_loan_emi_overrides,
     list_salary_loan_payments,
     list_salary_loans,
     list_sent_emails,
@@ -103,6 +107,7 @@ from attendance_db import (
     set_db_dir_setting,
     set_hr_mail_action_state,
     set_mirror_db_setting,
+    set_salary_loan_emi_override,
     sync_db_safe,
     sync_deviations_from_attendance,
     undo_last_salary_loan_payment,
@@ -10616,6 +10621,8 @@ class AttendanceApp(tk.Tk):
         act2 = ttk.Frame(act_wrap, style="Card.TFrame")
         act2.pack(fill="x")
         ttk.Button(act2, text="Post Monthly Deductions", style="Secondary.TButton", command=self._post_monthly_loan_deductions_ui).pack(side="left", padx=(0, 5))
+        ttk.Button(act2, text="Alerts / Aging", style="Secondary.TButton", command=self._open_salary_loan_alerts_dialog).pack(side="left", padx=(0, 5))
+        ttk.Button(act2, text="Generate NOC PDF...", style="Secondary.TButton", command=self._generate_loan_noc_pdf).pack(side="left", padx=(0, 5))
         ttk.Button(act2, text="Export Recovery (.xlsx)", style="Secondary.TButton", command=self._export_loan_recovery_excel).pack(side="left", padx=(0, 5))
         ttk.Button(act2, text="Import Loans (.xlsx)", style="Secondary.TButton", command=self._import_loans_excel).pack(side="left", padx=(0, 5))
         ttk.Button(act2, text="Send Statement Mail", style="Secondary.TButton", command=self._send_selected_loan_mail).pack(side="left", padx=(0, 5))
@@ -10694,9 +10701,14 @@ class AttendanceApp(tk.Tk):
                 fmt_dmy(str(r.get("start_date") or "")),
                 st,
             ))
+        try:
+            al = get_salary_loan_alerts()
+            al_txt = f"   |   Alerts: {len(al['missed'])} Missed, {len(al['lwp_leave'])} Leave/LWP, {len(al['closing_soon'])} Closing Soon"
+        except Exception:
+            al_txt = ""
         self.loan_kpi_var.set(
             f"Active Loans: {act_cnt}   |   Total Disbursed: {tot_pri:,.2f}   |   "
-            f"Total Paid: {tot_paid:,.2f}   |   Outstanding Principal: {tot_rem:,.2f}"
+            f"Total Paid: {tot_paid:,.2f}   |   Outstanding Principal: {tot_rem:,.2f}{al_txt}"
         )
 
     def _open_add_loan_dialog(self) -> None:
@@ -10943,6 +10955,81 @@ class AttendanceApp(tk.Tk):
             ))
         tr_s.pack(fill="both", expand=True)
 
+        t_ov = ttk.Frame(nb_l, style="Card.TFrame", padding=6)
+        nb_l.add(t_ov, text="3. Effective-Month EMI / Skip")
+        tr_o = ttk.Treeview(t_ov, columns=("ym", "emi", "type", "reason", "by", "at"), show="headings", style="Modern.Treeview")
+        for c, h, w in (
+            ("ym", "Month (YYYY-MM)", 110), ("emi", "Effective EMI", 105), ("type", "Action", 110),
+            ("reason", "Reason / Audit Note", 180), ("by", "Updated By", 85), ("at", "Updated At", 125),
+        ):
+            tr_o.heading(c, text=h)
+            tr_o.column(c, width=w, anchor="e" if c == "emi" else "center")
+        tr_o.pack(fill="both", expand=True)
+
+        def _reload_ovrs() -> None:
+            for iid in tr_o.get_children():
+                tr_o.delete(iid)
+            for ov in list_salary_loan_emi_overrides(loan_id=lid):
+                amt_o = float(ov.get("override_emi") or 0.0)
+                act_lbl = "SKIPPED (Moratorium)" if amt_o <= 0 else "Custom EMI"
+                tr_o.insert("", "end", iid=f"ov_{ov['year_month']}", values=(
+                    ov["year_month"], f"{amt_o:,.2f}", act_lbl, ov.get("reason", ""),
+                    ov.get("updated_by", ""), str(ov.get("updated_at") or "").replace("T", " "),
+                ))
+
+        def _set_ovr(force_skip: bool = False) -> None:
+            from tkinter import simpledialog
+            ym_def = dt_mod.date.today().strftime("%Y-%m")
+            ym_in = simpledialog.askstring(
+                "Skip Month (Moratorium)" if force_skip else "Set Effective-Month EMI",
+                "Enter Effective Month (YYYY-MM):",
+                initialvalue=ym_def, parent=dlg,
+            )
+            if not ym_in or not ym_in.strip():
+                return
+            if force_skip:
+                amt_in = 0.0
+            else:
+                a_str = simpledialog.askstring(
+                    "Set Effective-Month EMI",
+                    f"Enter manual EMI for {ym_in.strip()} (0 = skip / moratorium):",
+                    initialvalue=f"{float(loan['emi_amount'] or 0):.2f}", parent=dlg,
+                )
+                if a_str is None:
+                    return
+                try:
+                    amt_in = max(0.0, float(a_str.strip() or 0))
+                except ValueError:
+                    messagebox.showerror("Invalid Amount", "Enter a valid number.", parent=dlg)
+                    return
+            rsn_in = simpledialog.askstring(
+                "Reason / Audit Note",
+                "Enter reason (optional, e.g., Festival Advance, Moratorium, Reduced EMI):",
+                initialvalue="Moratorium / Skip" if force_skip else "", parent=dlg,
+            ) or ""
+            uname = str((self.current_user or {}).get("username") or "")
+            res_o = set_salary_loan_emi_override(lid, ym_in.strip(), amt_in, reason=rsn_in, updated_by=uname)
+            self._audit("LOAN_EMI_OVERRIDE", "Salary Loan", f"#{lid}", f"ym={res_o['year_month']}, emi={res_o['override_emi']}, reason={rsn_in}")
+            _reload_ovrs()
+            self._refresh_salary_loans()
+
+        def _del_ovr() -> None:
+            sel_o = tr_o.selection()
+            if not sel_o:
+                return
+            ym_d = sel_o[0].replace("ov_", "")
+            delete_salary_loan_emi_override(lid, ym_d)
+            self._audit("LOAN_EMI_OVERRIDE_DEL", "Salary Loan", f"#{lid}", f"ym={ym_d}")
+            _reload_ovrs()
+            self._refresh_salary_loans()
+
+        ov_bf = ttk.Frame(t_ov, style="Card.TFrame")
+        ov_bf.pack(fill="x", pady=(6, 0))
+        ttk.Button(ov_bf, text="+ Set / Edit Month EMI", style="Primary.TButton", command=lambda: _set_ovr(False)).pack(side="left", padx=(0, 6))
+        ttk.Button(ov_bf, text="Skip Month (0)", style="Secondary.TButton", command=lambda: _set_ovr(True)).pack(side="left", padx=(0, 6))
+        ttk.Button(ov_bf, text="Remove Override", style="Danger.TButton", command=_del_ovr).pack(side="right")
+        _reload_ovrs()
+
     def _foreclose_selected_loan(self) -> None:
         sel = self.loan_tree.selection()
         if not sel:
@@ -11038,7 +11125,7 @@ class AttendanceApp(tk.Tk):
 
         pd = tk.Toplevel(self)
         pd.title(f"Post Monthly Loan Deductions — {comp}")
-        self._setup_modal_dialog(pd, width=720, height=440, allow_minmax=True)
+        self._setup_modal_dialog(pd, width=820, height=460, allow_minmax=True)
         frm = ttk.Frame(pd, style="Card.TFrame", padding=12)
         frm.pack(fill="both", expand=True)
 
@@ -11046,26 +11133,45 @@ class AttendanceApp(tk.Tk):
         top.pack(fill="x", pady=(0, 8))
         v_eff = tk.StringVar(value=dt_mod.date.today().strftime("%d-%b-%Y"))
         ttk.Label(top, text="Effective Date:", style="Card.TLabel").pack(side="left")
-        self._make_date_entry(top, v_eff).pack(side="left", padx=(6, 12))
-        ttk.Label(top, text="Double-click any row to edit EMI amount manually for this month.", style="Muted.TLabel").pack(side="left")
+        self._make_date_entry(top, v_eff).pack(side="left", padx=(6, 10))
+        ttk.Button(top, text="Reload Month Plan", style="Secondary.TButton", command=lambda: _load_plan()).pack(side="left", padx=(0, 10))
+        ttk.Label(top, text="Double-click any row to edit EMI (saved to loan schedule if checked).", style="Muted.TLabel").pack(side="left")
+
+        opt_f = ttk.Frame(frm, style="Card.TFrame")
+        opt_f.pack(fill="x", pady=(0, 6))
+        v_persist = tk.BooleanVar(value=True)
+        ttk.Checkbutton(opt_f, text="Remember manual EMI / skip edits in loan schedule for this month (with audit trail)", variable=v_persist).pack(side="left")
 
         bf = ttk.Frame(frm, style="Card.TFrame")
         bf.pack(side="bottom", fill="x", pady=(8, 0))
 
-        tr = ttk.Treeview(frm, columns=("id", "emp", "comp", "rem", "emi"), show="headings", style="Modern.Treeview", selectmode="browse")
-        for c, h, w in (("id", "Loan ID", 65), ("emp", "Employee", 200), ("comp", "Company", 80), ("rem", "Remaining", 105), ("emi", "EMI for This Month", 125)):
+        tr = ttk.Treeview(frm, columns=("id", "emp", "comp", "rem", "emi", "note"), show="headings", style="Modern.Treeview", selectmode="browse")
+        for c, h, w in (("id", "Loan ID", 62), ("emp", "Employee", 190), ("comp", "Company", 72), ("rem", "Remaining", 98), ("emi", "EMI for Month", 110), ("note", "Schedule / Note", 190)):
             tr.heading(c, text=h)
             tr.column(c, width=w, anchor="e" if c in ("rem", "emi") else "center")
         tr.pack(fill="both", expand=True)
 
         plan: list[dict[str, object]] = []
-        for ln in loans:
-            rem_v = float(ln.get("remaining_principal") or 0.0)
-            if rem_v <= 0.01:
-                continue
-            emi_v = round(min(float(ln.get("emi_amount") or 0.0), rem_v) if str(ln.get("interest_type")) == "none" else float(ln.get("emi_amount") or 0.0), 2)
-            plan.append({"id": int(ln["id"]), "emp": f"{ln.get('emp_id') or ''} - {ln['employee_name']}", "comp": ln.get("company", ""), "rem": rem_v, "emi": emi_v})
-            tr.insert("", "end", iid=f"pl_{len(plan)-1}", values=(plan[-1]["id"], plan[-1]["emp"], plan[-1]["comp"], f"{rem_v:,.2f}", f"{emi_v:,.2f}"))
+
+        def _load_plan() -> None:
+            plan.clear()
+            for iid in tr.get_children():
+                tr.delete(iid)
+            eff_iso = parse_dmy_to_iso(v_eff.get().strip()) or dt_mod.date.today().isoformat()
+            eff_ym = eff_iso[:7]
+            for ln in loans:
+                rem_v = float(ln.get("remaining_principal") or 0.0)
+                if rem_v <= 0.01:
+                    continue
+                emi_v, is_ovr, rsn = get_effective_loan_emi(ln, eff_ym)
+                if is_ovr:
+                    note_v = f"SKIPPED ({rsn or 'Moratorium'})" if emi_v <= 0 else f"Override ({rsn or 'Manual'})"
+                else:
+                    note_v = "Default EMI"
+                plan.append({"id": int(ln["id"]), "emp": f"{ln.get('emp_id') or ''} - {ln['employee_name']}", "comp": ln.get("company", ""), "rem": rem_v, "emi": emi_v, "note": note_v})
+                tr.insert("", "end", iid=f"pl_{len(plan)-1}", values=(plan[-1]["id"], plan[-1]["emp"], plan[-1]["comp"], f"{rem_v:,.2f}", f"{emi_v:,.2f}", note_v))
+
+        _load_plan()
 
         def _edit_emi(_e=None) -> None:
             sel_p = tr.selection()
@@ -11074,18 +11180,29 @@ class AttendanceApp(tk.Tk):
             idx_p = int(sel_p[0].split("_")[1])
             item_p = plan[idx_p]
             from tkinter import simpledialog
+            eff_iso = parse_dmy_to_iso(v_eff.get().strip()) or dt_mod.date.today().isoformat()
+            eff_ym = eff_iso[:7]
             nv = simpledialog.askstring(
                 "Edit EMI Amount",
-                f"Loan #{item_p['id']} — {item_p['emp']}\nRemaining Principal: {item_p['rem']:,.2f}\nEnter EMI amount for effective month (0 = skip):",
+                f"Loan #{item_p['id']} — {item_p['emp']}\nEffective Month: {eff_ym}\nRemaining Principal: {item_p['rem']:,.2f}\nEnter EMI amount (0 = skip / moratorium):",
                 initialvalue=f"{float(item_p['emi']):.2f}",
                 parent=pd,
             )
             if nv is None:
                 return
             try:
-                val = max(0.0, float(nv.strip() or 0))
-                item_p["emi"] = round(val, 2)
-                tr.item(sel_p[0], values=(item_p["id"], item_p["emp"], item_p["comp"], f"{item_p['rem']:,.2f}", f"{val:,.2f}"))
+                val = round(max(0.0, float(nv.strip() or 0)), 2)
+                item_p["emi"] = val
+                item_p["note"] = "SKIPPED (Manual)" if val <= 0 else "Manual Override"
+                if v_persist.get():
+                    uname = str((self.current_user or {}).get("username") or "")
+                    set_salary_loan_emi_override(
+                        int(item_p["id"]), eff_ym, val,
+                        reason="Skipped via Monthly Deduction dialog" if val <= 0 else "Manual edit via Monthly Deduction dialog",
+                        updated_by=uname,
+                    )
+                    self._audit("LOAN_EMI_OVERRIDE", "Salary Loan", f"#{item_p['id']}", f"ym={eff_ym}, emi={val}")
+                tr.item(sel_p[0], values=(item_p["id"], item_p["emp"], item_p["comp"], f"{item_p['rem']:,.2f}", f"{val:,.2f}", item_p["note"]))
             except ValueError:
                 messagebox.showerror("Invalid Amount", "Enter a valid number.", parent=pd)
 
@@ -11094,6 +11211,7 @@ class AttendanceApp(tk.Tk):
         def _confirm_post() -> None:
             dt_iso = parse_dmy_to_iso(v_eff.get().strip()) or dt_mod.date.today().isoformat()
             posted = 0
+            skipped = 0
             tot = 0.0
             errs: list[str] = []
             uname = str((self.current_user or {}).get("username") or "")
@@ -11101,23 +11219,27 @@ class AttendanceApp(tk.Tk):
             for item_p in plan:
                 amt = float(item_p["emi"])
                 if amt <= 0:
+                    skipped += 1
                     continue
                 lid = int(item_p["id"])
                 pays = list_salary_loan_payments(lid)
                 next_mo = max((int(p["month_number"]) for p in pays), default=0) + 1
                 try:
+                    note_p = f"Monthly deduction ({eff_lbl})"
+                    if "Override" in str(item_p.get("note") or ""):
+                        note_p += " [Override]"
                     record_salary_loan_payment(
                         loan_id=lid, month_number=next_mo, amount_paid=amt,
-                        date_received=dt_iso, remarks=f"Monthly deduction ({eff_lbl})", created_by=uname,
+                        date_received=dt_iso, remarks=note_p, created_by=uname,
                     )
                     posted += 1
                     tot = round(tot + amt, 2)
                 except Exception as exc:
                     errs.append(f"#{lid}: {exc}")
-            self._audit("LOAN_BULK_POST", "Salary Loan", comp, f"date={dt_iso}, posted={posted}, total={tot:,.2f}")
+            self._audit("LOAN_BULK_POST", "Salary Loan", comp, f"date={dt_iso}, posted={posted}, skipped={skipped}, total={tot:,.2f}")
             pd.destroy()
             self._refresh_salary_loans()
-            msg = f"Posted {posted} installment(s) for {eff_lbl}.\nTotal Recovered: {tot:,.2f}"
+            msg = f"Posted {posted} installment(s) for {eff_lbl} (Skipped: {skipped}).\nTotal Recovered: {tot:,.2f}"
             if errs:
                 msg += "\n\nErrors:\n" + "\n".join(errs[:5])
             messagebox.showinfo("Monthly Deductions Posted", msg)
@@ -11125,6 +11247,190 @@ class AttendanceApp(tk.Tk):
         ttk.Button(bf, text="Edit Selected EMI...", style="Secondary.TButton", command=_edit_emi).pack(side="left")
         ttk.Button(bf, text="Cancel", style="Secondary.TButton", command=pd.destroy).pack(side="right", padx=(6, 0))
         ttk.Button(bf, text="Post Deductions Now", style="Primary.TButton", command=_confirm_post).pack(side="right")
+
+    def _open_salary_loan_alerts_dialog(self) -> None:
+        al = get_salary_loan_alerts()
+        dlg = tk.Toplevel(self)
+        dlg.title("Salary Loan Alerts, Overdue & Aging Dashboard")
+        self._setup_modal_dialog(dlg, width=820, height=470, allow_minmax=True)
+        frm = ttk.Frame(dlg, style="Card.TFrame", padding=12)
+        frm.pack(fill="both", expand=True)
+
+        ttk.Label(
+            frm,
+            text=(
+                f"Missed / Overdue: {len(al['missed'])}   |   "
+                f"On Leave / LWP ({al['att_ym']}): {len(al['lwp_leave'])}   |   "
+                f"Closing Soon (1–2 EMIs): {len(al['closing_soon'])}"
+            ),
+            style="Card.TLabel",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(anchor="w", pady=(0, 8))
+
+        nb_a = ttk.Notebook(frm)
+        nb_a.pack(fill="both", expand=True)
+
+        # Tab 1: Missed Deductions
+        t1 = ttk.Frame(nb_a, style="Card.TFrame", padding=6)
+        nb_a.add(t1, text=f"1. Missed Deductions ({len(al['missed'])})")
+        tr1 = ttk.Treeview(t1, columns=("id", "emp", "comp", "exp", "paid", "skip", "miss", "rem", "last"), show="headings", style="Modern.Treeview")
+        for c, h, w in (
+            ("id", "ID", 46), ("emp", "Employee", 180), ("comp", "Company", 72),
+            ("exp", "Expected", 68), ("paid", "Paid", 52), ("skip", "Skipped", 60),
+            ("miss", "Missed", 58), ("rem", "Remaining", 96), ("last", "Last Paid", 90),
+        ):
+            tr1.heading(c, text=h)
+            tr1.column(c, width=w, anchor="e" if c == "rem" else "center")
+        for r in al["missed"]:
+            tr1.insert("", "end", values=(
+                r["id"], f"{r['emp_id']} - {r['employee_name']}", r["company"],
+                r["expected_months"], r["paid_months"], r["skipped_months"],
+                r["missed_count"], f"{r['remaining_principal']:,.2f}", fmt_dmy(str(r["last_paid_date"] or "")),
+            ))
+        tr1.pack(fill="both", expand=True)
+
+        # Tab 2: Active Loans on Leave / LWP
+        t2 = ttk.Frame(nb_a, style="Card.TFrame", padding=6)
+        nb_a.add(t2, text=f"2. Leave / LWP Risk ({len(al['lwp_leave'])})")
+        tr2 = ttk.Treeview(t2, columns=("id", "emp", "comp", "ym", "abs", "lv", "tot", "rem", "emi"), show="headings", style="Modern.Treeview")
+        for c, h, w in (
+            ("id", "ID", 46), ("emp", "Employee", 190), ("comp", "Company", 74),
+            ("ym", "Att. Month", 80), ("abs", "Absent (A)", 72), ("lv", "Leave (L)", 70),
+            ("tot", "Total A+L", 72), ("rem", "Remaining", 96), ("emi", "EMI", 86),
+        ):
+            tr2.heading(c, text=h)
+            tr2.column(c, width=w, anchor="e" if c in ("rem", "emi") else "center")
+        for r in al["lwp_leave"]:
+            tr2.insert("", "end", values=(
+                r["id"], f"{r['emp_id']} - {r['employee_name']}", r["company"],
+                r["year_month"], r["absent_days"], r["leave_days"], r["total_al"],
+                f"{r['remaining_principal']:,.2f}", f"{r['emi_amount']:,.2f}",
+            ))
+        tr2.pack(fill="both", expand=True)
+
+        # Tab 3: Closing Soon + One-Click NOC
+        t3 = ttk.Frame(nb_a, style="Card.TFrame", padding=6)
+        nb_a.add(t3, text=f"3. Closing Soon ({len(al['closing_soon'])})")
+        tr3 = ttk.Treeview(t3, columns=("id", "emp", "comp", "paid", "ten", "left", "emi", "rem"), show="headings", style="Modern.Treeview")
+        for c, h, w in (
+            ("id", "ID", 46), ("emp", "Employee", 200), ("comp", "Company", 74),
+            ("paid", "Paid Mo", 68), ("ten", "Tenure", 62), ("left", "EMIs Left", 74),
+            ("emi", "EMI", 92), ("rem", "Remaining", 98),
+        ):
+            tr3.heading(c, text=h)
+            tr3.column(c, width=w, anchor="e" if c in ("emi", "rem") else "center")
+        for r in al["closing_soon"]:
+            tr3.insert("", "end", iid=f"cs_{r['id']}", values=(
+                r["id"], f"{r['emp_id']} - {r['employee_name']}", r["company"],
+                r["paid_months"], f"{r['tenure_months']}m", r["est_emis_left"],
+                f"{r['emi_amount']:,.2f}", f"{r['remaining_principal']:,.2f}",
+            ))
+        tr3.pack(fill="both", expand=True)
+
+        def _noc_from_alert() -> None:
+            sel_c = tr3.selection()
+            if not sel_c:
+                messagebox.showwarning("Select Loan", "Select a closing-soon loan first.", parent=dlg)
+                return
+            self._generate_loan_noc_pdf(int(sel_c[0].split("_")[1]))
+
+        t3_bf = ttk.Frame(t3, style="Card.TFrame")
+        t3_bf.pack(fill="x", pady=(6, 0))
+        ttk.Button(t3_bf, text="Generate NOC PDF...", style="Primary.TButton", command=_noc_from_alert).pack(side="right")
+
+    def _generate_loan_noc_pdf(self, loan_id: int | None = None) -> None:
+        from attendance_engine import _pdf_esc
+        if loan_id is None:
+            sel = self.loan_tree.selection()
+            if not sel:
+                messagebox.showwarning("Select Loan", "Select a salary loan row first.")
+                return
+            loan_id = int(sel[0].split("_")[1])
+        loan = get_salary_loan(int(loan_id))
+        if not loan:
+            return
+        emp_name = str(loan.get("employee_name") or "")
+        emp_id = str(loan.get("emp_id") or "-")
+        comp = str(loan.get("company") or "Company")
+        rem = float(loan.get("remaining_principal") or 0.0)
+        if rem > 0.01:
+            if not messagebox.askyesno(
+                "Loan Still Active",
+                f"Loan #{loan_id} for {emp_name} still has Remaining Principal of {rem:,.2f}.\n\nGenerate a provisional NOC PDF anyway?",
+            ):
+                return
+        safe_nm = re.sub(r"[^A-Za-z0-9_-]", "_", emp_name)
+        out_p = filedialog.asksaveasfilename(
+            title="Save Salary Loan NOC PDF",
+            initialfile=f"Loan_NOC_{loan_id}_{safe_nm}.pdf",
+            defaultextension=".pdf",
+            filetypes=[("PDF Document", "*.pdf")],
+        )
+        if not out_p:
+            return
+        today_str = dt_mod.date.today().strftime("%d-%b-%Y")
+        status_note = "FULLY SETTLED / NO DUES" if rem <= 0.01 else f"PROVISIONAL (Balance: {rem:,.2f})"
+        lines = [
+            f"Date: {today_str}",
+            f"Ref: {comp}/HR/LOAN-NOC/{loan_id}",
+            "",
+            "TO WHOMSOEVER IT MAY CONCERN",
+            "",
+            f"This is to certify that Mr./Ms. {emp_name} (Emp ID: {emp_id})",
+            f"employed with {comp} had availed a Salary Loan (Loan #{loan_id}).",
+            "",
+            f"  Loan Principal Amount : {float(loan.get('principal') or 0):,.2f}",
+            f"  Interest Rate / Type  : {float(loan.get('interest_rate') or 0):.2f}% ({str(loan.get('interest_type') or '').title()})",
+            f"  Loan Start Date       : {fmt_dmy(str(loan.get('start_date') or ''))}",
+            f"  Tenure                : {int(loan.get('tenure_months') or 0)} months",
+            f"  Total Amount Paid     : {float(loan.get('total_paid') or 0):,.2f}",
+            f"  Remaining Principal   : {rem:,.2f}",
+            f"  Clearance Status      : {status_note}",
+            "",
+            "No objection is raised and no further dues remain pending" if rem <= 0.01 else "Provisional certificate issued pending final settlement of balance.",
+            "against the above-mentioned Salary Loan.",
+            "",
+            "",
+            "For " + comp,
+            "",
+            "",
+            "Authorized Signatory (HR & Accounts)",
+        ]
+        cmds = [
+            "0.12 0.23 0.54 rg 36 770 523 48 re f",
+            "1 1 1 rg BT /F2 15 Tf 50 795 Td (" + _pdf_esc(f"{comp} - SALARY LOAN NO OBJECTION CERTIFICATE") + ") Tj ET",
+            "0.9 0.94 1 rg BT /F1 9 Tf 50 779 Td (No Dues & Clearance Confirmation) Tj ET",
+        ]
+        y = 735
+        for ln_t in lines:
+            font = "/F2" if ln_t in ("TO WHOMSOEVER IT MAY CONCERN", f"For {comp}", "Authorized Signatory (HR & Accounts)") else "/F1"
+            cmds.append(f"0.08 0.08 0.08 rg BT {font} 10 Tf 52 {y} Td ({_pdf_esc(ln_t)}) Tj ET")
+            y -= 18 if ln_t else 10
+        cmds.append("0.7 0.7 0.7 RG 0.5 w 36 60 m 559 60 l S")
+        cmds.append("0.4 0.4 0.4 rg BT /F1 8 Tf 52 44 Td (System-generated document from AttendanceGen HR & Payroll Suite.) Tj ET")
+        stream = "\n".join(cmds).encode("latin-1", "replace")
+        objs = [
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+            b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>\nendobj\n",
+            b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+            b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n",
+            f"6 0 obj\n<< /Length {len(stream)} >>\nstream\n".encode("ascii") + stream + b"\nendstream\nendobj\n",
+        ]
+        pdf = bytearray(b"%PDF-1.4\n")
+        offsets = [0]
+        for obj in objs:
+            offsets.append(len(pdf))
+            pdf.extend(obj)
+        xref_pos = len(pdf)
+        pdf.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("ascii"))
+        for off in offsets[1:]:
+            pdf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+        pdf.extend(f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii"))
+        Path(out_p).write_bytes(bytes(pdf))
+        self._audit("LOAN_NOC_PDF", "Salary Loan", f"#{loan_id}", out_p)
+        if messagebox.askyesno("NOC Generated", f"Saved NOC PDF to:\n{out_p}\n\nOpen now?"):
+            self._open_path(out_p)
 
     def _export_loan_recovery_excel(self) -> None:
         import openpyxl
