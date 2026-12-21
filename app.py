@@ -45,6 +45,9 @@ from attendance_db import (
     detect_nextcloud_db_conflicts,
     export_db_bundle,
     extract_app_release_exe,
+    foreclose_salary_loan,
+    generate_loan_amortization_schedule,
+    get_active_loans_for_employee,
     get_comp_off_summary,
     get_company_codes,
     get_db_dir_setting,
@@ -87,6 +90,7 @@ from attendance_db import (
     mark_employee_left_db,
     mask_pii_value,
     parse_permissions_str,
+    post_monthly_loan_deductions,
     publish_app_release_to_db,
     query_final_attendance_summary,
     record_employee_transfer,
@@ -101,6 +105,7 @@ from attendance_db import (
     set_mirror_db_setting,
     sync_db_safe,
     sync_deviations_from_attendance,
+    undo_last_salary_loan_payment,
     unlock_month,
     update_app_user,
     update_deviation_note,
@@ -663,7 +668,7 @@ class AttendanceApp(tk.Tk):
         ]
         self._nav_buttons: list[tuple[tk.Button, str, str]] = []
         tab_ids = self.nb.tabs()
-        tab_perm_keys = ["generate", "update", "rules", "leave", "employees", "mail", "deviations", "comp_off", "final_att", "companies", "employees", "employees"]
+        tab_perm_keys = ["generate", "update", "rules", "leave", "employees", "mail", "deviations", "comp_off", "final_att", "companies", "employees", "salary_loan"]
 
         def _select_tab(idx: int) -> None:
             if 0 <= idx < len(tab_ids):
@@ -7325,6 +7330,22 @@ class AttendanceApp(tk.Tk):
         if not targets:
             return
 
+        # Warn if any employee being marked LEFT has an Active Salary Loan
+        loan_warns: list[str] = []
+        for nid_w, raw_w, nm_w, _, _ in targets:
+            for ln in get_active_loans_for_employee(raw_w) + (get_active_loans_for_employee(nid_w) if nid_w != raw_w else []):
+                line_w = f"{raw_w} ({nm_w}): Loan #{ln['id']} — Remaining {float(ln['remaining_principal']):,.2f}"
+                if line_w not in loan_warns:
+                    loan_warns.append(line_w)
+        if loan_warns:
+            if not messagebox.askyesno(
+                "Active Salary Loan Warning",
+                "The following employee(s) have ACTIVE Salary Loan balance(s):\n\n• "
+                + "\n• ".join(loan_warns[:8])
+                + "\n\nPlease settle/foreclose in '12. Salary Loan' if needed.\nContinue marking Exit / LEFT?",
+            ):
+                return
+
         dlg = tk.Toplevel(self)
         title_lbl = f"{targets[0][1]} ({targets[0][2]})" if len(targets) == 1 else f"{len(targets)} Employees"
         dlg.title(f"Mark Exit / LEFT — {title_lbl}")
@@ -10579,15 +10600,27 @@ class AttendanceApp(tk.Tk):
         ).pack(side="left", padx=(0, 6))
         ttk.Button(flt, text="Refresh", style="Secondary.TButton", command=self._refresh_salary_loans).pack(side="right")
 
-        # Action Bar (pinned bottom)
-        act = ttk.Frame(wrap, style="Card.TFrame")
-        act.pack(side="bottom", fill="x", pady=(8, 0))
-        ttk.Button(act, text="+ Add New Loan", style="Primary.TButton", command=self._open_add_loan_dialog).pack(side="left", padx=(0, 6))
-        ttk.Button(act, text="Record Monthly Payment", style="Secondary.TButton", command=self._open_record_loan_payment_dialog).pack(side="left", padx=(0, 6))
-        ttk.Button(act, text="View Details / History", style="Secondary.TButton", command=self._view_salary_loan_details).pack(side="left", padx=(0, 6))
-        ttk.Button(act, text="Delete Loan", style="Danger.TButton", command=self._delete_selected_loan).pack(side="left")
-        ttk.Button(act, text="Export Company PDF...", style="Secondary.TButton", command=self._export_loans_pdf_company_wise).pack(side="right")
-        ttk.Button(act, text="Export Excel (.xlsx)", style="Secondary.TButton", command=self._export_loans_excel).pack(side="right", padx=(0, 6))
+        # Action Bars (pinned bottom)
+        act_wrap = ttk.Frame(wrap, style="Card.TFrame")
+        act_wrap.pack(side="bottom", fill="x", pady=(8, 0))
+        act = ttk.Frame(act_wrap, style="Card.TFrame")
+        act.pack(fill="x", pady=(0, 4))
+        ttk.Button(act, text="+ Add New Loan", style="Primary.TButton", command=self._open_add_loan_dialog).pack(side="left", padx=(0, 5))
+        ttk.Button(act, text="Record Payment", style="Secondary.TButton", command=self._open_record_loan_payment_dialog).pack(side="left", padx=(0, 5))
+        ttk.Button(act, text="View / Schedule", style="Secondary.TButton", command=self._view_salary_loan_details).pack(side="left", padx=(0, 5))
+        ttk.Button(act, text="Foreclose / Settle", style="Secondary.TButton", command=self._foreclose_selected_loan).pack(side="left", padx=(0, 5))
+        ttk.Button(act, text="Undo Last Payment", style="Secondary.TButton", command=self._undo_last_loan_payment).pack(side="left", padx=(0, 5))
+        ttk.Button(act, text="Attach Agreement...", style="Secondary.TButton", command=self._attach_loan_agreement).pack(side="left", padx=(0, 5))
+        ttk.Button(act, text="Delete Loan", style="Danger.TButton", command=self._delete_selected_loan).pack(side="right")
+
+        act2 = ttk.Frame(act_wrap, style="Card.TFrame")
+        act2.pack(fill="x")
+        ttk.Button(act2, text="Post Monthly Deductions", style="Secondary.TButton", command=self._post_monthly_loan_deductions_ui).pack(side="left", padx=(0, 5))
+        ttk.Button(act2, text="Export Recovery (.xlsx)", style="Secondary.TButton", command=self._export_loan_recovery_excel).pack(side="left", padx=(0, 5))
+        ttk.Button(act2, text="Import Loans (.xlsx)", style="Secondary.TButton", command=self._import_loans_excel).pack(side="left", padx=(0, 5))
+        ttk.Button(act2, text="Send Statement Mail", style="Secondary.TButton", command=self._send_selected_loan_mail).pack(side="left", padx=(0, 5))
+        ttk.Button(act2, text="Export Company PDF...", style="Secondary.TButton", command=self._export_loans_pdf_company_wise).pack(side="right")
+        ttk.Button(act2, text="Export Excel (.xlsx)", style="Secondary.TButton", command=self._export_loans_excel).pack(side="right", padx=(0, 5))
 
         # Treeview
         tf = ttk.Frame(wrap, style="Card.TFrame")
@@ -10864,7 +10897,11 @@ class AttendanceApp(tk.Tk):
             style="Card.TLabel",
             justify="left",
         ).pack(anchor="w", pady=(0, 8))
-        tr = ttk.Treeview(frm, columns=("mo", "date", "amt", "int", "prin", "rem", "remk"), show="headings", style="Modern.Treeview")
+        nb_l = ttk.Notebook(frm)
+        nb_l.pack(fill="both", expand=True)
+        t_ph = ttk.Frame(nb_l, style="Card.TFrame", padding=6)
+        nb_l.add(t_ph, text="1. Payment History")
+        tr = ttk.Treeview(t_ph, columns=("mo", "date", "amt", "int", "prin", "rem", "remk"), show="headings", style="Modern.Treeview")
         for c, h, w in (
             ("mo", "Mo #", 52), ("date", "Date", 92), ("amt", "Amount Paid", 95),
             ("int", "Interest", 85), ("prin", "Principal", 85), ("rem", "Remaining", 95), ("remk", "Remarks", 160),
@@ -10878,6 +10915,274 @@ class AttendanceApp(tk.Tk):
                 f"{float(p['principal_paid']):,.2f}", f"{float(p['remaining_principal']):,.2f}", p.get("remarks", ""),
             ))
         tr.pack(fill="both", expand=True)
+
+        t_sc = ttk.Frame(nb_l, style="Card.TFrame", padding=6)
+        nb_l.add(t_sc, text="2. Repayment Schedule")
+        tr_s = ttk.Treeview(t_sc, columns=("mo", "due", "emi", "int", "prin", "rem"), show="headings", style="Modern.Treeview")
+        for c, h, w in (
+            ("mo", "Mo #", 55), ("due", "Due Date", 105), ("emi", "EMI", 105),
+            ("int", "Interest", 95), ("prin", "Principal", 95), ("rem", "Remaining", 110),
+        ):
+            tr_s.heading(c, text=h)
+            tr_s.column(c, width=w, anchor="e" if c in ("emi", "int", "prin", "rem") else "center")
+        sched = generate_loan_amortization_schedule(
+            float(loan["principal"]), float(loan["interest_rate"]), int(loan["tenure_months"]),
+            str(loan["interest_type"]), str(loan.get("start_date") or ""),
+        )
+        for s_row in sched:
+            tr_s.insert("", "end", values=(
+                s_row["month_number"], fmt_dmy(str(s_row["due_date"])),
+                f"{float(s_row['emi']):,.2f}", f"{float(s_row['interest']):,.2f}",
+                f"{float(s_row['principal']):,.2f}", f"{float(s_row['remaining']):,.2f}",
+            ))
+        tr_s.pack(fill="both", expand=True)
+
+    def _foreclose_selected_loan(self) -> None:
+        sel = self.loan_tree.selection()
+        if not sel:
+            messagebox.showwarning("Select Loan", "Select an active salary loan row first.")
+            return
+        lid = int(sel[0].split("_")[1])
+        loan = get_salary_loan(lid)
+        if not loan:
+            return
+        rem = float(loan.get("remaining_principal") or 0.0)
+        if rem <= 0.01:
+            messagebox.showinfo("Already Settled", f"Loan #{lid} is already settled.")
+            return
+        from tkinter import simpledialog
+        ans = simpledialog.askstring(
+            "Foreclose / Full Settlement",
+            f"Employee: {loan['employee_name']}\nRemaining Principal: {rem:,.2f}\n\n"
+            "Enter final settlement amount (include any accrued interest):",
+            initialvalue=f"{rem:.2f}",
+        )
+        if ans is None:
+            return
+        try:
+            amt = float(ans.strip())
+            res = foreclose_salary_loan(
+                lid, settlement_amount=amt,
+                settlement_date=dt_mod.date.today().isoformat(),
+                remarks="Foreclosed / Full Settlement",
+                created_by=str((self.current_user or {}).get("username") or ""),
+            )
+            self._audit("LOAN_FORECLOSED", "Salary Loan", f"#{lid}", f"Settled={res['settlement_amount']:,.2f}")
+            self._refresh_salary_loans()
+            messagebox.showinfo("Loan Settled", f"Loan #{lid} foreclosed and marked Completed.\nSettlement: {res['settlement_amount']:,.2f}")
+        except Exception as exc:
+            messagebox.showerror("Foreclose Error", str(exc))
+
+    def _undo_last_loan_payment(self) -> None:
+        if self.current_user and str(self.current_user.get("role", "")) != "Admin":
+            messagebox.showinfo("Admin Only", "Only Admin users can undo loan payments.")
+            return
+        sel = self.loan_tree.selection()
+        if not sel:
+            messagebox.showwarning("Select Loan", "Select a salary loan row first.")
+            return
+        lid = int(sel[0].split("_")[1])
+        if not messagebox.askyesno("Undo Last Payment", f"Reverse the most recent payment for Loan #{lid}?"):
+            return
+        try:
+            res = undo_last_salary_loan_payment(lid)
+            self._audit("LOAN_UNDO_PAY", "Salary Loan", f"#{lid}", f"Undid Mo={res['undone_month']} ({res['undone_amount']:,.2f})")
+            self._refresh_salary_loans()
+            messagebox.showinfo("Payment Reversed", f"Undid Month #{res['undone_month']} ({res['undone_amount']:,.2f}).\nRemaining: {res['remaining_principal']:,.2f}\nStatus: {res['status']}")
+        except Exception as exc:
+            messagebox.showerror("Undo Error", str(exc))
+
+    def _attach_loan_agreement(self) -> None:
+        sel = self.loan_tree.selection()
+        if not sel:
+            messagebox.showwarning("Select Loan", "Select a salary loan row first.")
+            return
+        lid = int(sel[0].split("_")[1])
+        loan = get_salary_loan(lid)
+        if not loan:
+            return
+        eid = str(loan.get("emp_id") or "").strip()
+        if not eid:
+            messagebox.showwarning("Missing Emp ID", "This loan has no Emp ID linked; cannot attach to Employee Documents.")
+            return
+        fp = filedialog.askopenfilename(
+            title=f"Attach Signed Loan Agreement — {loan['employee_name']}",
+            filetypes=[("Documents", "*.pdf *.docx *.doc *.jpg *.jpeg *.png"), ("All files", "*.*")],
+        )
+        if not fp:
+            return
+        try:
+            uname = str((self.current_user or {}).get("username") or "")
+            res = save_hr_employee_document(
+                emp_id=eid, doc_type="Other", file_path=fp,
+                doc_date=str(loan.get("start_date") or dt_mod.date.today().isoformat()),
+                remarks=f"Salary Loan #{lid} Agreement", uploaded_by=uname,
+            )
+            self._audit("ATTACHED", "Loan Agreement", res["file_name"], f"loan=#{lid}, emp={eid}")
+            messagebox.showinfo("Attached", f"Saved '{res['file_name']}' under 11. Employee Documents for Emp {eid}.")
+        except Exception as exc:
+            messagebox.showerror("Attach Error", str(exc))
+
+    def _post_monthly_loan_deductions_ui(self) -> None:
+        comp = self.loan_comp_var.get().strip() or "ALL"
+        active_cnt = len(list_salary_loans(status="Active", company=comp))
+        if not active_cnt:
+            messagebox.showinfo("No Active Loans", f"No active loans found for {comp}.")
+            return
+        if not messagebox.askyesno(
+            "Post Monthly Deductions",
+            f"Post 1 EMI installment for all {active_cnt} Active loan(s) ({comp}) dated {dt_mod.date.today().strftime('%d-%b-%Y')}?",
+        ):
+            return
+        res = post_monthly_loan_deductions(
+            date_received=dt_mod.date.today().isoformat(),
+            company=comp,
+            created_by=str((self.current_user or {}).get("username") or ""),
+        )
+        self._audit("LOAN_BULK_POST", "Salary Loan", comp, f"posted={res['posted']}, total={res['total_amount']:,.2f}")
+        self._refresh_salary_loans()
+        msg = f"Posted {res['posted']} installment(s).\nTotal Recovered: {res['total_amount']:,.2f}"
+        if res["errors"]:
+            msg += "\n\nErrors:\n" + "\n".join(res["errors"][:5])
+        messagebox.showinfo("Monthly Deductions Posted", msg)
+
+    def _export_loan_recovery_excel(self) -> None:
+        import openpyxl
+        from openpyxl.styles import Font as _Font, PatternFill as _PatternFill
+        from openpyxl.utils import get_column_letter as _gcl
+        comp = self.loan_comp_var.get().strip() or "ALL"
+        rows = list_salary_loans(status="Active", company=comp)
+        if not rows:
+            messagebox.showinfo("No Active Loans", "No active loans to export for monthly recovery.")
+            return
+        ym = dt_mod.date.today().strftime("%Y-%m")
+        out_p = filedialog.asksaveasfilename(
+            title="Export Monthly Salary Loan Recovery Sheet",
+            initialfile=f"Loan_Recovery_{ym}_{comp}.xlsx",
+            defaultextension=".xlsx",
+            filetypes=[("Excel Workbook", "*.xlsx")],
+        )
+        if not out_p:
+            return
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = f"Recovery_{ym}"
+        hdrs = ["Loan ID", "Emp ID", "Employee Name", "Company", "Branch", "Monthly EMI Deduction", "Remaining Principal", "Status"]
+        ws.append(hdrs)
+        for ci in range(1, len(hdrs) + 1):
+            c = ws.cell(row=1, column=ci)
+            c.font = _Font(bold=True, color="FFFFFF")
+            c.fill = _PatternFill("solid", fgColor="1E3A8A")
+        tot_emi = 0.0
+        for r in rows:
+            rem = float(r.get("remaining_principal") or 0.0)
+            emi = float(r.get("emi_amount") or 0.0)
+            ded = round(min(emi, rem), 2) if str(r.get("interest_type")) == "none" else emi
+            tot_emi += ded
+            ws.append([r["id"], r.get("emp_id", ""), r.get("employee_name", ""), r.get("company", ""), r.get("branch", ""), ded, rem, r.get("status", "")])
+        ws.append(["", "", "TOTAL", "", "", round(tot_emi, 2), "", ""])
+        for ci in range(1, len(hdrs) + 1):
+            ws.column_dimensions[_gcl(ci)].width = 18
+        wb.save(out_p)
+        if messagebox.askyesno("Exported", f"Saved recovery sheet ({len(rows)} active loans, Total EMI: {tot_emi:,.2f}) to:\n{out_p}\n\nOpen now?"):
+            self._open_path(out_p)
+
+    def _import_loans_excel(self) -> None:
+        import openpyxl
+        fp = filedialog.askopenfilename(
+            title="Import Salary Loans from Excel (.xlsx)",
+            filetypes=[("Excel Workbook", "*.xlsx")],
+        )
+        if not fp:
+            return
+        try:
+            wb = openpyxl.load_workbook(fp, data_only=True)
+            ws = wb.active
+            hdr = [str(ws.cell(1, c).value or "").strip().lower() for c in range(1, ws.max_column + 1)]
+            def _col(*names: str) -> int:
+                for n in names:
+                    for i, h in enumerate(hdr):
+                        if n in h:
+                            return i + 1
+                return 0
+            c_eid = _col("emp id", "emp_id", "id")
+            c_nm = _col("name", "employee")
+            c_comp = _col("company")
+            c_br = _col("branch", "location")
+            c_pri = _col("principal", "amount")
+            c_ten = _col("tenure", "month")
+            c_rate = _col("rate", "int")
+            c_type = _col("type")
+            c_sd = _col("start", "date")
+            c_rem = _col("remark")
+            if not c_nm or not c_pri:
+                raise ValueError("Excel must have 'Employee Name' and 'Principal' header columns in row 1.")
+            uname = str((self.current_user or {}).get("username") or "")
+            added = 0
+            for r in range(2, ws.max_row + 1):
+                nm = str(ws.cell(r, c_nm).value or "").strip()
+                if not nm:
+                    continue
+                pri_v = ws.cell(r, c_pri).value
+                if pri_v is None or float(pri_v) <= 0:
+                    continue
+                eid = str(ws.cell(r, c_eid).value or "").strip() if c_eid else ""
+                comp = str(ws.cell(r, c_comp).value or "").strip() if c_comp else ""
+                br = str(ws.cell(r, c_br).value or "").strip() if c_br else ""
+                ten = int(float(ws.cell(r, c_ten).value or 12)) if c_ten and ws.cell(r, c_ten).value else 12
+                rate = float(ws.cell(r, c_rate).value or 0) if c_rate and ws.cell(r, c_rate).value is not None else 0.0
+                it = str(ws.cell(r, c_type).value or "none").strip().lower() if c_type else ("none" if rate <= 0 else "reducing")
+                sd = parse_dmy_to_iso(str(ws.cell(r, c_sd).value or "")) if c_sd else dt_mod.date.today().isoformat()
+                rem = str(ws.cell(r, c_rem).value or "").strip() if c_rem else ""
+                create_salary_loan(eid, nm, comp, br, float(pri_v), ten, rate, it, sd, rem, created_by=uname)
+                added += 1
+            wb.close()
+            self._audit("IMPORTED", "Salary Loan", Path(fp).name, f"added={added}")
+            self._refresh_salary_loans()
+            messagebox.showinfo("Import Complete", f"Imported {added} salary loan record(s).")
+        except Exception as exc:
+            messagebox.showerror("Import Error", str(exc))
+
+    def _send_selected_loan_mail(self) -> None:
+        sel = self.loan_tree.selection()
+        if not sel:
+            messagebox.showwarning("Select Loan", "Select a salary loan row first.")
+            return
+        lid = int(sel[0].split("_")[1])
+        loan = get_salary_loan(lid)
+        if not loan:
+            return
+        eid = norm_id(str(loan.get("emp_id") or ""))
+        default_to = get_employee_email(eid, self.policy) if eid else ""
+        from tkinter import simpledialog
+        to_s = simpledialog.askstring(
+            "Send Loan Statement Mail",
+            f"Loan #{lid} — {loan['employee_name']}\nEnter To E-mail(s) (separate multiple with ; or ,):",
+            initialvalue=default_to,
+        )
+        if not to_s or not to_s.strip():
+            return
+        subj = f"Salary Loan Statement — {loan['employee_name']} (Loan #{lid})"
+        plain = (
+            f"Dear {loan['employee_name']},\n\n"
+            f"Salary Loan Summary (Loan #{lid}):\n"
+            f"Company: {loan['company']} | Branch: {loan['branch'] or '-'}\n"
+            f"Principal: {float(loan['principal']):,.2f} | Interest Rate: {loan['interest_rate']}% ({loan['interest_type']})\n"
+            f"Tenure: {loan['tenure_months']} months | EMI: {float(loan['emi_amount']):,.2f}\n"
+            f"Total Paid: {float(loan['total_paid']):,.2f} | Remaining Principal: {float(loan['remaining_principal']):,.2f}\n"
+            f"Status: {loan['status']}\n\nRegards,\nHR & Accounts"
+        )
+        html = f"<html><body style='font-family:Segoe UI,Arial,sans-serif'><pre>{plain}</pre></body></html>"
+        try:
+            send_hr_digest_email(
+                to_emails=to_s.strip(), cc_emails="", subject=subj, plain_body=plain, html_body=html,
+                mode=str(self.policy.mail_settings.get("hr_mail_mode") or "outlook"),
+                smtp_cfg=self.policy.mail_settings, action_key="", mail_kind="salary_loan",
+                actioned_by=str((self.current_user or {}).get("username") or ""),
+            )
+            messagebox.showinfo("Sent", f"Loan statement emailed to {to_s.strip()}.")
+        except Exception as exc:
+            messagebox.showerror("Mail Error", str(exc))
 
     def _delete_selected_loan(self) -> None:
         sel = self.loan_tree.selection()

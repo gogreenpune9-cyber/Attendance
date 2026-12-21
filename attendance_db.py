@@ -2325,6 +2325,7 @@ ALL_APP_PERMISSIONS: list[tuple[str, str]] = [
     ("comp_off", "8. Comp-OFF Register"),
     ("final_att", "9. Final Attendance"),
     ("companies", "10. Companies"),
+    ("salary_loan", "12. Salary Loan"),
     ("manage_users", "Manage App Users"),
 ]
 
@@ -5030,3 +5031,203 @@ def delete_salary_loan(loan_id: int, db_file: Path | None = None) -> int:
         return cur.rowcount
     finally:
         conn.close()
+
+
+
+def generate_loan_amortization_schedule(
+    principal: float,
+    annual_rate: float,
+    tenure_months: int,
+    interest_type: str = "reducing",
+    start_date: str = "",
+) -> list[dict[str, object]]:
+    """Build a full month-by-month repayment schedule for a salary loan."""
+    p = max(0.0, float(principal or 0.0))
+    n = max(1, int(tenure_months or 1))
+    r_ann = max(0.0, float(annual_rate or 0.0))
+    itype = (interest_type or "reducing").strip().lower()
+    emi = calc_loan_emi(p, r_ann, n, itype)
+    mr = r_ann / 12.0 / 100.0
+    try:
+        base_dt = dt_mod.date.fromisoformat((start_date or "").strip()[:10])
+    except Exception:
+        base_dt = dt_mod.date.today()
+
+    rem = p
+    sched: list[dict[str, object]] = []
+    for m in range(1, n + 1):
+        # Advance month cleanly
+        yr_m = base_dt.year + (base_dt.month - 1 + m - 1) // 12
+        mo_m = (base_dt.month - 1 + m - 1) % 12 + 1
+        due_dt = dt_mod.date(yr_m, mo_m, min(base_dt.day, 28)).isoformat()
+        if itype == "none" or r_ann <= 0:
+            ip = 0.0
+        elif itype == "flat":
+            ip = round(p * mr, 2)
+        else:
+            ip = round(rem * mr, 2)
+        pp = round(min(rem, max(0.0, emi - ip)), 2) if m < n else round(rem, 2)
+        pay_amt = round(pp + ip, 2)
+        rem = round(max(0.0, rem - pp), 2)
+        sched.append({
+            "month_number": m,
+            "due_date": due_dt,
+            "emi": pay_amt,
+            "interest": ip,
+            "principal": pp,
+            "remaining": rem,
+        })
+    return sched
+
+
+def get_active_loans_for_employee(emp_id: str, db_file: Path | None = None) -> list[dict[str, object]]:
+    eid = str(emp_id or "").strip()
+    if not eid:
+        return []
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute(
+            "SELECT * FROM salary_loans WHERE emp_id = ? AND status = 'Active' AND remaining_principal > 0.01",
+            (eid,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def foreclose_salary_loan(
+    loan_id: int,
+    settlement_amount: float | None = None,
+    settlement_date: str = "",
+    remarks: str = "Foreclosed / Full Settlement",
+    created_by: str = "",
+    db_file: Path | None = None,
+) -> dict[str, object]:
+    """Close an active loan in full (records final settlement payment and sets remaining=0, status='Completed')."""
+    lid = int(loan_id)
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    dt_rec = (settlement_date or dt_mod.date.today().isoformat()).strip()
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        loan = conn.execute("SELECT * FROM salary_loans WHERE id = ?", (lid,)).fetchone()
+        if not loan:
+            raise ValueError(f"Loan #{lid} not found.")
+        rem = round(float(loan["remaining_principal"] or 0.0), 2)
+        if rem <= 0.01:
+            raise ValueError(f"Loan #{lid} is already settled.")
+        pay_amt = round(float(settlement_amount) if settlement_amount is not None else rem, 2)
+        if pay_amt < rem:
+            raise ValueError(f"Settlement amount ({pay_amt:,.2f}) cannot be less than remaining principal ({rem:,.2f}).")
+        ip = round(max(0.0, pay_amt - rem), 2)
+        pp = rem
+        max_mo = int(conn.execute("SELECT COALESCE(MAX(month_number), 0) FROM salary_loan_payments WHERE loan_id = ?", (lid,)).fetchone()[0] or 0)
+        mo = max_mo + 1
+        conn.execute(
+            """
+            INSERT INTO salary_loan_payments (
+                loan_id, month_number, amount_paid, date_received,
+                interest_paid, principal_paid, remaining_principal,
+                remarks, created_by, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+            """,
+            (lid, mo, pay_amt, dt_rec, ip, pp, (remarks or "Foreclosed").strip(), (created_by or "").strip(), now_iso),
+        )
+        conn.execute(
+            """
+            UPDATE salary_loans
+               SET total_paid = total_paid + ?,
+                   total_principal_paid = total_principal_paid + ?,
+                   total_interest_paid = total_interest_paid + ?,
+                   remaining_principal = 0,
+                   status = 'Completed',
+                   updated_at = ?
+             WHERE id = ?
+            """,
+            (pay_amt, pp, ip, now_iso, lid),
+        )
+        conn.commit()
+        return {"loan_id": lid, "settlement_amount": pay_amt, "interest_paid": ip, "principal_paid": pp, "status": "Completed"}
+    finally:
+        conn.close()
+
+
+def undo_last_salary_loan_payment(loan_id: int, db_file: Path | None = None) -> dict[str, object]:
+    """Reverse the latest payment for a loan and recalculate balances & status."""
+    lid = int(loan_id)
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        loan = conn.execute("SELECT * FROM salary_loans WHERE id = ?", (lid,)).fetchone()
+        if not loan:
+            raise ValueError(f"Loan #{lid} not found.")
+        last_p = conn.execute(
+            "SELECT * FROM salary_loan_payments WHERE loan_id = ? ORDER BY month_number DESC, id DESC LIMIT 1",
+            (lid,),
+        ).fetchone()
+        if not last_p:
+            raise ValueError(f"No payments recorded for Loan #{lid}.")
+        conn.execute("DELETE FROM salary_loan_payments WHERE id = ?", (int(last_p["id"]),))
+        agg = conn.execute(
+            """
+            SELECT COALESCE(SUM(amount_paid), 0), COALESCE(SUM(principal_paid), 0), COALESCE(SUM(interest_paid), 0)
+              FROM salary_loan_payments WHERE loan_id = ?
+            """,
+            (lid,),
+        ).fetchone()
+        tot_paid = round(float(agg[0] or 0.0), 2)
+        tot_prin = round(float(agg[1] or 0.0), 2)
+        tot_int = round(float(agg[2] or 0.0), 2)
+        new_rem = round(max(0.0, float(loan["principal"] or 0.0) - tot_prin), 2)
+        new_status = "Completed" if new_rem <= 0.01 else "Active"
+        conn.execute(
+            """
+            UPDATE salary_loans
+               SET total_paid = ?, total_principal_paid = ?, total_interest_paid = ?,
+                   remaining_principal = ?, status = ?, updated_at = ?
+             WHERE id = ?
+            """,
+            (tot_paid, tot_prin, tot_int, new_rem, new_status, now_iso, lid),
+        )
+        conn.commit()
+        return {"loan_id": lid, "undone_month": int(last_p["month_number"]), "undone_amount": float(last_p["amount_paid"]), "remaining_principal": new_rem, "status": new_status}
+    finally:
+        conn.close()
+
+
+def post_monthly_loan_deductions(
+    date_received: str = "",
+    company: str = "ALL",
+    created_by: str = "",
+    db_file: Path | None = None,
+) -> dict[str, object]:
+    """Post one EMI installment for every currently Active loan matching the company filter."""
+    dt_rec = (date_received or dt_mod.date.today().isoformat()).strip()
+    loans = list_salary_loans(status="Active", company=company, db_file=db_file)
+    posted = 0
+    total_amt = 0.0
+    errors: list[str] = []
+    for ln in loans:
+        lid = int(ln["id"])
+        rem = float(ln.get("remaining_principal") or 0.0)
+        if rem <= 0.01:
+            continue
+        pays = list_salary_loan_payments(lid, db_file=db_file)
+        next_mo = max((int(p["month_number"]) for p in pays), default=0) + 1
+        emi = float(ln.get("emi_amount") or 0.0)
+        pay_amt = round(min(emi, rem) if str(ln.get("interest_type")) == "none" else emi, 2)
+        if pay_amt <= 0:
+            continue
+        try:
+            record_salary_loan_payment(
+                loan_id=lid, month_number=next_mo, amount_paid=pay_amt,
+                date_received=dt_rec, remarks="Monthly payroll deduction",
+                created_by=created_by, db_file=db_file,
+            )
+            posted += 1
+            total_amt = round(total_amt + pay_amt, 2)
+        except Exception as exc:
+            errors.append(f"#{lid} ({ln.get('employee_name')}): {exc}")
+    return {"posted": posted, "total_amount": total_amt, "errors": errors}
