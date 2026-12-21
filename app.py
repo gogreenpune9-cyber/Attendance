@@ -1599,6 +1599,14 @@ class AttendanceApp(tk.Tk):
         ttk.Entry(rng_r1, textvariable=self.upd_mo_var, width=5).pack(side="left", padx=(6, 14))
         ttk.Label(rng_r1, text="Year:", style="Card.TLabel").pack(side="left")
         ttk.Entry(rng_r1, textvariable=self.upd_yr_var, width=7).pack(side="left", padx=(6, 14))
+        self.upd_from_var = tk.StringVar()
+        self.upd_to_var = tk.StringVar()
+        self._make_month_range_bar(
+            rng_frm, self.upd_from_var, self.upd_to_var,
+            on_apply=lambda: self._apply_quick_month_to_vars(self.upd_from_var, self.upd_to_var, self.upd_mo_var, self.upd_yr_var),
+            on_export=lambda: self._export_db_month_range_excel(self.upd_from_var, self.upd_to_var, "Update_Finalised_Range"),
+            label="Month Range:",
+        ).pack(fill="x", anchor="w", pady=(4, 0))
         ttk.Label(rng_r1, text="From Day:", style="Card.TLabel").pack(side="left")
         ttk.Entry(rng_r1, textvariable=self.upd_lo_var, width=5).pack(side="left", padx=(6, 14))
         ttk.Label(rng_r1, text="To Day:", style="Card.TLabel").pack(side="left")
@@ -2810,6 +2818,14 @@ class AttendanceApp(tk.Tk):
         ttk.Entry(top, textvariable=self.lv_file_var).grid(row=0, column=1, sticky="ew", padx=8)
         ttk.Button(top, text="Browse...", style="Secondary.TButton", command=self._pick_lv_file).grid(row=0, column=2, padx=(0, 4))
         ttk.Button(top, text="Load Employees", style="Secondary.TButton", command=self._load_lv_employees).grid(row=0, column=3)
+        self.lv_from_var = tk.StringVar()
+        self.lv_to_var = tk.StringVar()
+        self._make_month_range_bar(
+            wrap, self.lv_from_var, self.lv_to_var,
+            on_apply=lambda: self._apply_quick_month_to_vars(self.lv_from_var, self.lv_to_var, self.lv_mo_var, self.lv_yr_var),
+            on_export=lambda: self._export_db_month_range_excel(self.lv_from_var, self.lv_to_var, "Leave_WFH_Range", only_statuses=("L", "WFH", "CO", "COHD", "HD", "A")),
+            label="Month Range:",
+        ).pack(fill="x", pady=(0, 6))
 
         mid = ttk.Frame(wrap, style="Card.TFrame")
         mid.pack(fill="both", expand=True)
@@ -3186,7 +3202,7 @@ class AttendanceApp(tk.Tk):
         ttk.Button(top, text="Edit Selected", style="Secondary.TButton", command=self._open_edit_employee_dialog).pack(side="right", padx=(0, 6))
 
         flt_row = ttk.Frame(wrap, style="Card.TFrame")
-        flt_row.pack(fill="x", pady=(0, 6))
+        flt_row.pack(fill="x", pady=(0, 4))
         for flt_lbl, flt_var, flt_vals, w in (
             ("Company:", self.mst_comp_flt, get_company_codes(include_all=True, include_none=True), 8),
             ("Type:", self.mst_type_flt, ["ALL", "ESSL", "EFSR", "ESSL+EFSR"], 10),
@@ -3200,6 +3216,15 @@ class AttendanceApp(tk.Tk):
                 self._register_company_cb(cb_m, include_all=True, include_none=True)
             elif flt_lbl == "Scheme:":
                 self._mst_scheme_cb = cb_m
+
+        self.mst_from_var = tk.StringVar()
+        self.mst_to_var = tk.StringVar()
+        self._make_month_range_bar(
+            wrap, self.mst_from_var, self.mst_to_var,
+            on_apply=self._refresh_master_tree,
+            on_export=self._export_master_analysis_range_excel,
+            label="Analysis Month Range (DOJ / Exit):",
+        ).pack(fill="x", pady=(0, 6))
 
         self._mst_st_btns: dict[str, ttk.Button] = {}
         ttk.Label(flt_row, text="Status:", style="Card.TLabel").pack(side="left", padx=(6, 4))
@@ -4943,6 +4968,14 @@ class AttendanceApp(tk.Tk):
         ttk.Label(top2, text="Search:", style="Card.TLabel").pack(side="left", padx=(0, 4))
         ttk.Entry(top2, textvariable=self.dev_search_var, width=20).pack(side="left")
         self.dev_search_var.trace_add("write", lambda *_: self._refresh_deviations_tree())
+        self.dev_from_var = tk.StringVar()
+        self.dev_to_var = tk.StringVar()
+        self._make_month_range_bar(
+            wrap, self.dev_from_var, self.dev_to_var,
+            on_apply=lambda: self._apply_quick_month_to_dev(),
+            on_export=self._export_deviations_range_excel,
+            label="Month Range:",
+        ).pack(fill="x", pady=(0, 4))
 
         bot = ttk.Frame(wrap, style="Card.TFrame")
         bot.pack(side="bottom", fill="x", pady=(6, 0))
@@ -5480,6 +5513,184 @@ class AttendanceApp(tk.Tk):
         ttk.Button(bot, text="Close", style="Secondary.TButton", command=pop.destroy).pack(side="right")
         _render()
 
+    def _apply_quick_month_to_vars(self, f_var: tk.StringVar, t_var: tk.StringVar, mo_var: tk.StringVar, yr_var: tk.StringVar) -> None:
+        f_ym, t_ym = self._parse_month_range(f_var, t_var)
+        pick = t_ym or f_ym
+        if pick:
+            y_s, m_s = pick.split("-")
+            yr_var.set(str(int(y_s)))
+            mo_var.set(str(int(m_s)))
+
+    def _apply_quick_month_to_dev(self) -> None:
+        f_ym, t_ym = self._parse_month_range(self.dev_from_var, self.dev_to_var)
+        pick = t_ym or f_ym
+        if pick:
+            y_s, m_s = pick.split("-")
+            self.dev_month_var.set(f"{int(m_s):02d}/{int(y_s)}")
+        self._refresh_deviations_tree()
+
+    def _export_db_month_range_excel(
+        self,
+        f_var: tk.StringVar,
+        t_var: tk.StringVar,
+        prefix: str,
+        only_statuses: tuple[str, ...] | None = None,
+    ) -> None:
+        import openpyxl
+        f_ym, t_ym = self._parse_month_range(f_var, t_var)
+        today = dt_mod.date.today()
+        if not f_ym:
+            f_ym = f"{today.year:04d}-{today.month:02d}"
+        if not t_ym:
+            t_ym = f_ym
+        out_p = filedialog.asksaveasfilename(
+            title=f"Export {prefix} ({f_ym} to {t_ym})",
+            initialfile=f"{prefix}_{f_ym}_to_{t_ym}.xlsx",
+            defaultextension=".xlsx",
+            filetypes=[("Excel Workbook", "*.xlsx")],
+        )
+        if not out_p:
+            return
+        y1, m1 = int(f_ym[:4]), int(f_ym[5:7])
+        y2, m2 = int(t_ym[:4]), int(t_ym[5:7])
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Range_Summary"
+        ws.append(["Month", "Emp ID", "Employee Name", "Company", "Department", "P", "A", "L", "WO", "PH", "CO", "LM", "EG", "HD", "WFH", "OT", "Payable Days"])
+        cy, cm = y1, m1
+        cnt = 0
+        while (cy, cm) <= (y2, m2):
+            for r in query_final_attendance_summary(cy, cm, company="ALL"):
+                if only_statuses and not any(int(r.get(s, 0) or 0) > 0 for s in only_statuses):
+                    continue
+                ws.append([
+                    f"{cy:04d}-{cm:02d}", r.get("emp_id", ""), r.get("name", ""), r.get("company", ""), r.get("department", ""),
+                    r.get("P", 0), r.get("A", 0), r.get("L", 0), r.get("WO", 0), r.get("PH", 0),
+                    r.get("CO", 0), r.get("LM", 0), r.get("EG", 0), r.get("HD", 0), r.get("WFH", 0), r.get("OT", 0), r.get("payable_days", 0.0),
+                ])
+                cnt += 1
+            cm += 1
+            if cm > 12:
+                cm = 1
+                cy += 1
+        wb.save(out_p)
+        messagebox.showinfo("Export Complete", f"Saved {cnt} row(s) ({f_ym} to {t_ym}) to:\n{out_p}")
+
+    def _export_master_analysis_range_excel(self) -> None:
+        import openpyxl
+        f_ym, t_ym = self._parse_month_range(self.mst_from_var, self.mst_to_var)
+        hr_rows = list_hr_master_details()
+        mst_map = merged_master(self.policy)
+        out_p = filedialog.asksaveasfilename(
+            title="Export Employee Master Analysis (.xlsx)",
+            initialfile=f"Employee_Master_Analysis_{f_ym or 'ALL'}_to_{t_ym or 'ALL'}.xlsx",
+            defaultextension=".xlsx",
+            filetypes=[("Excel Workbook", "*.xlsx")],
+        )
+        if not out_p:
+            return
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Master_Analysis"
+        ws.append(["Emp ID", "Employee Name", "Company", "Department", "Designation", "Region", "Base Location", "DOJ", "Exit Date", "Status", "3M Review", "6M Review", "Confirmation Date"])
+        cnt = 0
+        for hr in hr_rows:
+            eid = str(hr.get("emp_id") or "").strip()
+            rec = mst_map.get(norm_id(eid))
+            doj_ym = str(hr.get("doj") or "")[:7]
+            exit_ym = str(hr.get("exit_date") or "")[:7]
+            if f_ym or t_ym:
+                in_doj = bool(doj_ym) and (not f_ym or doj_ym >= f_ym) and (not t_ym or doj_ym <= t_ym)
+                in_ext = bool(exit_ym) and (not f_ym or exit_ym >= f_ym) and (not t_ym or exit_ym <= t_ym)
+                if not (in_doj or in_ext):
+                    continue
+            st_lbl = "LEFT" if (hr.get("is_left") or is_left_id(norm_id(eid), self.policy)) else "Active"
+            ws.append([
+                eid, str(hr.get("employee_name") or (rec[0] if rec else "")),
+                str(hr.get("company") or (rec[5] if rec else "")),
+                str(hr.get("department") or (rec[1] if rec else "")),
+                str(hr.get("designation") or ""),
+                str(hr.get("region") or (rec[6] if rec else "")),
+                str(hr.get("base_location") or (rec[7] if rec else "")),
+                fmt_dmy(str(hr.get("doj") or "")), fmt_dmy(str(hr.get("exit_date") or "")), st_lbl,
+                fmt_dmy(str(hr.get("review_3m_date") or "")), fmt_dmy(str(hr.get("review_6m_date") or "")),
+                fmt_dmy(str(hr.get("confirmation_date") or "")),
+            ])
+            cnt += 1
+        wb.save(out_p)
+        messagebox.showinfo("Analysis Exported", f"Saved {cnt} employee record(s) to:\n{out_p}")
+
+    def _export_deviations_range_excel(self) -> None:
+        import openpyxl
+        f_ym, t_ym = self._parse_month_range(self.dev_from_var, self.dev_to_var)
+        if not f_ym or not t_ym:
+            self._export_deviations_excel()
+            return
+        comp = self.dev_comp_var.get().strip() or "ALL"
+        out_p = filedialog.asksaveasfilename(
+            title=f"Export Deviations ({f_ym} to {t_ym})",
+            initialfile=f"Deviations_{f_ym}_to_{t_ym}_{comp}.xlsx",
+            defaultextension=".xlsx",
+            filetypes=[("Excel Workbook", "*.xlsx")],
+        )
+        if not out_p:
+            return
+        y1, m1 = int(f_ym[:4]), int(f_ym[5:7])
+        y2, m2 = int(t_ym[:4]), int(t_ym[5:7])
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Deviations_Range"
+        ws.append(["Month", "Emp ID", "Employee Name", "Company", "Date", "Status", "Days", "Note", "State", "Completed At"])
+        cy, cm = y1, m1
+        cnt = 0
+        while (cy, cm) <= (y2, m2):
+            for d in list_deviations(cy, cm, company_filter=comp):
+                ws.append([
+                    f"{cy:04d}-{cm:02d}", d.get("emp_id", ""), d.get("emp_name", ""), d.get("company", ""),
+                    d.get("att_date", ""), d.get("status", ""), d.get("days", ""), d.get("note", ""),
+                    d.get("state", ""), d.get("completed_at", ""),
+                ])
+                cnt += 1
+            cm += 1
+            if cm > 12:
+                cm = 1
+                cy += 1
+        wb.save(out_p)
+        messagebox.showinfo("Deviations Exported", f"Saved {cnt} deviation(s) ({f_ym} to {t_ym}) to:\n{out_p}")
+
+    def _export_comp_off_range_excel(self) -> None:
+        import openpyxl
+        f_ym, t_ym = self._parse_month_range(self.co_from_var, self.co_to_var)
+        comp = self.co_comp_var.get().strip() or "ALL"
+        rows = list_comp_offs(company_filter=comp)
+        if f_ym or t_ym:
+            rows = [
+                r for r in rows
+                if (not f_ym or str(r.get("earn_date") or "")[:7] >= f_ym)
+                and (not t_ym or str(r.get("earn_date") or "")[:7] <= t_ym)
+            ]
+        out_p = filedialog.asksaveasfilename(
+            title="Export Comp-OFF Register Range (.xlsx)",
+            initialfile=f"Comp_Off_{f_ym or 'ALL'}_to_{t_ym or 'ALL'}_{comp}.xlsx",
+            defaultextension=".xlsx",
+            filetypes=[("Excel Workbook", "*.xlsx")],
+        )
+        if not out_p:
+            return
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Comp_Off_Range"
+        ws.append(["Emp ID", "Employee Name", "Company", "Earn Date", "Expiry Date", "Earned Qty", "Used Qty", "Available Qty", "Status", "Note"])
+        for r in rows:
+            ws.append([
+                r.get("raw_emp_id") or r.get("emp_id", ""), r.get("emp_name", ""), r.get("company", ""),
+                fmt_dmy(str(r.get("earn_date") or "")), fmt_dmy(str(r.get("expiry_date") or "")),
+                r.get("earn_qty", 0), r.get("used_qty", 0), r.get("available_qty", 0),
+                r.get("status", ""), r.get("note", ""),
+            ])
+        wb.save(out_p)
+        messagebox.showinfo("Comp-OFF Exported", f"Saved {len(rows)} Comp-OFF record(s) to:\n{out_p}")
+
     def _make_date_entry(self, parent: tk.Widget, var: tk.StringVar, width: int = 16) -> ttk.Frame:
         """Create an Entry + Calendar button returning DD-MMM-YYYY."""
         f = ttk.Frame(parent, style="Card.TFrame")
@@ -5489,6 +5700,127 @@ class AttendanceApp(tk.Tk):
             command=lambda: self._open_date_picker(f.winfo_toplevel(), var),
         ).pack(side="left", padx=(4, 0))
         return f
+
+    def _open_month_picker(self, owner: tk.Widget, var: tk.StringVar, on_pick=None) -> None:
+        """Open a calendar-style Month-Year grid popup returning 'MMM-YYYY' (e.g. 'Dec-2026')."""
+        import calendar as _cal
+        cur = (var.get() or "").strip()
+        try:
+            if cur:
+                parsed = dt_mod.datetime.strptime(cur, "%b-%Y")
+                yr_init = parsed.year
+            else:
+                yr_init = dt_mod.date.today().year
+        except Exception:
+            yr_init = dt_mod.date.today().year
+
+        pop = tk.Toplevel(owner)
+        pop.title("Select Month & Year")
+        pop.transient(owner)
+        pop.resizable(False, False)
+        pop.configure(bg="#FFFFFF")
+        try:
+            x = owner.winfo_rootx() + 140
+            y = owner.winfo_rooty() + 120
+            pop.geometry(f"290x230+{x}+{y}")
+        except Exception:
+            pop.geometry("290x230")
+        pop.grab_set()
+
+        state = {"year": yr_init}
+        hdr = tk.Frame(pop, bg="#1E3A8A", pady=6)
+        hdr.pack(fill="x")
+        lbl_yr = tk.Label(hdr, text=str(state["year"]), bg="#1E3A8A", fg="#FFFFFF", font=("Segoe UI", 11, "bold"))
+
+        def _shift_yr(delta: int) -> None:
+            state["year"] += delta
+            lbl_yr.configure(text=str(state["year"]))
+
+        tk.Button(hdr, text="\u25C0", bg="#1E3A8A", fg="#FFFFFF", relief="flat", bd=0, font=("Segoe UI", 10, "bold"), command=lambda: _shift_yr(-1)).pack(side="left", padx=10)
+        lbl_yr.pack(side="left", expand=True)
+        tk.Button(hdr, text="\u25B6", bg="#1E3A8A", fg="#FFFFFF", relief="flat", bd=0, font=("Segoe UI", 10, "bold"), command=lambda: _shift_yr(1)).pack(side="right", padx=10)
+
+        grid = tk.Frame(pop, bg="#FFFFFF", padx=10, pady=10)
+        grid.pack(fill="both", expand=True)
+
+        def _pick(mo: int) -> None:
+            txt = dt_mod.date(state["year"], mo, 1).strftime("%b-%Y")
+            var.set(txt)
+            pop.destroy()
+            if on_pick:
+                on_pick()
+
+        for m in range(1, 13):
+            r, c = divmod(m - 1, 3)
+            b = ttk.Button(grid, text=_cal.month_abbr[m], width=7, style="Secondary.TButton", command=lambda mo=m: _pick(mo))
+            b.grid(row=r, column=c, padx=4, pady=4, sticky="ew")
+            grid.columnconfigure(c, weight=1)
+
+        bot = tk.Frame(pop, bg="#FFFFFF", padx=10, pady=6)
+        bot.pack(fill="x")
+        ttk.Button(
+            bot, text="This Month", style="Primary.TButton",
+            command=lambda: (var.set(dt_mod.date.today().strftime("%b-%Y")), pop.destroy(), on_pick() if on_pick else None),
+        ).pack(side="left")
+        ttk.Button(
+            bot, text="Clear", style="Secondary.TButton",
+            command=lambda: (var.set(""), pop.destroy(), on_pick() if on_pick else None),
+        ).pack(side="left", padx=(6, 0))
+        ttk.Button(bot, text="Close", style="Secondary.TButton", command=pop.destroy).pack(side="right")
+
+    @staticmethod
+    def _parse_month_range(from_var: tk.StringVar | None, to_var: tk.StringVar | None) -> tuple[str, str]:
+        """Convert From/To 'MMM-YYYY' StringVars into normalized ('YYYY-MM', 'YYYY-MM')."""
+        def _to_ym(val: str) -> str:
+            s = (val or "").strip()
+            if not s:
+                return ""
+            for fmt in ("%b-%Y", "%B-%Y", "%Y-%m", "%m/%Y", "%b %Y", "%d-%b-%Y", "%Y-%m-%d"):
+                try:
+                    d = dt_mod.datetime.strptime(s, fmt)
+                    return f"{d.year:04d}-{d.month:02d}"
+                except ValueError:
+                    pass
+            return ""
+        f_ym = _to_ym(from_var.get() if from_var else "")
+        t_ym = _to_ym(to_var.get() if to_var else "")
+        if f_ym and t_ym and f_ym > t_ym:
+            f_ym, t_ym = t_ym, f_ym
+        return f_ym, t_ym
+
+    def _make_month_range_bar(
+        self,
+        parent: tk.Widget,
+        from_var: tk.StringVar,
+        to_var: tk.StringVar,
+        on_apply=None,
+        on_export=None,
+        label: str = "Month Range:",
+    ) -> ttk.Frame:
+        """Reusable compact From/To Month-Year calendar bar for filtering display & Excel export."""
+        bar = ttk.Frame(parent, style="Card.TFrame")
+        ttk.Label(bar, text=label, style="Card.TLabel").pack(side="left", padx=(0, 6))
+        ttk.Label(bar, text="From:", style="Muted.TLabel").pack(side="left")
+        ttk.Entry(bar, textvariable=from_var, width=10).pack(side="left", padx=(3, 2))
+        ttk.Button(
+            bar, text="\U0001F4C5", width=3, style="Secondary.TButton",
+            command=lambda: self._open_month_picker(bar.winfo_toplevel(), from_var, on_pick=on_apply),
+        ).pack(side="left", padx=(0, 8))
+        ttk.Label(bar, text="To:", style="Muted.TLabel").pack(side="left")
+        ttk.Entry(bar, textvariable=to_var, width=10).pack(side="left", padx=(3, 2))
+        ttk.Button(
+            bar, text="\U0001F4C5", width=3, style="Secondary.TButton",
+            command=lambda: self._open_month_picker(bar.winfo_toplevel(), to_var, on_pick=on_apply),
+        ).pack(side="left", padx=(0, 8))
+        if on_apply:
+            ttk.Button(bar, text="Apply", style="Secondary.TButton", command=on_apply).pack(side="left", padx=(0, 4))
+            ttk.Button(
+                bar, text="Clear", style="Secondary.TButton",
+                command=lambda: (from_var.set(""), to_var.set(""), on_apply()),
+            ).pack(side="left", padx=(0, 4))
+        if on_export:
+            ttk.Button(bar, text="Export Range (.xlsx)", style="Primary.TButton", command=on_export).pack(side="right")
+        return bar
 
     def _make_lookup_combo(
         self,
@@ -5631,6 +5963,14 @@ class AttendanceApp(tk.Tk):
         )
         cb_st.pack(side="left")
         cb_st.bind("<<ComboboxSelected>>", lambda _e: self._refresh_co_tree())
+        self.co_from_var = tk.StringVar()
+        self.co_to_var = tk.StringVar()
+        self._make_month_range_bar(
+            wrap, self.co_from_var, self.co_to_var,
+            on_apply=self._refresh_co_tree,
+            on_export=self._export_comp_off_range_excel,
+            label="Earn Month Range:",
+        ).pack(fill="x", pady=(0, 6))
 
         ttk.Label(flt, text="Company:", style="Card.TLabel").pack(side="left", padx=(6, 3))
         cb_cp = ttk.Combobox(
@@ -5791,6 +6131,13 @@ class AttendanceApp(tk.Tk):
             month=mo,
             year=yr,
         )
+        co_f_ym, co_t_ym = self._parse_month_range(getattr(self, "co_from_var", None), getattr(self, "co_to_var", None))
+        if co_f_ym or co_t_ym:
+            rows = [
+                r for r in rows
+                if (not co_f_ym or str(r.get("earn_date") or "")[:7] >= co_f_ym)
+                and (not co_t_ym or str(r.get("earn_date") or "")[:7] <= co_t_ym)
+            ]
         mst = merged_master(self.policy)
         term = self.co_search_var.get().strip().lower().split()
         soon_iso = (dt_mod.date.today() + dt_mod.timedelta(days=15)).isoformat()
@@ -6520,7 +6867,7 @@ class AttendanceApp(tk.Tk):
         ttk.Button(r1, text="Refresh", command=self._refresh_final_attendance).pack(side="right")
 
         r2 = ttk.Frame(flt, style="Card.TFrame")
-        r2.pack(fill="x")
+        r2.pack(fill="x", pady=(0, 4))
         ttk.Label(
             r2, textvariable=self.final_lock_status_var, style="Card.TLabel",
             font=("Segoe UI", 9, "bold"),
@@ -6528,6 +6875,15 @@ class AttendanceApp(tk.Tk):
         ttk.Label(
             r2, textvariable=self.final_snap_status_var, style="Card.TLabel",
         ).pack(side="left")
+
+        self.final_from_var = tk.StringVar()
+        self.final_to_var = tk.StringVar()
+        self._make_month_range_bar(
+            flt, self.final_from_var, self.final_to_var,
+            on_apply=self._apply_final_month_range,
+            on_export=self._download_final_attendance_range,
+            label="Month Range:",
+        ).pack(fill="x", pady=(2, 0))
 
         # Action Bar (pinned bottom so buttons never disappear on smaller screens)
         act = ttk.Frame(wrap, style="Card.TFrame")
@@ -6797,6 +7153,59 @@ class AttendanceApp(tk.Tk):
             )
         except Exception as exc:
             messagebox.showerror("Download Failed", str(exc))
+
+    def _apply_final_month_range(self) -> None:
+        f_ym, t_ym = self._parse_month_range(self.final_from_var, self.final_to_var)
+        pick = t_ym or f_ym
+        if pick:
+            yr_s, mo_s = pick.split("-")
+            self.final_year_var.set(str(int(yr_s)))
+            self.final_month_var.set(str(int(mo_s)))
+        self._refresh_final_attendance()
+
+    def _download_final_attendance_range(self) -> None:
+        import openpyxl
+        f_ym, t_ym = self._parse_month_range(self.final_from_var, self.final_to_var)
+        if not f_ym or not t_ym:
+            self._download_final_attendance()
+            return
+        comp = (self.final_comp_var.get() or "ALL").strip()
+        out_p = filedialog.asksaveasfilename(
+            title=f"Export Final Attendance Range ({f_ym} to {t_ym})",
+            initialfile=f"Final_Attendance_{f_ym}_to_{t_ym}_{comp}.xlsx",
+            defaultextension=".xlsx",
+            filetypes=[("Excel Workbook", "*.xlsx")],
+        )
+        if not out_p:
+            return
+        y1, m1 = int(f_ym[:4]), int(f_ym[5:7])
+        y2, m2 = int(t_ym[:4]), int(t_ym[5:7])
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Range_Summary"
+        ws.append(["Month", "Emp ID", "Employee Name", "Company", "Department", "Type", "P", "A", "L", "WO", "PH", "CO", "LM", "EG", "HD", "WFH", "OT", "Payable Days", "Final SPP Entry"])
+        total_rows = 0
+        cy, cm = y1, m1
+        while (cy, cm) <= (y2, m2):
+            m_rows = query_final_attendance_summary(cy, cm, company=comp)
+            ym_lbl = f"{cy:04d}-{cm:02d}"
+            for r in m_rows:
+                ws.append([
+                    ym_lbl, r.get("emp_id", ""), r.get("name", ""), r.get("company", ""),
+                    r.get("department", ""), r.get("type", ""),
+                    r.get("P", 0), r.get("A", 0), r.get("L", 0), r.get("WO", 0),
+                    r.get("PH", 0), r.get("CO", 0), r.get("LM", 0), r.get("EG", 0),
+                    r.get("HD", 0), r.get("WFH", 0), r.get("OT", 0),
+                    r.get("payable_days", 0.0), r.get("spp_entry", ""),
+                ])
+                ws.cell(row=ws.max_row, column=19).number_format = "@"
+                total_rows += 1
+            cm += 1
+            if cm > 12:
+                cm = 1
+                cy += 1
+        wb.save(out_p)
+        messagebox.showinfo("Range Exported", f"Saved {total_rows} employee-month row(s) ({f_ym} to {t_ym}) to:\n{out_p}")
 
     def _finalise_and_lock_month(self) -> None:
         year, month = self._get_final_period()
@@ -10630,6 +11039,15 @@ class AttendanceApp(tk.Tk):
         ).pack(side="left", padx=(0, 6))
         ttk.Button(flt, text="Refresh", style="Secondary.TButton", command=self._refresh_salary_loans).pack(side="right")
 
+        self.loan_from_var = tk.StringVar()
+        self.loan_to_var = tk.StringVar()
+        self._make_month_range_bar(
+            wrap, self.loan_from_var, self.loan_to_var,
+            on_apply=self._refresh_salary_loans,
+            on_export=self._export_loans_excel,
+            label="Loan Start Month Range:",
+        ).pack(fill="x", pady=(0, 6))
+
         # Action Bars (pinned bottom)
         act_wrap = ttk.Frame(wrap, style="Card.TFrame")
         act_wrap.pack(side="bottom", fill="x", pady=(8, 0))
@@ -10672,18 +11090,18 @@ class AttendanceApp(tk.Tk):
         for c, h, w, anc in (
             ("id", "ID", 46, "center"),
             ("emp_id", "Emp ID", 72, "center"),
-            ("name", "Employee Name", 170, "w"),
-            ("comp", "Company", 76, "center"),
-            ("branch", "Branch / Location", 110, "w"),
-            ("pri", "Principal", 92, "e"),
-            ("rate", "Int %", 58, "center"),
-            ("itype", "Type", 72, "center"),
-            ("ten", "Tenure", 60, "center"),
-            ("emi", "EMI", 86, "e"),
-            ("paid", "Total Paid", 92, "e"),
-            ("rem", "Remaining", 92, "e"),
-            ("sdate", "Start Date", 90, "center"),
-            ("status", "Status", 82, "center"),
+            ("name", "Employee Name", 175, "w"),
+            ("comp", "Company", 92, "center"),
+            ("branch", "Branch / Location", 132, "w"),
+            ("pri", "Principal", 96, "e"),
+            ("rate", "Int %", 60, "center"),
+            ("itype", "Type", 78, "center"),
+            ("ten", "Tenure", 66, "center"),
+            ("emi", "EMI", 90, "e"),
+            ("paid", "Total Paid", 96, "e"),
+            ("rem", "Remaining", 108, "e"),
+            ("sdate", "Start Date", 96, "center"),
+            ("status", "Status", 86, "center"),
         ):
             self.loan_tree.heading(c, text=h)
             self.loan_tree.column(c, width=w, minwidth=w, anchor=anc, stretch=False)
@@ -10697,14 +11115,32 @@ class AttendanceApp(tk.Tk):
 
         self.after(200, self._refresh_salary_loans)
 
-    def _refresh_salary_loans(self) -> None:
-        if not hasattr(self, "loan_tree"):
-            return
+    def _get_filtered_salary_loans(self) -> list[dict[str, object]]:
         rows = list_salary_loans(
             search=self.loan_search_var.get().strip(),
             status=self.loan_status_var.get().strip(),
             company=self.loan_comp_var.get().strip(),
         )
+        f_ym, t_ym = self._parse_month_range(
+            getattr(self, "loan_from_var", None),
+            getattr(self, "loan_to_var", None),
+        )
+        if f_ym or t_ym:
+            filtered: list[dict[str, object]] = []
+            for r in rows:
+                sd_ym = str(r.get("start_date") or "").strip()[:7]
+                if f_ym and sd_ym < f_ym:
+                    continue
+                if t_ym and sd_ym > t_ym:
+                    continue
+                filtered.append(r)
+            return filtered
+        return rows
+
+    def _refresh_salary_loans(self) -> None:
+        if not hasattr(self, "loan_tree"):
+            return
+        rows = self._get_filtered_salary_loans()
         for iid in self.loan_tree.get_children():
             self.loan_tree.delete(iid)
         act_cnt = 0
@@ -12492,17 +12928,15 @@ class AttendanceApp(tk.Tk):
         import openpyxl
         from openpyxl.styles import Font as _Font, PatternFill as _PatternFill
         from openpyxl.utils import get_column_letter as _gcl
-        rows = list_salary_loans(
-            search=self.loan_search_var.get().strip(),
-            status=self.loan_status_var.get().strip(),
-            company=self.loan_comp_var.get().strip(),
-        )
+        rows = self._get_filtered_salary_loans()
         if not rows:
-            messagebox.showinfo("No Data", "No loan records to export.")
+            messagebox.showinfo("No Data", "No loan records to export for the selected filters/month range.")
             return
+        f_ym, t_ym = self._parse_month_range(getattr(self, "loan_from_var", None), getattr(self, "loan_to_var", None))
+        rng_tag = f"_{f_ym}_to_{t_ym}" if (f_ym or t_ym) else f"_{dt_mod.date.today().isoformat()}"
         out_p = filedialog.asksaveasfilename(
             title="Export Salary Loan Register (.xlsx)",
-            initialfile=f"Salary_Loans_{dt_mod.date.today().isoformat()}.xlsx",
+            initialfile=f"Salary_Loans{rng_tag}.xlsx",
             defaultextension=".xlsx",
             filetypes=[("Excel Workbook", "*.xlsx")],
         )
