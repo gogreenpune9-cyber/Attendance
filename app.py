@@ -12009,6 +12009,7 @@ class AttendanceApp(tk.Tk):
         import openpyxl
         from openpyxl.styles import Font as _Font, PatternFill as _PatternFill, Alignment as _Align
         from openpyxl.utils import get_column_letter as _gcl
+        from openpyxl.worksheet.datavalidation import DataValidation as _DV
         out_p = filedialog.asksaveasfilename(
             title="Save Salary Loan Monthwise Import Template (.xlsx)",
             initialfile="Salary_Loan_Monthwise_Template.xlsx",
@@ -12041,17 +12042,97 @@ class AttendanceApp(tk.Tk):
             c.font = _Font(bold=True, color="FFFFFF")
             c.fill = loan_fill if ci <= len(base_hdrs) else mo_fill
             c.alignment = _Align(horizontal="center", vertical="center")
-        sample_row = [
-            "1001", "Sample Employee (replace or delete)", "IAM", "Pune",
-            "none", 0, 12000, 12,
-            f"01-Apr-{fy_start}", 1000, "FY Sample Loan",
-        ] + [1000, 1000, 1000] + [0] * (len(mo_cols) - 3)
-        ws.append(sample_row)
+
+        # Build Employee_List reference sheet from Master DB (active employees first)
+        mst = merged_master(self.policy)
+        emp_rows: list[tuple[str, str, str, str]] = []
+        for nid, rec in mst.items():
+            nm = str(rec[0] or rec[2] or "").strip()
+            if not nm:
+                continue
+            raw_id = str(rec[3] or nid).strip()
+            comp = str(rec[5] or "").strip()
+            br = str(rec[7] or "").strip()
+            if not is_left_id(nid, self.policy):
+                emp_rows.append((nm, raw_id, comp, br))
+        if not emp_rows:
+            for nid, rec in mst.items():
+                nm = str(rec[0] or rec[2] or "").strip()
+                if nm:
+                    emp_rows.append((nm, str(rec[3] or nid).strip(), str(rec[5] or "").strip(), str(rec[7] or "").strip()))
+        # Deduplicate names cleanly for Excel dropdown uniqueness
+        seen_nm: set[str] = set()
+        uniq_emps: list[tuple[str, str, str, str]] = []
+        for nm, raw_id, comp, br in sorted(emp_rows, key=lambda x: x[0].lower()):
+            key = nm.lower()
+            if key in seen_nm:
+                nm_disp = f"{nm} ({raw_id})"
+            else:
+                nm_disp = nm
+                seen_nm.add(key)
+            uniq_emps.append((nm_disp, raw_id, comp, br))
+
+        ws_emp = wb.create_sheet("Employee_List")
+        ws_emp.append(["Employee Name", "Emp ID", "Company", "Branch"])
+        for ci in range(1, 5):
+            ce = ws_emp.cell(row=1, column=ci)
+            ce.font = _Font(bold=True, color="FFFFFF")
+            ce.fill = loan_fill
+        for er in uniq_emps:
+            ws_emp.append(list(er))
+        ws_emp.column_dimensions["A"].width = 28
+        ws_emp.column_dimensions["B"].width = 12
+        ws_emp.column_dimensions["C"].width = 12
+        ws_emp.column_dimensions["D"].width = 18
+
+        last_emp_r = max(2, len(uniq_emps) + 1)
+        # Pre-wire Employee Name dropdown & INDEX/MATCH auto-populating formulas for rows 2..201
+        dv = _DV(
+            type="list",
+            formula1=f"='Employee_List'!$A$2:$A${last_emp_r}",
+            allow_blank=True,
+        )
+        dv.errorStyle = "information"
+        dv.promptTitle = "Select Employee"
+        dv.prompt = "Choose an Employee Name from the dropdown; Emp ID, Company & Branch fill automatically."
+        ws.add_data_validation(dv)
+        dv.add("B2:B201")
+
+        # Put sample row values (using first employee if available)
+        for r_i in range(2, 202):
+            ws.cell(
+                row=r_i, column=1,
+                value=f'=IF(B{r_i}="","",IFERROR(INDEX(Employee_List!$B$2:$B${last_emp_r},MATCH(B{r_i},Employee_List!$A$2:$A${last_emp_r},0)),""))',
+            )
+            ws.cell(
+                row=r_i, column=3,
+                value=f'=IF(B{r_i}="","",IFERROR(INDEX(Employee_List!$C$2:$C${last_emp_r},MATCH(B{r_i},Employee_List!$A$2:$A${last_emp_r},0)),""))',
+            )
+            ws.cell(
+                row=r_i, column=4,
+                value=f'=IF(B{r_i}="","",IFERROR(INDEX(Employee_List!$D$2:$D${last_emp_r},MATCH(B{r_i},Employee_List!$A$2:$A${last_emp_r},0)),""))',
+            )
+        if uniq_emps:
+            ws.cell(row=2, column=2, value=uniq_emps[0][0])
+            ws.cell(row=2, column=5, value="none")
+            ws.cell(row=2, column=6, value=0)
+            ws.cell(row=2, column=7, value=12000)
+            ws.cell(row=2, column=8, value=12)
+            ws.cell(row=2, column=9, value=f"01-Apr-{fy_start}")
+            ws.cell(row=2, column=10, value=1000)
+            ws.cell(row=2, column=11, value="Sample — replace or delete")
+            ws.cell(row=2, column=12, value=1000)
+            ws.cell(row=2, column=13, value=1000)
+
         for ci in range(1, len(all_hdrs) + 1):
-            ws.column_dimensions[_gcl(ci)].width = 22 if ci == 2 else (13 if ci > len(base_hdrs) else 15)
+            ws.column_dimensions[_gcl(ci)].width = 28 if ci == 2 else (13 if ci > len(base_hdrs) else 15)
         ws.freeze_panes = "C2"
         wb.save(out_p)
-        if messagebox.askyesno("Template Saved", f"Saved Monthwise Loan Template to:\n{out_p}\n\nOpen now?"):
+        if messagebox.askyesno(
+            "Template Saved",
+            f"Saved Monthwise Loan Template ({len(uniq_emps)} employees in dropdown) to:\n{out_p}\n\n"
+            "Pick an Employee Name from column B — Emp ID, Company & Branch auto-fill!\n\nOpen now?",
+        ):
             self._open_path(out_p)
 
     def _import_loans_monthwise_excel(self) -> None:
@@ -12109,6 +12190,15 @@ class AttendanceApp(tk.Tk):
 
             parsed_items: list[dict[str, object]] = []
             bad_rows: list[str] = []
+            # Build name -> (emp_id, company, branch) fallback lookup in case Excel formulas aren't cached
+            _mst_by_nm: dict[str, tuple[str, str, str]] = {}
+            for _nid, _rec in merged_master(self.policy).items():
+                _mnm = str(_rec[0] or _rec[2] or "").strip()
+                if _mnm:
+                    _mid = str(_rec[3] or _nid).strip()
+                    _m_info = (_mid, str(_rec[5] or "").strip().upper(), str(_rec[7] or "").strip())
+                    _mst_by_nm.setdefault(_mnm.lower(), _m_info)
+                    _mst_by_nm[f"{_mnm} ({_mid})".lower()] = _m_info
             for r in range(2, ws.max_row + 1):
                 nm = str(ws.cell(r, c_nm).value or "").strip()
                 if not nm:
@@ -12122,6 +12212,14 @@ class AttendanceApp(tk.Tk):
                         eid = eid[:-2]
                     comp = str(ws.cell(r, c_comp).value or "").strip().upper() if c_comp else ""
                     br = str(ws.cell(r, c_br).value or "").strip() if c_br else ""
+                    _fb = _mst_by_nm.get(nm.lower())
+                    if _fb:
+                        if not eid:
+                            eid = _fb[0]
+                        if not comp:
+                            comp = _fb[1]
+                        if not br:
+                            br = _fb[2]
                     rate = float(ws.cell(r, c_rate).value or 0) if c_rate and ws.cell(r, c_rate).value not in (None, "") else 0.0
                     itype = str(ws.cell(r, c_type).value or "").strip().lower() if c_type else ""
                     if itype not in ("reducing", "flat", "none"):
