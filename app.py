@@ -3228,7 +3228,7 @@ class AttendanceApp(tk.Tk):
             field_var=self.mst_date_field_var,
             field_options=[
                 "DOJ / Exit (Any)", "DOJ", "DOL / Exit Date",
-                "DOB", "3-Month Review", "6-Month Review", "Confirmation Date",
+                "Date of Birth (DOB)", "3-Month Review", "6-Month Review", "Confirmation Date",
             ],
         ).pack(fill="x", pady=(0, 6))
 
@@ -5612,8 +5612,15 @@ class AttendanceApp(tk.Tk):
     @staticmethod
     def _hr_matches_date_range(hr: dict, field_label: str, f_iso: str, t_iso: str) -> bool:
         """Check if an HR master record matches [f_iso, t_iso] on the chosen date field."""
+        def _norm(d_val: object) -> str:
+            raw = str(d_val or "").strip()
+            if not raw:
+                return ""
+            iso = parse_dmy_to_iso(raw)
+            return iso[:10] if (iso and len(iso) >= 10) else raw[:10]
+
         def _in(d_val: object) -> bool:
-            s = str(d_val or "").strip()[:10]
+            s = _norm(d_val)
             if not s or len(s) < 10:
                 return False
             return (not f_iso or s >= f_iso) and (not t_iso or s <= t_iso)
@@ -5622,16 +5629,25 @@ class AttendanceApp(tk.Tk):
         if fl == "DOJ":
             return _in(hr.get("doj"))
         if fl == "DOL / Exit Date":
-            return _in(hr.get("exit_date"))
-        if fl == "DOB":
-            return _in(hr.get("dob"))
+            return _in(hr.get("date_of_exit") or hr.get("exit_date"))
+        if fl in ("DOB", "Date of Birth (DOB)", "Date of Birth"):
+            dob_s = _norm(hr.get("dob"))
+            if not dob_s or len(dob_s) < 10:
+                return False
+            if (not f_iso or dob_s >= f_iso) and (not t_iso or dob_s <= t_iso):
+                return True
+            # Also match recurring birthdays (MM-DD) when filtering with a current/recent year range
+            if f_iso and t_iso and f_iso[:4] == t_iso[:4] and int(f_iso[:4]) >= 2020:
+                mmdd = dob_s[5:10]
+                return f_iso[5:10] <= mmdd <= t_iso[5:10]
+            return False
         if fl == "3-Month Review":
             return _in(hr.get("review_3m_date"))
         if fl == "6-Month Review":
             return _in(hr.get("review_6m_date"))
         if fl == "Confirmation Date":
             return _in(hr.get("confirmation_date"))
-        return _in(hr.get("doj")) or _in(hr.get("exit_date"))
+        return _in(hr.get("doj")) or _in(hr.get("date_of_exit") or hr.get("exit_date"))
 
     def _export_master_analysis_range_excel(self) -> None:
         import openpyxl
@@ -5651,7 +5667,7 @@ class AttendanceApp(tk.Tk):
         wb = openpyxl.Workbook()
         ws = wb.active
         ws.title = "Master_Analysis"
-        ws.append(["Emp ID", "Employee Name", "Company", "Department", "Designation", "Region", "Base Location", "DOB", "DOJ", "DOL / Exit Date", "Status", "3M Review", "6M Review", "Confirmation Date"])
+        ws.append(["Emp ID", "Employee Name", "Company", "Department", "Designation", "Region", "Base Location", "Date of Birth", "DOJ", "DOL / Exit Date", "Status", "3M Review", "6M Review", "Confirmation Date"])
         cnt = 0
         for hr in hr_rows:
             eid = str(hr.get("emp_id") or "").strip()
@@ -5667,7 +5683,7 @@ class AttendanceApp(tk.Tk):
                 str(hr.get("region") or (rec[6] if rec else "")),
                 str(hr.get("location") or hr.get("base_location") or (rec[7] if rec else "")),
                 fmt_dmy(str(hr.get("dob") or "")),
-                fmt_dmy(str(hr.get("doj") or "")), fmt_dmy(str(hr.get("exit_date") or "")), st_lbl,
+                fmt_dmy(str(hr.get("doj") or "")), fmt_dmy(str(hr.get("date_of_exit") or hr.get("exit_date") or "")), st_lbl,
                 fmt_dmy(str(hr.get("review_3m_date") or "")), fmt_dmy(str(hr.get("review_6m_date") or "")),
                 fmt_dmy(str(hr.get("confirmation_date") or "")),
             ])
