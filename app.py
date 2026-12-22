@@ -3826,7 +3826,7 @@ class AttendanceApp(tk.Tk):
             ("file_allocation", "File Allocation:"), ("old_emp_id", "Old Emp ID:"),
         ])
         self._wire_internship_autocalc(hr_vars)
-        get_family_str_add = self._build_family_details_tab(nb, "")
+        get_family_str_add, save_family_docs_add = self._build_family_details_tab(nb, "", emp_id="")
 
         def on_save() -> None:
             eid = v_id.get().strip()
@@ -3888,6 +3888,7 @@ class AttendanceApp(tk.Tk):
                     except ValueError:
                         pass
                 upsert_hr_master_details([hr_rec], updated_by=uname)
+                save_family_docs_add(nid, uname)
 
                 save_config(self.policy)
                 sync_master_to_db(self.policy)
@@ -6123,26 +6124,88 @@ class AttendanceApp(tk.Tk):
         v_doj.trace_add("write", _recalc)
         v_cat.trace_add("write", _recalc)
 
-    def _build_family_details_tab(self, nb: ttk.Notebook, raw_family_str: str):
-        """Create a dedicated 'Family Details (Up to 7)' tab and return a getter returning serialized text."""
-        t_fam = ttk.Frame(nb, style="Card.TFrame", padding=10)
+    def _build_family_details_tab(self, nb: ttk.Notebook, raw_family_str: str, emp_id: str = ""):
+        """Create 'Family Details (Up to 7)' tab with Aadhar, PAN, Photo/Aadhar/PAN uploads and return (get_family_str, save_family_docs)."""
+        t_fam = ttk.Frame(nb, style="Card.TFrame", padding=8)
         nb.add(t_fam, text="Family Details (Up to 7)")
         ttk.Label(
             t_fam,
-            text="Enter up to 7 family members (Name, Mobile Number, DOB, Relation):",
+            text="Up to 7 family members (Name, Mobile, DOB, Relation, Aadhar No, PAN No + Photo / Aadhar / PAN Uploads):",
             style="Muted.TLabel",
-        ).grid(row=0, column=0, columnspan=5, sticky="w", pady=(0, 8))
-        for ci, hdr_t in enumerate(("Sr", "Member Name", "Mobile Number", "DOB (DD-MMM-YYYY)", "Relation")):
-            ttk.Label(t_fam, text=hdr_t, style="Card.TLabel", font=("Segoe UI", 9, "bold")).grid(row=1, column=ci, sticky="w", padx=4, pady=2)
-        t_fam.columnconfigure(1, weight=2)
-        t_fam.columnconfigure(2, weight=1)
-        t_fam.columnconfigure(3, weight=1)
-        t_fam.columnconfigure(4, weight=1)
+        ).pack(anchor="w", pady=(0, 6))
+
+        # Horizontal + Vertical scrollable container so all 10 columns stay crisp and readable
+        sc_wrap = ttk.Frame(t_fam, style="Card.TFrame")
+        sc_wrap.pack(fill="both", expand=True)
+        sc_wrap.rowconfigure(0, weight=1)
+        sc_wrap.columnconfigure(0, weight=1)
+        cv = tk.Canvas(sc_wrap, bg="#FFFFFF", highlightthickness=0)
+        vs = ttk.Scrollbar(sc_wrap, orient="vertical", command=cv.yview)
+        hs = ttk.Scrollbar(sc_wrap, orient="horizontal", command=cv.xview)
+        cv.configure(yscrollcommand=vs.set, xscrollcommand=hs.set)
+        cv.grid(row=0, column=0, sticky="nsew")
+        vs.grid(row=0, column=1, sticky="ns")
+        hs.grid(row=1, column=0, sticky="ew")
+        inner = ttk.Frame(cv, style="Card.TFrame")
+        cv.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda _e: cv.configure(scrollregion=cv.bbox("all")))
+
+        hdrs = ("Sr", "Member Name", "Mobile No", "DOB (DD-MMM-YYYY)", "Relation", "Aadhar No (12)", "PAN No (10)", "Photo", "Aadhar Doc", "PAN Doc")
+        for ci, hdr_t in enumerate(hdrs):
+            ttk.Label(inner, text=hdr_t, style="Card.TLabel", font=("Segoe UI", 9, "bold")).grid(row=0, column=ci, sticky="w", padx=4, pady=3)
+
+        # Load existing uploaded family docs if emp_id is present
+        existing_docs: dict[tuple[int, str], dict] = {}
+        if emp_id:
+            try:
+                for dr in list_hr_employee_documents(emp_id=emp_id):
+                    rmk = str(dr.get("remarks") or "")
+                    m_idx = re.search(r"Family\s*#(\d+)", rmk, re.I)
+                    if m_idx:
+                        f_i = int(m_idx.group(1))
+                        for dk in ("Photo", "Aadhar", "PAN"):
+                            if dk.lower() in rmk.lower():
+                                existing_docs.setdefault((f_i, dk), dr)
+            except Exception:
+                pass
 
         existing_lines = [x.strip() for x in re.split(r"[;\n]+", raw_family_str or "") if x.strip()]
-        fam_rows: list[tuple[tk.StringVar, tk.StringVar, tk.StringVar, tk.StringVar]] = []
+        fam_rows: list[tuple[tk.StringVar, tk.StringVar, tk.StringVar, tk.StringVar, tk.StringVar, tk.StringVar]] = []
+        pending_uploads: dict[tuple[int, str], str] = {}
+        btn_labels: dict[tuple[int, str], tk.StringVar] = {}
+
+        def _pick_doc(member_idx: int, kind: str) -> None:
+            ex = existing_docs.get((member_idx, kind))
+            if ex and not pending_uploads.get((member_idx, kind)):
+                if messagebox.askyesno(
+                    f"Family #{member_idx} {kind}",
+                    f"Uploaded: {ex.get('file_name')}\n\nYes = Open existing file\nNo = Upload / Replace new file",
+                    parent=nb.winfo_toplevel(),
+                ):
+                    try:
+                        blob_rec = get_hr_employee_document_blob(int(ex["id"]))
+                        if blob_rec:
+                            tmp_d = Path(tempfile.gettempdir()) / "AttendanceGen_Docs"
+                            tmp_d.mkdir(parents=True, exist_ok=True)
+                            tmp_p = tmp_d / f"fam_{member_idx}_{kind}_{blob_rec['file_name']}"
+                            tmp_p.write_bytes(blob_rec["file_blob"])
+                            self._open_path(str(tmp_p))
+                    except Exception as _oe:
+                        messagebox.showerror("Open Error", str(_oe), parent=nb.winfo_toplevel())
+                    return
+            ftypes = [("Images & PDFs", "*.jpg *.jpeg *.png *.pdf *.webp"), ("All files", "*.*")]
+            fp = filedialog.askopenfilename(
+                parent=nb.winfo_toplevel(),
+                title=f"Upload Family Member #{member_idx} {kind}",
+                filetypes=ftypes,
+            )
+            if not fp:
+                return
+            pending_uploads[(member_idx, kind)] = fp
+            btn_labels[(member_idx, kind)].set(f"\u2713 {Path(fp).name[:10]}")
+
         for idx in range(7):
-            nm0 = mob0 = dob0 = rel0 = ""
+            nm0 = mob0 = dob0 = rel0 = aad0 = pan0 = ""
             if idx < len(existing_lines):
                 parts = [p.strip() for p in existing_lines[idx].split("|")]
                 if len(parts) < 2 and "-" in existing_lines[idx]:
@@ -6155,30 +6218,72 @@ class AttendanceApp(tk.Tk):
                     dob0 = fmt_dmy(parts[2]) or parts[2]
                 if len(parts) >= 4:
                     rel0 = parts[3]
+                if len(parts) >= 5:
+                    aad0 = parts[4]
+                if len(parts) >= 6:
+                    pan0 = parts[5]
             v_nm = tk.StringVar(value=nm0)
             v_mb = tk.StringVar(value=mob0)
             v_db = tk.StringVar(value=dob0)
             v_rl = tk.StringVar(value=rel0)
-            fam_rows.append((v_nm, v_mb, v_db, v_rl))
-            r_i = idx + 2
-            ttk.Label(t_fam, text=f"{idx + 1}.", style="Card.TLabel").grid(row=r_i, column=0, sticky="w", padx=4, pady=3)
-            ttk.Entry(t_fam, textvariable=v_nm).grid(row=r_i, column=1, sticky="ew", padx=4, pady=3)
-            ttk.Entry(t_fam, textvariable=v_mb, width=14).grid(row=r_i, column=2, sticky="ew", padx=4, pady=3)
-            self._make_date_entry(t_fam, v_db, width=13).grid(row=r_i, column=3, sticky="ew", padx=4, pady=3)
-            self._make_lookup_combo(t_fam, v_rl, "relation", allow_add=True, width=13).grid(row=r_i, column=4, sticky="ew", padx=4, pady=3)
+            v_aa = tk.StringVar(value=aad0)
+            v_pn = tk.StringVar(value=pan0)
+            fam_rows.append((v_nm, v_mb, v_db, v_rl, v_aa, v_pn))
+            r_i = idx + 1
+            m_no = idx + 1
+            ttk.Label(inner, text=f"{m_no}.", style="Card.TLabel").grid(row=r_i, column=0, sticky="w", padx=4, pady=3)
+            ttk.Entry(inner, textvariable=v_nm, width=18).grid(row=r_i, column=1, sticky="ew", padx=3, pady=3)
+            ttk.Entry(inner, textvariable=v_mb, width=13).grid(row=r_i, column=2, sticky="ew", padx=3, pady=3)
+            self._make_date_entry(inner, v_db, width=12).grid(row=r_i, column=3, sticky="ew", padx=3, pady=3)
+            self._make_lookup_combo(inner, v_rl, "relation", allow_add=True, width=11).grid(row=r_i, column=4, sticky="ew", padx=3, pady=3)
+            ttk.Entry(inner, textvariable=v_aa, width=15).grid(row=r_i, column=5, sticky="ew", padx=3, pady=3)
+            ttk.Entry(inner, textvariable=v_pn, width=13).grid(row=r_i, column=6, sticky="ew", padx=3, pady=3)
+            for c_off, kind in ((7, "Photo"), (8, "Aadhar"), (9, "PAN")):
+                ex_d = existing_docs.get((m_no, kind))
+                lbl_s = f"\u2713 {str(ex_d.get('file_name') or 'Saved')[:10]}" if ex_d else "Upload..."
+                bv = tk.StringVar(value=lbl_s)
+                btn_labels[(m_no, kind)] = bv
+                ttk.Button(
+                    inner, textvariable=bv, width=12, style="Secondary.TButton",
+                    command=lambda mi=m_no, dk=kind: _pick_doc(mi, dk),
+                ).grid(row=r_i, column=c_off, padx=3, pady=3)
 
         def _get_family_str() -> str:
             out_lines: list[str] = []
-            for v_nm, v_mb, v_db, v_rl in fam_rows:
+            for v_nm, v_mb, v_db, v_rl, v_aa, v_pn in fam_rows:
                 nm_s = v_nm.get().strip()
                 mb_s = v_mb.get().strip()
                 db_s = parse_dmy_to_iso(v_db.get().strip()) or v_db.get().strip()
                 rl_s = v_rl.get().strip()
-                if any((nm_s, mb_s, db_s, rl_s)):
-                    out_lines.append(" | ".join((nm_s, mb_s, db_s, rl_s)))
+                aa_s = v_aa.get().strip()
+                pn_s = v_pn.get().strip().upper()
+                if any((nm_s, mb_s, db_s, rl_s, aa_s, pn_s)):
+                    out_lines.append(" | ".join((nm_s, mb_s, db_s, rl_s, aa_s, pn_s)))
             return " ; ".join(out_lines)
 
-        return _get_family_str
+        def _save_family_docs(target_emp_id: str, uname: str = "") -> int:
+            saved_cnt = 0
+            eid_s = str(target_emp_id or "").strip()
+            if not eid_s or not pending_uploads:
+                return 0
+            today_iso = dt_mod.date.today().isoformat()
+            for (m_no, kind), fp in list(pending_uploads.items()):
+                mem_nm = fam_rows[m_no - 1][0].get().strip() or f"Member {m_no}"
+                try:
+                    save_hr_employee_document(
+                        emp_id=eid_s,
+                        doc_type="KYC / ID Proof" if kind in ("Aadhar", "PAN") else "Other",
+                        file_path=fp,
+                        doc_date=today_iso,
+                        remarks=f"Family #{m_no} ({mem_nm}) - {kind}",
+                        uploaded_by=uname,
+                    )
+                    saved_cnt += 1
+                except Exception as _se:
+                    log_app_error(f"save_family_doc({eid_s}, #{m_no} {kind})", _se)
+            return saved_cnt
+
+        return _get_family_str, _save_family_docs
 
     def _open_internship_alerts_dialog(self) -> None:
         """Show active interns nearing/past Internship End Date and send E-Mail alerts."""
@@ -8682,7 +8787,7 @@ class AttendanceApp(tk.Tk):
             ("validation_flags", "Validation Flags:", False), ("source_sheet", "HR Sheet:", False),
         ])
         self._wire_internship_autocalc(hr_vars)
-        get_family_str_edit = self._build_family_details_tab(nb, str(hr_rec.get("family_details") or ""))
+        get_family_str_edit, save_family_docs_edit = self._build_family_details_tab(nb, str(hr_rec.get("family_details") or ""), emp_id=nid)
 
         t5_docs = ttk.Frame(nb, style="Card.TFrame", padding=10)
         nb.add(t5_docs, text="5. Documents")
@@ -8787,6 +8892,7 @@ class AttendanceApp(tk.Tk):
             if em_val and not updated_hr.get("email_official"):
                 updated_hr["email_official"] = em_val
             upsert_hr_master_details([updated_hr], updated_by=uname)
+            save_family_docs_edit(nid, uname)
 
             save_config(self.policy)
             sync_master_to_db(self.policy)
