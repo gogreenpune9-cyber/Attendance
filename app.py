@@ -4844,13 +4844,16 @@ th{{background:#f8fafc;text-align:left}}
   <textarea id="metaOut" readonly style="width:100%;height:130px;font-family:monospace;font-size:11px;padding:8px;border:1px solid #94a3b8;border-radius:6px"></textarea>
   <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px">
     <button type="button" id="btnCopy" class="btn" style="margin-top:0;background:#0f766e">Copy JSON Metadata</button>
-    <a id="btnWa" target="_blank" class="btn" style="margin-top:0;background:#16a34a;text-decoration:none;display:inline-block">Share via WhatsApp</a>
-    <a id="btnDl" class="btn" style="margin-top:0;background:#475569;text-decoration:none;display:inline-block">Download .json</a>
+    <button type="button" id="btnWa" class="btn" style="margin-top:0;background:#16a34a">Share via WhatsApp</button>
+    <button type="button" id="btnDl" class="btn" style="margin-top:0;background:#475569">Download .json</button>
   </div>
   <div id="copyMsg" style="margin-top:6px;font-size:12px;color:#15803d;font-weight:600"></div>
 </div>'''}
 </div>
 {"" if not offline_mode else '''<script>
+var _lastJson = "";
+var _lastCompact = "";
+var _lastFname = "Candidate_Form.json";
 document.getElementById("onbForm").addEventListener("submit", function(e){
   e.preventDefault();
   var fd = new FormData(this);
@@ -4859,33 +4862,57 @@ document.getElementById("onbForm").addEventListener("submit", function(e){
     if(k === "chk_doc"){ obj.chk_doc.push(v); }
     else if(v !== "") { obj[k] = v; }
   });
-  var jsonStr = JSON.stringify(obj, null, 2);
+  _lastJson = JSON.stringify(obj, null, 2);
+  _lastCompact = JSON.stringify(obj);
   var nm = (obj.emp_name_aadhar || "candidate").replace(/[^A-Za-z0-9_-]+/g, "_");
-  document.getElementById("metaOut").value = jsonStr;
+  _lastFname = "Candidate_Form_" + nm + ".json";
+  document.getElementById("metaOut").value = _lastJson;
   document.getElementById("metaBox").style.display = "block";
-  document.getElementById("btnWa").href = "https://wa.me/?text=" + encodeURIComponent(jsonStr);
-  var dl = document.getElementById("btnDl");
-  dl.href = "data:application/json;charset=utf-8," + encodeURIComponent(jsonStr);
-  dl.download = "Candidate_Form_" + nm + ".json";
   document.getElementById("metaBox").scrollIntoView({behavior: "smooth"});
-  try {
-    var blob = new Blob([jsonStr], {type: "application/json"});
-    var a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = "Candidate_Form_" + nm + ".json";
-    a.click();
-  } catch(_err) {}
 });
 document.getElementById("btnCopy").addEventListener("click", function(){
   var ta = document.getElementById("metaOut");
   ta.select();
   ta.setSelectionRange(0, 999999);
-  var ok = false;
-  try { ok = document.execCommand("copy"); } catch(_e) {}
+  try { document.execCommand("copy"); } catch(_e) {}
   if(navigator.clipboard && navigator.clipboard.writeText){
     navigator.clipboard.writeText(ta.value).catch(function(){});
   }
   document.getElementById("copyMsg").textContent = "Copied! Paste and send to HR on WhatsApp or Email.";
+});
+document.getElementById("btnWa").addEventListener("click", function(){
+  if(!_lastCompact) return;
+  if(navigator.share){
+    navigator.share({title: _lastFname, text: _lastCompact}).catch(function(){
+      window.location.href = "whatsapp://send?text=" + encodeURIComponent(_lastCompact);
+    });
+  } else {
+    window.location.href = "whatsapp://send?text=" + encodeURIComponent(_lastCompact);
+  }
+});
+document.getElementById("btnDl").addEventListener("click", function(){
+  if(!_lastJson) return;
+  try {
+    if(navigator.canShare && typeof File !== "undefined"){
+      var f = new File([_lastJson], _lastFname, {type: "application/json"});
+      if(navigator.canShare({files: [f]})){
+        navigator.share({files: [f], title: _lastFname}).catch(function(){});
+        return;
+      }
+    }
+  } catch(_e) {}
+  try {
+    var blob = new Blob([_lastJson], {type: "application/json"});
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = _lastFname;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    document.getElementById("copyMsg").textContent = "Download triggered. If blocked by Android Web viewer, use 'Copy JSON Metadata' or open in Chrome.";
+  } catch(_e2) {
+    document.getElementById("copyMsg").textContent = "File download is blocked in this viewer. Tap 'Copy JSON Metadata' and paste to HR.";
+  }
 });
 </script>'''}
 </body></html>"""
