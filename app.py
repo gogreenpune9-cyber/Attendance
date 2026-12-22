@@ -184,6 +184,7 @@ from attendance_engine import (
     norm_id,
     parse_date_list,
     parse_dmy_to_iso,
+    parse_family_details_rows,
     parse_hm,
     parse_months_input,
     process_bulk_employee_file,
@@ -6862,7 +6863,7 @@ document.getElementById("onbForm").addEventListener("submit", function(e){
             except Exception:
                 pass
 
-        existing_lines = [x.strip() for x in re.split(r"[;\n]+", raw_family_str or "") if x.strip()]
+        parsed_fam_rows = parse_family_details_rows(raw_family_str or "", 7)
         fam_rows: list[tuple[tk.StringVar, tk.StringVar, tk.StringVar, tk.StringVar, tk.StringVar, tk.StringVar, tk.StringVar]] = []
         pending_uploads: dict[tuple[int, str], str] = {}
         btn_labels: dict[tuple[int, str], tk.StringVar] = {}
@@ -6899,10 +6900,8 @@ document.getElementById("onbForm").addEventListener("submit", function(e){
 
         for idx in range(7):
             nm0 = mob0 = dob0 = rel0 = occ0 = aad0 = pan0 = ""
-            if idx < len(existing_lines):
-                parts = [p.strip() for p in existing_lines[idx].split("|")]
-                if len(parts) < 2 and "-" in existing_lines[idx]:
-                    parts = [p.strip() for p in existing_lines[idx].split("-", 3)]
+            if idx < len(parsed_fam_rows):
+                parts = parsed_fam_rows[idx]
                 if len(parts) >= 1:
                     nm0 = parts[0]
                 if len(parts) >= 2:

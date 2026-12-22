@@ -7222,6 +7222,66 @@ def _parse_pipe_rows(raw: str, max_rows: int, n_cols: int) -> list[list[str]]:
     return out
 
 
+_FAM_REL_RE = re.compile(
+    r"\b(Grand\s*Mother|Grand\s*Father|Father|Mother|Husband|Wife|Spouse|Son|Daughter|Brother|Sister|Uncle|Aunt|Child)\b",
+    re.IGNORECASE,
+)
+
+
+def parse_family_details_rows(raw: str, max_rows: int = 7) -> list[list[str]]:
+    """Parse both structured 'Name|Mob|DOB|Rel|Aadhar|PAN|Occ ; ...' and legacy single-cell family strings."""
+    s = str(raw or "").strip()
+    if not s:
+        return []
+    if "|" in s:
+        return _parse_pipe_rows(s, max_rows, 7)
+
+    # Split legacy single-cell formats: newlines/semicolons, numbered '1. ... 2. ...' or '1) ...', commas, or ') Name'
+    chunks = [c.strip() for c in re.split(r"[;\n]+", s) if c.strip()]
+    expanded: list[str] = []
+    for ch in chunks:
+        sub = [x.strip() for x in re.split(r"(?:^|\s+)(?=\d{1,2}\s*[.)]\s*[A-Za-z])", ch) if x.strip()]
+        for x in sub:
+            if "," in x:
+                expanded.extend([p.strip() for p in x.split(",") if p.strip()])
+            elif len(re.findall(r"\([^)]+\)", x)) >= 2:
+                expanded.extend([p.strip() for p in re.split(r"(?<=\))\s+(?=[A-Za-z])", x) if p.strip()])
+            else:
+                expanded.append(x)
+
+    out: list[list[str]] = []
+    for item in expanded[:max_rows]:
+        t = re.sub(r"^\d{1,2}\s*[.)]\s*", "", item).strip().rstrip(".")
+        if not t:
+            continue
+        mob = ""
+        m_mob = re.search(r"\b(\d{10,12})\b", t)
+        if m_mob:
+            mob = m_mob.group(1)
+            t = (t[:m_mob.start()] + " " + t[m_mob.end():]).strip()
+
+        dob = ""
+        m_dob = re.search(r"\b(\d{4}-\d{2}-\d{2}|\d{1,2}[-/][A-Za-z0-9]{2,3}[-/]\d{2,4})\b", t)
+        if m_dob:
+            dob = m_dob.group(1)
+            t = (t[:m_dob.start()] + " " + t[m_dob.end():]).strip()
+
+        rel = ""
+        m_rel = _FAM_REL_RE.search(t)
+        if m_rel:
+            rel = m_rel.group(1).strip().title()
+            t = (t[:m_rel.start()] + " " + t[m_rel.end():]).strip()
+
+        # Remove empty parentheses, standalone age numbers (e.g. '- 49'), and trailing dashes
+        t = re.sub(r"\(\s*\)", " ", t)
+        t = re.sub(r"(?:^|[\s-])\d{1,2}(?:$|[\s-])", " ", t)
+        t = re.sub(r"[-–—]+", " ", t)
+        nm = re.sub(r"\s{2,}", " ", t).strip(" ,.-()")
+        if any((nm, mob, dob, rel)):
+            out.append([nm, mob, dob, rel, "", "", ""])
+    return out
+
+
 def generate_personal_data_form_pdf(rec: dict[str, object], out_path: str) -> str:
     """Generate the 4-page Employee Personal Data Form (iAm/HR/F-08/26022026) PDF in exact format."""
     def _g(k: str, default: str = "") -> str:
@@ -7489,7 +7549,7 @@ def generate_personal_data_form_pdf(rec: dict[str, object], out_path: str) -> st
         _draw_rect(p3, cx, fy, cw, 20, (0.95, 0.95, 0.95))
         _draw_txt(p3, cx + 4, fy + 6, h_t, size=7.2, bold=True)
         cx += cw
-    fam_rows = _parse_pipe_rows(_g("family_details"), 7, 7)
+    fam_rows = parse_family_details_rows(_g("family_details"), 7)
     for ri in range(7):
         fy -= 22.0
         fr = fam_rows[ri] if ri < len(fam_rows) else ["", "", "", "", "", "", ""]
