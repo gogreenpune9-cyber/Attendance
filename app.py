@@ -629,11 +629,11 @@ class AttendanceApp(tk.Tk):
             "co": tk.StringVar(value="0"),
         }
         kpi_specs = [
-            ("active", "Active Employees", "#4F46E5", 4),
-            ("left", "LEFT Employees", "#DC2626", 4),
-            ("efsr", "EFSR / Hybrid Staff", "#06B6D4", 0),
-            ("devs", "Pending Deviations", "#F59E0B", 6),
-            ("co", "Active Comp-OFFs", "#10B981", 7),
+            ("active", "Active Employees", "#4F46E5", 5),
+            ("left", "LEFT Employees", "#DC2626", 5),
+            ("efsr", "EFSR / Hybrid Staff", "#06B6D4", 1),
+            ("devs", "Pending Deviations", "#F59E0B", 7),
+            ("co", "Active Comp-OFFs", "#10B981", 8),
         ]
         for idx_k, (k_key, k_title, k_col, target_tab) in enumerate(kpi_specs):
             kpi_strip.columnconfigure(idx_k, weight=1)
@@ -670,6 +670,7 @@ class AttendanceApp(tk.Tk):
         self.nb.pack(fill="both", expand=True, padx=16, pady=(8, 6))
 
         self._company_cb_specs: list[tuple[ttk.Combobox, bool, bool, bool]] = []
+        self._build_dashboard_tab()
         self._build_generate_tab()
         self._build_update_tab()
         self._build_settings_tab()
@@ -684,6 +685,7 @@ class AttendanceApp(tk.Tk):
         self._build_salary_loan_tab()
 
         nav_meta = [
+            ("\U0001F4CA  0. Dashboard", "0. Dashboard", "Executive HR, Attendance, Reviews, Internships & Salary Loan Overview"),
             ("\u26A1  1. Generate", "1. Generate", "Create new monthly attendance register from Form J / EFSR"),
             ("\u21BB  2. Update Finalised", "2. Update Finalised", "Sync dates, Master Type & employee updates into existing Excel"),
             ("\u2699  3. Rules & Lists", "3. Rules & Lists", "Configure timings, grace limits, holidays, exclusions & colors"),
@@ -699,7 +701,7 @@ class AttendanceApp(tk.Tk):
         ]
         self._nav_buttons: list[tuple[tk.Button, str, str]] = []
         tab_ids = self.nb.tabs()
-        tab_perm_keys = ["generate", "update", "rules", "leave", "employees", "mail", "deviations", "comp_off", "final_att", "companies", "employees", "salary_loan"]
+        tab_perm_keys = ["", "generate", "update", "rules", "leave", "employees", "mail", "deviations", "comp_off", "final_att", "companies", "employees", "salary_loan"]
 
         def _select_tab(idx: int) -> None:
             if 0 <= idx < len(tab_ids):
@@ -1249,6 +1251,301 @@ class AttendanceApp(tk.Tk):
         if title:
             ttk.Label(outer, text=title, style="Card.TLabel", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(0, 10))
         return outer
+
+    def _build_dashboard_tab(self) -> None:
+        """Build 0. Dashboard — executive HR, Attendance, Reviews, Internships & Salary Loan command center."""
+        tab = ttk.Frame(self.nb, style="Card.TFrame")
+        self.nb.add(tab, text="0. Dashboard")
+        wrap = self._make_scrollable_card(tab, padding=14)
+
+        today = dt_mod.date.today()
+        self.dash_mo_var = tk.StringVar(value=str(today.month))
+        self.dash_yr_var = tk.StringVar(value=str(today.year))
+        self.dash_updated_var = tk.StringVar(value="Loading...")
+
+        # Top Control & Quick-Actions Bar
+        top = ttk.Frame(wrap, style="Card.TFrame")
+        top.pack(fill="x", pady=(0, 10))
+        ttk.Label(top, text="Period:", style="Card.TLabel", font=("Segoe UI", 9, "bold")).pack(side="left")
+        cb_m = ttk.Combobox(top, textvariable=self.dash_mo_var, values=[str(m) for m in range(1, 13)], state="readonly", width=4)
+        cb_m.pack(side="left", padx=(6, 4))
+        cb_m.bind("<<ComboboxSelected>>", lambda _e: self._refresh_dashboard())
+        cb_y = ttk.Combobox(top, textvariable=self.dash_yr_var, values=[str(y) for y in range(2024, today.year + 2)], state="readonly", width=6)
+        cb_y.pack(side="left", padx=(0, 8))
+        cb_y.bind("<<ComboboxSelected>>", lambda _e: self._refresh_dashboard())
+        ttk.Button(top, text="Refresh Dashboard", style="Primary.TButton", command=self._refresh_dashboard).pack(side="left", padx=(0, 10))
+        ttk.Label(top, textvariable=self.dash_updated_var, style="Muted.TLabel").pack(side="left")
+
+        # Quick Jump Pills
+        ttk.Button(top, text="Salary Loans", style="Secondary.TButton", command=lambda: self.nb.select(self.nb.tabs()[12])).pack(side="right", padx=(4, 0))
+        ttk.Button(top, text="Final Attendance", style="Secondary.TButton", command=lambda: self.nb.select(self.nb.tabs()[9])).pack(side="right", padx=(4, 0))
+        ttk.Button(top, text="Internship Alerts", style="Secondary.TButton", command=self._open_internship_alerts_dialog).pack(side="right", padx=(4, 0))
+        ttk.Button(top, text="Reviews Due", style="Secondary.TButton", command=self._open_hr_reviews_confirmations_dialog).pack(side="right", padx=(4, 0))
+        ttk.Button(top, text="+ Add Employee", style="Secondary.TButton", command=self._open_add_employee_dialog).pack(side="right", padx=(4, 0))
+
+        # Row 1: 6 Executive Metric Cards
+        cards_row = ttk.Frame(wrap, style="Card.TFrame")
+        cards_row.pack(fill="x", pady=(0, 10))
+        self._dash_cards: dict[str, tuple[tk.StringVar, tk.StringVar]] = {}
+        card_defs = [
+            ("active", "Active Staff", "#4F46E5", lambda: (self.nb.select(self.nb.tabs()[5]), self._set_mst_status_filter("ACTIVE"))),
+            ("left", "LEFT Staff", "#E11D48", lambda: (self.nb.select(self.nb.tabs()[5]), self._set_mst_status_filter("LEFT"))),
+            ("reviews", "Reviews & Conf. Due", "#D97706", self._open_hr_reviews_confirmations_dialog),
+            ("interns", "Internships Due (30d)", "#0D9488", self._open_internship_alerts_dialog),
+            ("loans", "Active Loans / Bal", "#7C3AED", lambda: self.nb.select(self.nb.tabs()[12])),
+            ("lock", "Payroll Month Status", "#059669", lambda: self.nb.select(self.nb.tabs()[9])),
+        ]
+        for idx_c, (ck, ctitle, ccol, c_cmd) in enumerate(card_defs):
+            cards_row.columnconfigure(idx_c, weight=1)
+            cf = tk.Frame(cards_row, bg="#FFFFFF", highlightthickness=1, highlightbackground="#E2E8F0", cursor="hand2")
+            cf.grid(row=0, column=idx_c, sticky="ew", padx=(0 if idx_c == 0 else 6, 0))
+            tk.Frame(cf, bg=ccol, height=4).pack(fill="x")
+            inn = tk.Frame(cf, bg="#FFFFFF", padx=10, pady=8)
+            inn.pack(fill="both", expand=True)
+            v_main = tk.StringVar(value="-")
+            v_sub = tk.StringVar(value="")
+            self._dash_cards[ck] = (v_main, v_sub)
+            l_ttl = tk.Label(inn, text=ctitle, bg="#FFFFFF", fg="#64748B", font=("Segoe UI", 8, "bold"), anchor="w", cursor="hand2")
+            l_ttl.pack(anchor="w")
+            l_val = tk.Label(inn, textvariable=v_main, bg="#FFFFFF", fg="#0F172A", font=("Segoe UI", 14, "bold"), anchor="w", cursor="hand2")
+            l_val.pack(anchor="w", pady=(2, 0))
+            l_sub = tk.Label(inn, textvariable=v_sub, bg="#FFFFFF", fg=ccol, font=("Segoe UI", 8), anchor="w", cursor="hand2")
+            l_sub.pack(anchor="w")
+            for w_c in (cf, inn, l_ttl, l_val, l_sub):
+                w_c.bind("<Button-1>", lambda _e, fn=c_cmd: fn())
+
+        # Row 2: Two Visual Canvas Charts
+        charts_row = ttk.Frame(wrap, style="Card.TFrame")
+        charts_row.pack(fill="x", pady=(0, 10))
+        charts_row.columnconfigure(0, weight=1)
+        charts_row.columnconfigure(1, weight=1)
+
+        lf_comp = ttk.LabelFrame(charts_row, text="Company-Wise Active Headcount & EFSR Mix", style="Card.TLabelframe", padding=8)
+        lf_comp.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        self.dash_comp_canvas = tk.Canvas(lf_comp, height=185, bg="#FFFFFF", highlightthickness=0)
+        self.dash_comp_canvas.pack(fill="both", expand=True)
+
+        lf_att = ttk.LabelFrame(charts_row, text="Monthly Attendance Health & Exceptions", style="Card.TLabelframe", padding=8)
+        lf_att.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        self.dash_att_canvas = tk.Canvas(lf_att, height=185, bg="#FFFFFF", highlightthickness=0)
+        self.dash_att_canvas.pack(fill="both", expand=True)
+
+        # Row 3: Two Live Actionable Queues
+        queues_row = ttk.Frame(wrap, style="Card.TFrame")
+        queues_row.pack(fill="both", expand=True)
+        queues_row.columnconfigure(0, weight=1)
+        queues_row.columnconfigure(1, weight=1)
+        queues_row.rowconfigure(0, weight=1)
+
+        lf_hr = ttk.LabelFrame(queues_row, text="Action Needed — Reviews, Confirmations & Internships Due (Double-Click to Open)", style="Card.TLabelframe", padding=6)
+        lf_hr.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        lf_hr.rowconfigure(0, weight=1)
+        lf_hr.columnconfigure(0, weight=1)
+        self.dash_hr_tree = ttk.Treeview(lf_hr, columns=("kind", "eid", "name", "comp", "due", "st"), show="headings", style="Modern.Treeview", height=8)
+        for c, h, w in (("kind", "Type", 98), ("eid", "Emp ID", 62), ("name", "Employee", 150), ("comp", "Comp", 58), ("due", "Due Date", 86), ("st", "Status", 95)):
+            self.dash_hr_tree.heading(c, text=h)
+            self.dash_hr_tree.column(c, width=w, anchor="center" if c in ("eid", "comp", "due") else "w")
+        self.dash_hr_tree.grid(row=0, column=0, sticky="nsew")
+        sb_hr = ttk.Scrollbar(lf_hr, orient="vertical", command=self.dash_hr_tree.yview)
+        self.dash_hr_tree.configure(yscrollcommand=sb_hr.set)
+        sb_hr.grid(row=0, column=1, sticky="ns")
+        def _on_hr_q_dbl(_e=None) -> None:
+            sel = self.dash_hr_tree.selection()
+            if not sel:
+                return
+            vals = self.dash_hr_tree.item(sel[0], "values")
+            if vals and "Intern" in str(vals[0]):
+                self._open_internship_alerts_dialog()
+            else:
+                self._open_hr_reviews_confirmations_dialog()
+        self.dash_hr_tree.bind("<Double-1>", _on_hr_q_dbl)
+
+        lf_act = ttk.LabelFrame(queues_row, text="Salary Loan Alerts & Recent Admin Activity", style="Card.TLabelframe", padding=6)
+        lf_act.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        lf_act.rowconfigure(0, weight=1)
+        lf_act.columnconfigure(0, weight=1)
+        self.dash_act_tree = ttk.Treeview(lf_act, columns=("cat", "target", "detail", "when"), show="headings", style="Modern.Treeview", height=8)
+        for c, h, w in (("cat", "Category", 105), ("target", "Target", 120), ("detail", "Details", 190), ("when", "Time / Info", 115)):
+            self.dash_act_tree.heading(c, text=h)
+            self.dash_act_tree.column(c, width=w, anchor="w")
+        self.dash_act_tree.grid(row=0, column=0, sticky="nsew")
+        sb_act = ttk.Scrollbar(lf_act, orient="vertical", command=self.dash_act_tree.yview)
+        self.dash_act_tree.configure(yscrollcommand=sb_act.set)
+        sb_act.grid(row=0, column=1, sticky="ns")
+
+        self.after(220, self._refresh_dashboard)
+
+    def _refresh_dashboard(self) -> None:
+        """Populate 0. Dashboard cards, canvas charts, and action queues from live DB."""
+        if not hasattr(self, "dash_comp_canvas"):
+            return
+        try:
+            mo = int(self.dash_mo_var.get())
+            yr = int(self.dash_yr_var.get())
+        except Exception:
+            today = dt_mod.date.today()
+            mo, yr = today.month, today.year
+
+        mst = merged_master(self.policy)
+        db_left = get_db_left_ids()
+        act_cnt = left_cnt = efsr_cnt = 0
+        comp_counts: dict[str, list[int]] = {}
+        for nid, rec in mst.items():
+            is_l = (nid in db_left) or is_left_id(nid, self.policy)
+            if is_l:
+                left_cnt += 1
+                continue
+            act_cnt += 1
+            cp = (rec[5] or "NONE").strip().upper() or "NONE"
+            tp = (rec[4] or "").strip().upper()
+            is_ef = "EFSR" in tp
+            if is_ef:
+                efsr_cnt += 1
+            pair = comp_counts.setdefault(cp, [0, 0])
+            pair[0] += 1
+            if is_ef:
+                pair[1] += 1
+
+        try:
+            rc = get_due_reviews_and_confirmations()
+            revs = rc.get("reviews", [])
+            confs = rc.get("confirmations", [])
+        except Exception:
+            revs, confs = [], []
+        try:
+            interns = get_due_internship_completions(within_days=30)
+        except Exception:
+            interns = []
+        try:
+            loans_act = list_salary_loans(status="Active")
+            loan_bal = sum(float(x.get("remaining_principal") or 0.0) for x in loans_act)
+            loan_al = get_salary_loan_alerts()
+        except Exception:
+            loans_act, loan_bal, loan_al = [], 0.0, {"missed": [], "lwp_leave": [], "closing_soon": []}
+
+        lk = is_month_locked(yr, mo)
+        att_rows = query_final_attendance_summary(yr, mo, company="ALL")
+        devs = list_deviations(yr, mo, completion_filter="Pending", company_filter="ALL")
+        co_sum = get_comp_off_summary()
+
+        self._dash_cards["active"][0].set(f"{act_cnt}")
+        self._dash_cards["active"][1].set(f"{efsr_cnt} EFSR / Hybrid")
+        self._dash_cards["left"][0].set(f"{left_cnt}")
+        self._dash_cards["left"][1].set(f"{len(mst)} total in Master")
+        self._dash_cards["reviews"][0].set(f"{len(revs) + len(confs)}")
+        self._dash_cards["reviews"][1].set(f"{len(revs)} Reviews | {len(confs)} Conf.")
+        self._dash_cards["interns"][0].set(f"{len(interns)}")
+        ov_int = sum(1 for x in interns if int(x.get("days_remaining") or 0) < 0)
+        self._dash_cards["interns"][1].set(f"{ov_int} Overdue" if ov_int else "Within 30 days")
+        self._dash_cards["loans"][0].set(f"{len(loans_act)}  ({loan_bal:,.0f})")
+        self._dash_cards["loans"][1].set(f"{len(loan_al['missed'])} Missed | {len(loan_al['closing_soon'])} Closing")
+        self._dash_cards["lock"][0].set("LOCKED" if lk else "UNLOCKED")
+        self._dash_cards["lock"][1].set(f"{len(att_rows)} emps | {len(devs)} pending dev")
+
+        c1 = self.dash_comp_canvas
+        c1.delete("all")
+        top_comps = sorted(comp_counts.items(), key=lambda x: x[1][0], reverse=True)[:6]
+        max_c = max((v[0] for _, v in top_comps), default=1)
+        palette = ["#4F46E5", "#0EA5E9", "#0D9488", "#8B5CF6", "#F59E0B", "#64748B"]
+        y_pos = 14
+        bar_max_w = 230
+        for idx_b, (cp, (tot_c, ef_c)) in enumerate(top_comps):
+            col_b = palette[idx_b % len(palette)]
+            w_b = max(6, int((tot_c / max_c) * bar_max_w)) if max_c else 6
+            c1.create_text(8, y_pos + 9, text=cp[:10], anchor="w", font=("Segoe UI", 9, "bold"), fill="#1E293B")
+            c1.create_rectangle(92, y_pos + 1, 92 + bar_max_w, y_pos + 17, fill="#F1F5F9", outline="")
+            c1.create_rectangle(92, y_pos + 1, 92 + w_b, y_pos + 17, fill=col_b, outline="")
+            pct = round((tot_c / max(1, act_cnt)) * 100)
+            c1.create_text(92 + bar_max_w + 10, y_pos + 9, text=f"{tot_c} ({pct}%)  [{ef_c} EFSR]", anchor="w", font=("Segoe UI", 8), fill="#475569")
+            y_pos += 27
+
+        c2 = self.dash_att_canvas
+        c2.delete("all")
+        tot_p = sum(int(r.get("P", 0)) + int(r.get("LM", 0)) + int(r.get("EG", 0)) + int(r.get("WFH", 0)) for r in att_rows)
+        tot_wo = sum(int(r.get("WO", 0)) + int(r.get("PH", 0)) for r in att_rows)
+        tot_l = sum(int(r.get("L", 0)) for r in att_rows)
+        tot_hd = sum(int(r.get("HD", 0)) for r in att_rows)
+        tot_a = sum(int(r.get("A", 0)) for r in att_rows)
+        tot_cin = sum(sum(1 for v in (r.get("days") or {}).values() if v == "CIN") for r in att_rows)
+        att_bars = [
+            ("Present (P/LM/EG)", tot_p, "#10B981"),
+            ("WO / Holiday", tot_wo, "#0EA5E9"),
+            ("Approved Leave", tot_l, "#6366F1"),
+            ("Half Days (HD)", tot_hd, "#F59E0B"),
+            ("Absent (A)", tot_a, "#EF4444"),
+            ("Open Check-In (CIN)", tot_cin, "#EC4899"),
+        ]
+        max_a = max((v for _, v, _ in att_bars), default=1) or 1
+        y_a = 10
+        for lbl_a, val_a, col_a in att_bars:
+            w_a = max(4, int((val_a / max_a) * 210)) if val_a > 0 else 2
+            c2.create_text(8, y_a + 8, text=lbl_a, anchor="w", font=("Segoe UI", 8, "bold"), fill="#1E293B")
+            c2.create_rectangle(130, y_a + 1, 130 + 210, y_a + 15, fill="#F1F5F9", outline="")
+            c2.create_rectangle(130, y_a + 1, 130 + w_a, y_a + 15, fill=col_a, outline="")
+            c2.create_text(348, y_a + 8, text=f"{val_a:,}", anchor="w", font=("Segoe UI", 8), fill="#475569")
+            y_a += 25
+        c2.create_text(
+            8, 168,
+            text=f"Active Comp-OFFs: {co_sum.get('pending_days', 0):g}d  |  Pending Deviations: {len(devs)}",
+            anchor="w", font=("Segoe UI", 8, "bold"), fill="#0F172A",
+        )
+
+        for iid in self.dash_hr_tree.get_children():
+            self.dash_hr_tree.delete(iid)
+        for it in interns[:15]:
+            self.dash_hr_tree.insert("", "end", values=(
+                f"Intern ({it.get('employee_category', '')})",
+                it.get("raw_emp_id") or it.get("emp_id", ""),
+                it.get("emp_name_aadhar", ""),
+                it.get("company", ""),
+                fmt_dmy(str(it.get("internship_end_date") or "")),
+                it.get("status_label", ""),
+            ))
+        for rv in revs[:20]:
+            self.dash_hr_tree.insert("", "end", values=(
+                rv.get("review_type", "Review"),
+                rv.get("raw_emp_id") or rv.get("emp_id", ""),
+                rv.get("emp_name", ""),
+                rv.get("company", ""),
+                fmt_dmy(str(rv.get("due_date") or "")),
+                rv.get("status_label", "Due"),
+            ))
+        for cf in confs[:15]:
+            self.dash_hr_tree.insert("", "end", values=(
+                "Confirmation",
+                cf.get("raw_emp_id") or cf.get("emp_id", ""),
+                cf.get("emp_name", ""),
+                cf.get("company", ""),
+                fmt_dmy(str(cf.get("confirmation_date") or "")),
+                cf.get("status_label", "Due"),
+            ))
+        self._apply_tree_grid_stripes(self.dash_hr_tree)
+
+        for iid in self.dash_act_tree.get_children():
+            self.dash_act_tree.delete(iid)
+        for m in loan_al.get("missed", [])[:5]:
+            self.dash_act_tree.insert("", "end", values=(
+                "Loan Missed",
+                f"#{m['id']} {m['employee_name']}",
+                f"{m['missed_count']} mo missed | Bal {m['remaining_principal']:,.0f}",
+                m.get("company", ""),
+            ))
+        for cs in loan_al.get("closing_soon", [])[:4]:
+            self.dash_act_tree.insert("", "end", values=(
+                "Loan Closing",
+                f"#{cs['id']} {cs['employee_name']}",
+                f"{cs['est_emis_left']} EMI left | Bal {cs['remaining_principal']:,.0f}",
+                cs.get("company", ""),
+            ))
+        for lg in list_admin_audit_logs(limit=12):
+            self.dash_act_tree.insert("", "end", values=(
+                f"{lg.get('action', '')}",
+                f"{lg.get('record_type', '')}: {lg.get('target_record', '')}",
+                str(lg.get("change_details") or "")[:45],
+                str(lg.get("timestamp") or "").replace("T", " ")[:16],
+            ))
+        self._apply_tree_grid_stripes(self.dash_act_tree)
+        self.dash_updated_var.set(f"Updated: {dt_mod.datetime.now().strftime('%d-%b-%Y %H:%M:%S')}")
 
     # ------------------------------------------------------------------
     # Tab 1: Generate Attendance
