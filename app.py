@@ -6130,7 +6130,7 @@ class AttendanceApp(tk.Tk):
         nb.add(t_fam, text="Family Details (Up to 7)")
         ttk.Label(
             t_fam,
-            text="Up to 7 family members (Name, Mobile, DOB, Relation, Aadhar No, PAN No + Photo / Aadhar / PAN Uploads):",
+            text="Up to 7 family members (Name, Mobile, DOB, Relation, Aadhar No, PAN No + Photo / Aadhar / PAN / Marriage Cert. Uploads):",
             style="Muted.TLabel",
         ).pack(anchor="w", pady=(0, 6))
 
@@ -6150,7 +6150,7 @@ class AttendanceApp(tk.Tk):
         cv.create_window((0, 0), window=inner, anchor="nw")
         inner.bind("<Configure>", lambda _e: cv.configure(scrollregion=cv.bbox("all")))
 
-        hdrs = ("Sr", "Member Name", "Mobile No", "DOB (DD-MMM-YYYY)", "Relation", "Aadhar No (12)", "PAN No (10)", "Photo", "Aadhar Doc", "PAN Doc")
+        hdrs = ("Sr", "Member Name", "Mobile No", "DOB (DD-MMM-YYYY)", "Relation", "Aadhar No (12)", "PAN No (10)", "Photo", "Aadhar Doc", "PAN Doc", "Marriage Cert.")
         for ci, hdr_t in enumerate(hdrs):
             ttk.Label(inner, text=hdr_t, style="Card.TLabel", font=("Segoe UI", 9, "bold")).grid(row=0, column=ci, sticky="w", padx=4, pady=3)
 
@@ -6163,7 +6163,7 @@ class AttendanceApp(tk.Tk):
                     m_idx = re.search(r"Family\s*#(\d+)", rmk, re.I)
                     if m_idx:
                         f_i = int(m_idx.group(1))
-                        for dk in ("Photo", "Aadhar", "PAN"):
+                        for dk in ("Photo", "Aadhar", "PAN", "Marriage Cert"):
                             if dk.lower() in rmk.lower():
                                 existing_docs.setdefault((f_i, dk), dr)
             except Exception:
@@ -6238,7 +6238,7 @@ class AttendanceApp(tk.Tk):
             self._make_lookup_combo(inner, v_rl, "relation", allow_add=True, width=11).grid(row=r_i, column=4, sticky="ew", padx=3, pady=3)
             ttk.Entry(inner, textvariable=v_aa, width=15).grid(row=r_i, column=5, sticky="ew", padx=3, pady=3)
             ttk.Entry(inner, textvariable=v_pn, width=13).grid(row=r_i, column=6, sticky="ew", padx=3, pady=3)
-            for c_off, kind in ((7, "Photo"), (8, "Aadhar"), (9, "PAN")):
+            for c_off, kind in ((7, "Photo"), (8, "Aadhar"), (9, "PAN"), (10, "Marriage Cert")):
                 ex_d = existing_docs.get((m_no, kind))
                 lbl_s = f"\u2713 {str(ex_d.get('file_name') or 'Saved')[:10]}" if ex_d else "Upload..."
                 bv = tk.StringVar(value=lbl_s)
@@ -6272,7 +6272,7 @@ class AttendanceApp(tk.Tk):
                 try:
                     save_hr_employee_document(
                         emp_id=eid_s,
-                        doc_type="KYC / ID Proof" if kind in ("Aadhar", "PAN") else "Other",
+                        doc_type="KYC / ID Proof" if kind in ("Aadhar", "PAN", "Marriage Cert") else "Other",
                         file_path=fp,
                         doc_date=today_iso,
                         remarks=f"Family #{m_no} ({mem_nm}) - {kind}",
