@@ -4836,24 +4836,56 @@ th{{background:#f8fafc;text-align:left}}
 <div class="chkgrid">
 {"".join(f'<label><input type="checkbox" name="chk_doc" value="{d}"> {d}</label>' for d in ("Latest updated CV","Address Proof","Photo identity proof","Birth date certificate","PAN Xerox","Graduation/ Diploma certificate","HSC","SSC","Certificate of any other courses done","Last salary slip from previous employer","Experience & Relieving letter from previous employer","2 color passport size photos"))}
 </div>
-<button type="submit" class="btn">{"Download Filled Form (.json)" if offline_mode else "Submit Personal Data Form"}</button>
+<button type="submit" class="btn">{"Save & Generate JSON Metadata" if offline_mode else "Submit Personal Data Form"}</button>
 </form>
+{"" if not offline_mode else '''<div id="metaBox" style="display:none;margin-top:18px;padding:14px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px">
+  <h3 style="margin:0 0 6px;color:#15803d;font-size:15px">Saved! Share this JSON Metadata with HR</h3>
+  <p style="margin:0 0 8px;font-size:12px;color:#475569">Tap <b>Copy JSON Metadata</b> (or <b>Share via WhatsApp</b> / <b>Download .json</b>) and send it to HR so it syncs into the database.</p>
+  <textarea id="metaOut" readonly style="width:100%;height:130px;font-family:monospace;font-size:11px;padding:8px;border:1px solid #94a3b8;border-radius:6px"></textarea>
+  <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px">
+    <button type="button" id="btnCopy" class="btn" style="margin-top:0;background:#0f766e">Copy JSON Metadata</button>
+    <a id="btnWa" target="_blank" class="btn" style="margin-top:0;background:#16a34a;text-decoration:none;display:inline-block">Share via WhatsApp</a>
+    <a id="btnDl" class="btn" style="margin-top:0;background:#475569;text-decoration:none;display:inline-block">Download .json</a>
+  </div>
+  <div id="copyMsg" style="margin-top:6px;font-size:12px;color:#15803d;font-weight:600"></div>
+</div>'''}
 </div>
 {"" if not offline_mode else '''<script>
 document.getElementById("onbForm").addEventListener("submit", function(e){
   e.preventDefault();
   var fd = new FormData(this);
-  var obj = {chk_doc: []};
+  var obj = {_format: "AttendanceGen_Candidate_v1", saved_at: new Date().toISOString(), chk_doc: []};
   fd.forEach(function(v, k){
     if(k === "chk_doc"){ obj.chk_doc.push(v); }
-    else { obj[k] = v; }
+    else if(v !== "") { obj[k] = v; }
   });
+  var jsonStr = JSON.stringify(obj, null, 2);
   var nm = (obj.emp_name_aadhar || "candidate").replace(/[^A-Za-z0-9_-]+/g, "_");
-  var blob = new Blob([JSON.stringify(obj, null, 2)], {type: "application/json"});
-  var a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = "Candidate_Form_" + nm + ".json";
-  a.click();
+  document.getElementById("metaOut").value = jsonStr;
+  document.getElementById("metaBox").style.display = "block";
+  document.getElementById("btnWa").href = "https://wa.me/?text=" + encodeURIComponent(jsonStr);
+  var dl = document.getElementById("btnDl");
+  dl.href = "data:application/json;charset=utf-8," + encodeURIComponent(jsonStr);
+  dl.download = "Candidate_Form_" + nm + ".json";
+  document.getElementById("metaBox").scrollIntoView({behavior: "smooth"});
+  try {
+    var blob = new Blob([jsonStr], {type: "application/json"});
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "Candidate_Form_" + nm + ".json";
+    a.click();
+  } catch(_err) {}
+});
+document.getElementById("btnCopy").addEventListener("click", function(){
+  var ta = document.getElementById("metaOut");
+  ta.select();
+  ta.setSelectionRange(0, 999999);
+  var ok = false;
+  try { ok = document.execCommand("copy"); } catch(_e) {}
+  if(navigator.clipboard && navigator.clipboard.writeText){
+    navigator.clipboard.writeText(ta.value).catch(function(){});
+  }
+  document.getElementById("copyMsg").textContent = "Copied! Paste and send to HR on WhatsApp or Email.";
 });
 </script>'''}
 </body></html>"""
@@ -5100,6 +5132,58 @@ document.getElementById("onbForm").addEventListener("submit", function(e){
             except Exception as exc:
                 messagebox.showerror("Export Error", str(exc), parent=dlg)
 
+        def _ingest_candidate_json_dict(data: dict[str, object]) -> None:
+            tok = str(data.get("token") or "").strip()
+            if not tok:
+                inv = create_candidate_onboarding_invite(candidate_name=str(data.get("emp_name_aadhar") or ""), created_by=uname)
+                tok = str(inv["token"])
+
+            def _fv(k: str) -> str:
+                return str(data.get(k) or "").strip()
+
+            def _pack(prefs: list[str], cnt: int) -> str:
+                rows = []
+                for i in range(1, cnt + 1):
+                    vals = [_fv(f"{p}{i}") for p in prefs]
+                    if any(vals):
+                        rows.append(" | ".join(vals))
+                return " ; ".join(rows)
+
+            ref_rows = []
+            for i, rt in enumerate(("HR Manager", "Reporting Manager", "Colleague 1", "Colleague 2"), 1):
+                vals = [_fv(f"ref_n_{i}"), _fv(f"ref_d_{i}"), _fv(f"ref_e_{i}"), _fv(f"ref_c_{i}")]
+                if any(vals):
+                    ref_rows.append(" | ".join([rt] + vals))
+            fam_rows = []
+            for i in range(1, 8):
+                vals = [_fv(f"fam_n_{i}"), _fv(f"fam_m_{i}"), _fv(f"fam_d_{i}"), _fv(f"fam_r_{i}"), _fv(f"fam_a_{i}"), _fv(f"fam_p_{i}").upper(), _fv(f"fam_o_{i}")]
+                if any(vals):
+                    fam_rows.append(" | ".join(vals))
+
+            payload: dict[str, object] = {
+                k: _fv(k) for k in (
+                    "emp_name_aadhar", "father_husband_name", "dob", "doj", "gender",
+                    "marital_status", "blood_group", "physical_disability",
+                    "mobile_personal", "email_personal", "emergency_contact_name",
+                    "emergency_contact_relation", "emergency_contact_number",
+                    "highest_qualification", "permanent_address", "present_address",
+                    "comm_address", "aadhar_address", "aadhar_no", "pan_no",
+                    "uan_no", "esic_no", "bank_name", "branch", "account_no", "ifsc_code",
+                )
+            }
+            payload["pan_no"] = str(payload.get("pan_no") or "").upper()
+            payload["ifsc_code"] = str(payload.get("ifsc_code") or "").upper()
+            payload["form_date"] = dt_mod.date.today().isoformat()
+            payload["education_details"] = _pack(["edu_c_", "edu_i_", "edu_p_", "edu_y_", "edu_g_"], 5)
+            payload["previous_employment"] = _pack(["prev_c_", "prev_d_", "prev_y_", "prev_s_"], 5)
+            payload["training_details"] = _pack(["trn_t_", "trn_d_", "trn_c_"], 5)
+            payload["reference_details"] = " ; ".join(ref_rows)
+            payload["family_details"] = " ; ".join(fam_rows)
+            payload["submitted_docs_checklist"] = " ; ".join(data.get("chk_doc") or [])
+            submit_candidate_onboarding(tok, payload)
+            _refresh()
+            messagebox.showinfo("Imported & Synced", "Candidate form saved as 'Pending Review'. Click 'Review & Save to Employee Master...' to approve.", parent=dlg)
+
         def _import_offline_json() -> None:
             jp = filedialog.askopenfilename(
                 parent=dlg,
@@ -5109,59 +5193,35 @@ document.getElementById("onbForm").addEventListener("submit", function(e){
             if not jp:
                 return
             try:
-                data = json.loads(Path(jp).read_text(encoding="utf-8"))
-                tok = str(data.get("token") or "").strip()
-                if not tok:
-                    inv = create_candidate_onboarding_invite(candidate_name=str(data.get("emp_name_aadhar") or ""), created_by=uname)
-                    tok = str(inv["token"])
-
-                def _fv(k: str) -> str:
-                    return str(data.get(k) or "").strip()
-
-                def _pack(prefs: list[str], cnt: int) -> str:
-                    rows = []
-                    for i in range(1, cnt + 1):
-                        vals = [_fv(f"{p}{i}") for p in prefs]
-                        if any(vals):
-                            rows.append(" | ".join(vals))
-                    return " ; ".join(rows)
-
-                ref_rows = []
-                for i, rt in enumerate(("HR Manager", "Reporting Manager", "Colleague 1", "Colleague 2"), 1):
-                    vals = [_fv(f"ref_n_{i}"), _fv(f"ref_d_{i}"), _fv(f"ref_e_{i}"), _fv(f"ref_c_{i}")]
-                    if any(vals):
-                        ref_rows.append(" | ".join([rt] + vals))
-                fam_rows = []
-                for i in range(1, 8):
-                    vals = [_fv(f"fam_n_{i}"), _fv(f"fam_m_{i}"), _fv(f"fam_d_{i}"), _fv(f"fam_r_{i}"), _fv(f"fam_a_{i}"), _fv(f"fam_p_{i}").upper(), _fv(f"fam_o_{i}")]
-                    if any(vals):
-                        fam_rows.append(" | ".join(vals))
-
-                payload: dict[str, object] = {
-                    k: _fv(k) for k in (
-                        "emp_name_aadhar", "father_husband_name", "dob", "doj", "gender",
-                        "marital_status", "blood_group", "physical_disability",
-                        "mobile_personal", "email_personal", "emergency_contact_name",
-                        "emergency_contact_relation", "emergency_contact_number",
-                        "highest_qualification", "permanent_address", "present_address",
-                        "comm_address", "aadhar_address", "aadhar_no", "pan_no",
-                        "uan_no", "esic_no", "bank_name", "branch", "account_no", "ifsc_code",
-                    )
-                }
-                payload["pan_no"] = str(payload.get("pan_no") or "").upper()
-                payload["ifsc_code"] = str(payload.get("ifsc_code") or "").upper()
-                payload["form_date"] = dt_mod.date.today().isoformat()
-                payload["education_details"] = _pack(["edu_c_", "edu_i_", "edu_p_", "edu_y_", "edu_g_"], 5)
-                payload["previous_employment"] = _pack(["prev_c_", "prev_d_", "prev_y_", "prev_s_"], 5)
-                payload["training_details"] = _pack(["trn_t_", "trn_d_", "trn_c_"], 5)
-                payload["reference_details"] = " ; ".join(ref_rows)
-                payload["family_details"] = " ; ".join(fam_rows)
-                payload["submitted_docs_checklist"] = " ; ".join(data.get("chk_doc") or [])
-                submit_candidate_onboarding(tok, payload)
-                _refresh()
-                messagebox.showinfo("Imported", "Candidate form imported as 'Pending Review'. Click 'Review & Save to Employee Master...' to approve.", parent=dlg)
+                _ingest_candidate_json_dict(json.loads(Path(jp).read_text(encoding="utf-8")))
             except Exception as exc:
                 messagebox.showerror("Import Error", str(exc), parent=dlg)
+
+        def _paste_offline_json() -> None:
+            pdlg = tk.Toplevel(dlg)
+            pdlg.title("Paste Candidate JSON Metadata")
+            self._setup_modal_dialog(pdlg, width=600, height=400)
+            pf_frm = ttk.Frame(pdlg, style="Card.TFrame", padding=12)
+            pf_frm.pack(fill="both", expand=True)
+            ttk.Label(pf_frm, text="Paste the JSON metadata sent by the candidate:", style="Card.TLabel").pack(anchor="w", pady=(0, 6))
+            txt = scrolledtext.ScrolledText(pf_frm, height=16, font=("Consolas", 9))
+            txt.pack(fill="both", expand=True)
+
+            def _do_paste_import() -> None:
+                raw_s = txt.get("1.0", "end").strip()
+                if not raw_s:
+                    return
+                try:
+                    data = json.loads(raw_s)
+                    pdlg.destroy()
+                    _ingest_candidate_json_dict(data)
+                except Exception as exc:
+                    messagebox.showerror("Invalid JSON", str(exc), parent=pdlg)
+
+            pbf = ttk.Frame(pf_frm, style="Card.TFrame")
+            pbf.pack(fill="x", pady=(8, 0))
+            ttk.Button(pbf, text="Import & Save to Queue", style="Primary.TButton", command=_do_paste_import).pack(side="right")
+            ttk.Button(pbf, text="Cancel", style="Secondary.TButton", command=pdlg.destroy).pack(side="right", padx=(0, 6))
 
         def _review_selected() -> None:
             sel = tr.selection()
@@ -5227,7 +5287,8 @@ document.getElementById("onbForm").addEventListener("submit", function(e){
         bf = ttk.Frame(frm, style="Card.TFrame")
         bf.pack(fill="x", pady=(8, 0))
         ttk.Button(bf, text="Review & Save to Employee Master...", style="Primary.TButton", command=_review_selected).pack(side="left", padx=(0, 6))
-        ttk.Button(bf, text="Import Candidate File (.json)...", style="Secondary.TButton", command=_import_offline_json).pack(side="left", padx=(0, 6))
+        ttk.Button(bf, text="Import File (.json)...", style="Secondary.TButton", command=_import_offline_json).pack(side="left", padx=(0, 6))
+        ttk.Button(bf, text="Paste JSON Metadata...", style="Secondary.TButton", command=_paste_offline_json).pack(side="left", padx=(0, 6))
         ttk.Button(bf, text="Generate PDF...", style="Secondary.TButton", command=_pdf_selected).pack(side="left", padx=(0, 6))
         ttk.Button(bf, text="Refresh", style="Secondary.TButton", command=_refresh).pack(side="left", padx=(0, 6))
         ttk.Button(bf, text="Delete", style="Danger.TButton", command=_del_selected).pack(side="left")
