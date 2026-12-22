@@ -1758,10 +1758,15 @@ def update_finalised_attendance(
 
         # Auto-detect & add mapped employees (including newly created companies) if missing from wb_fin
         _sheet_by_comp: dict[str, tuple[object, dict[int, int], int]] = {}
-        for _ws_f, _hdr_f, _cs_f in sheets_fin:
-            _fd_f = _find_day_header(_ws_f, mo, yr)
-            if _fd_f:
-                _sheet_by_comp[_ws_f.title.strip().upper()] = (_ws_f, _fd_f[1], _cs_f)
+        for _ws_f, _hdr_f, _fd_f in fin_sheets:
+            _cs_f = 0
+            for _cc in range(8, _ws_f.max_column + 1):
+                if _cell_text(_ws_f, _hdr_f, _cc).strip() == "P":
+                    _cs_f = _cc
+                    break
+            if _cs_f <= 0:
+                _cs_f = (max(_fd_f.values()) + 1) if _fd_f else (10 + days_in_mo)
+            _sheet_by_comp[_ws_f.title.strip().upper()] = (_ws_f, _fd_f, _cs_f)
 
         def _ensure_mapped_row_in_fin(emp_code_s: str) -> bool:
             _nid = norm_id(emp_code_s)
@@ -1785,7 +1790,7 @@ def update_finalised_attendance(
                 _cs_n = 10 + days_in_mo
                 if _fd_n:
                     _sheet_by_comp[_ctag] = (_new_ws, _fd_n[1], _cs_n)
-                    sheets_fin.append((_new_ws, 4, _cs_n))
+                    fin_sheets.append((_new_ws, 4, _fd_n[1]))
                     type_col_map[id(_new_ws)] = 7
                 log(f"Auto-created sheet '{_ctag}' in finalised workbook for mapped employee(s).")
             if _ctag not in _sheet_by_comp:
