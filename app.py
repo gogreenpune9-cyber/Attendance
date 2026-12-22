@@ -32,11 +32,13 @@ from attendance_db import (
     authenticate_app_user,
     calc_loan_emi,
     create_app_user,
+    create_candidate_onboarding_invite,
     create_company,
     create_salary_loan,
     db_path,
     default_permissions_for_role,
     delete_app_user,
+    delete_candidate_onboarding_submission,
     delete_company,
     delete_comp_offs,
     delete_deviations,
@@ -52,6 +54,7 @@ from attendance_db import (
     calc_internship_end_date,
     delete_salary_loan_emi_override,
     get_active_loans_for_employee,
+    get_candidate_onboarding_by_token,
     get_comp_off_summary,
     get_company_codes,
     get_db_dir_setting,
@@ -80,6 +83,9 @@ from attendance_db import (
     is_month_locked,
     list_admin_audit_logs,
     list_app_users,
+    list_candidate_onboarding_submissions,
+    mark_candidate_onboarding_status,
+    submit_candidate_onboarding,
     list_companies,
     list_comp_offs,
     list_deviations,
@@ -158,6 +164,8 @@ from attendance_engine import (
     generate_attendance,
     generate_hr_review_form_pdf,
     generate_payroll_summary,
+    generate_personal_data_form_pdf,
+    generate_personal_data_forms_from_excel,
     get_employee_email,
     get_status_colors,
     hm,
@@ -3569,6 +3577,12 @@ class AttendanceApp(tk.Tk):
         ttk.Button(
             bulk_frm, text="Import HR Master (.xlsx)", style="Secondary.TButton", command=self._import_hr_master_excel,
         ).pack(side="right", padx=(0, 6))
+        ttk.Button(
+            bulk_frm, text="Personal Data Form (.pdf)...", style="Secondary.TButton", command=self._open_personal_data_form_dialog,
+        ).pack(side="left", padx=(8, 0))
+        ttk.Button(
+            bulk_frm, text="Candidate Onboarding Link...", style="Secondary.TButton", command=self._open_candidate_onboarding_dialog,
+        ).pack(side="left", padx=(6, 0))
 
         bot = ttk.Frame(wrap, style="Card.TFrame")
         bot.pack(side="bottom", fill="x", pady=(8, 0))
@@ -3668,25 +3682,30 @@ class AttendanceApp(tk.Tk):
 
         self._refresh_master_tree()
 
-    def _open_add_employee_dialog(self) -> None:
+    def _open_add_employee_dialog(
+        self,
+        prefill: dict[str, object] | None = None,
+        on_saved_cb: object | None = None,
+    ) -> None:
+        pf = prefill or {}
         dlg = tk.Toplevel(self)
-        dlg.title("Add New Employee")
+        dlg.title("Review & Add Employee" if prefill else "Add New Employee")
         dlg.configure(bg=BG_CARD)
-        self._setup_modal_dialog(dlg, width=720, height=600, allow_minmax=True)
+        self._setup_modal_dialog(dlg, width=760, height=620, allow_minmax=True)
         uname = str((self.current_user or {}).get("username", "") or "")
 
-        v_id = tk.StringVar()
-        v_mis = tk.StringVar()
-        v_dept = tk.StringVar()
-        v_essl = tk.StringVar()
-        v_region = tk.StringVar()
-        v_scheme = tk.StringVar()
-        v_base_loc = tk.StringVar()
-        v_email = tk.StringVar()
-        v_comp = tk.StringVar(value=(get_company_codes() or ["KIAM"])[0])
-        v_type = tk.StringVar(value="ESSL")
-        v_stipend = tk.StringVar()
-        v_co_app = tk.BooleanVar(value=False)
+        v_id = tk.StringVar(value=str(pf.get("raw_emp_id") or pf.get("emp_id") or ""))
+        v_mis = tk.StringVar(value=str(pf.get("emp_name_aadhar") or pf.get("mis_name") or ""))
+        v_dept = tk.StringVar(value=str(pf.get("department") or ""))
+        v_essl = tk.StringVar(value=str(pf.get("essl_name") or pf.get("emp_name_aadhar") or ""))
+        v_region = tk.StringVar(value=str(pf.get("region") or ""))
+        v_scheme = tk.StringVar(value=str(pf.get("scheme_other_status") or ""))
+        v_base_loc = tk.StringVar(value=str(pf.get("base_location") or pf.get("location") or ""))
+        v_email = tk.StringVar(value=str(pf.get("email_official") or pf.get("email_personal") or pf.get("email") or ""))
+        v_comp = tk.StringVar(value=str(pf.get("company") or (get_company_codes() or ["KIAM"])[0]))
+        v_type = tk.StringVar(value=str(pf.get("emp_type") or "ESSL"))
+        v_stipend = tk.StringVar(value=str(pf.get("stipend_amount") or ""))
+        v_co_app = tk.BooleanVar(value=str(pf.get("co_applicable") or "").lower() in ("yes", "true", "1"))
         sheet_path = self.mst_sheet_var.get().strip()
         v_add_sheet = tk.BooleanVar(value=bool(sheet_path))
 
@@ -3748,7 +3767,7 @@ class AttendanceApp(tk.Tk):
         chk.grid(row=12, column=0, columnspan=2, sticky="w", pady=(6, 4))
 
         hr_vars: dict[str, tk.StringVar] = {}
-        _DATE_FLDS = {"doj", "dob", "review_3m_date", "review_6m_date", "confirmation_date", "internship_end_date"}
+        _DATE_FLDS = {"doj", "dob", "form_date", "review_3m_date", "review_6m_date", "confirmation_date", "internship_end_date"}
         _STATIC_DD = {
             "gender": ["Male", "Female", "Other"],
             "marital_status": ["Single", "Married", "Widowed", "Divorced"],
@@ -3773,7 +3792,10 @@ class AttendanceApp(tk.Tk):
             parent_tab.columnconfigure(3, weight=1)
             for idx_f, (fld_k, lbl_txt) in enumerate(spec):
                 r_i, c_i = divmod(idx_f, 2)
-                sv = tk.StringVar()
+                raw_pf = str(pf.get(fld_k) or "")
+                if fld_k in _DATE_FLDS and raw_pf:
+                    raw_pf = fmt_dmy(raw_pf) or raw_pf
+                sv = tk.StringVar(value=raw_pf)
                 hr_vars[fld_k] = sv
                 ttk.Label(parent_tab, text=lbl_txt, style="Card.TLabel").grid(row=r_i, column=c_i * 2, sticky="w", pady=3, padx=(4, 4))
                 if fld_k in _DATE_FLDS:
@@ -3798,9 +3820,10 @@ class AttendanceApp(tk.Tk):
             ("mobile_personal", "Mobile (Personal):"), ("mobile_official", "Mobile (Official):"),
             ("email_personal", "E-mail (Personal):"), ("email_official", "E-mail (Official):"),
             ("emergency_contact_name", "Emergency Name:"), ("emergency_contact_relation", "Emergency Relation:"),
-            ("emergency_contact_number", "Emergency No.:"),
+            ("emergency_contact_number", "Emergency No.:"), ("physical_disability", "Physical Disability:"),
+            ("form_date", "Form Date (DD-MMM-YYYY):"),
         ])
-        r2_extra = 10
+        r2_extra = 11
         ttk.Label(t2, text="Base Location:", style="Card.TLabel").grid(row=r2_extra, column=0, sticky="w", pady=3, padx=(4, 4))
         self._make_lookup_combo(t2, v_base_loc, "base_location", allow_add=True).grid(row=r2_extra, column=1, sticky="ew", pady=3, padx=(0, 8))
         ttk.Label(t2, text="Region:", style="Card.TLabel").grid(row=r2_extra, column=2, sticky="w", pady=3, padx=(4, 4))
@@ -3817,6 +3840,7 @@ class AttendanceApp(tk.Tk):
             ("ifsc_code", "IFSC Code:"), ("new_bank_ac", "New Bank A/C (Mar 26):"),
             ("new_ifsc", "New IFSC (Mar 26):"), ("permanent_address", "Permanent Address:"),
             ("present_address", "Present Address:"), ("comm_address", "Comm. Address:"),
+            ("aadhar_address", "Address as per Aadhar:"),
         ])
 
         t4 = ttk.Frame(nb, style="Card.TFrame", padding=12)
@@ -3833,7 +3857,8 @@ class AttendanceApp(tk.Tk):
         self._wire_intern_type_and_stipend(
             v_type, cb_type_add, lbl_stipend_add, ent_stipend_add, v_stipend, v_scheme, hr_vars,
         )
-        get_family_str_add, save_family_docs_add = self._build_family_details_tab(nb, "", emp_id="")
+        get_family_str_add, save_family_docs_add = self._build_family_details_tab(nb, str(pf.get("family_details") or ""), emp_id="")
+        get_form_details_add = self._build_form_details_tab(nb, pf)
 
         def on_save() -> None:
             eid = v_id.get().strip()
@@ -3877,6 +3902,7 @@ class AttendanceApp(tk.Tk):
                         val_s = parse_dmy_to_iso(val_s)
                     hr_rec[fk] = val_s
                 hr_rec["family_details"] = get_family_str_add()
+                hr_rec.update(get_form_details_add())
                 hr_rec["stipend_amount"] = v_stipend.get().strip() if v_type.get().strip() == "Paid" else ""
                 if not hr_rec.get("internship_end_date") and hr_rec.get("doj") and hr_rec.get("employee_category"):
                     hr_rec["internship_end_date"] = calc_internship_end_date(str(hr_rec["doj"]), str(hr_rec["employee_category"]))
@@ -3897,6 +3923,11 @@ class AttendanceApp(tk.Tk):
                         pass
                 upsert_hr_master_details([hr_rec], updated_by=uname)
                 save_family_docs_add(nid, uname)
+                if callable(on_saved_cb):
+                    try:
+                        on_saved_cb(nid)
+                    except Exception:
+                        pass
 
                 save_config(self.policy)
                 sync_master_to_db(self.policy)
@@ -4598,6 +4629,471 @@ class AttendanceApp(tk.Tk):
                 self._set_busy(False, "Ready")
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _open_personal_data_form_dialog(self) -> None:
+        """Generate 4-page Employee Personal Data Form (iAm/HR/F-08/26022026) from DB selection or Excel."""
+        dlg = tk.Toplevel(self)
+        dlg.title("Generate Employee Personal Data Form (PDF)")
+        self._setup_modal_dialog(dlg, width=540, height=250)
+        frm = ttk.Frame(dlg, style="Card.TFrame", padding=16)
+        frm.pack(fill="both", expand=True)
+
+        ttk.Label(
+            frm,
+            text="Generate 4-page Employee Personal Data Form (iAm/HR/F-08/26022026)",
+            style="Card.TLabel", font=("Segoe UI", 10, "bold"),
+        ).pack(anchor="w", pady=(0, 8))
+        ttk.Label(
+            frm,
+            text="Choose whether to generate from the selected/checked employee(s) in Employee Master,\n"
+                 "or directly from all rows in an Excel file (Bulk Template or HR Master workbook).",
+            style="Muted.TLabel",
+        ).pack(anchor="w", pady=(0, 14))
+
+        def _from_selected() -> None:
+            ids = list(self.mst_checked_ids)
+            if not ids:
+                sel = self.mst_tree.selection()
+                if sel:
+                    ids = [norm_id(self.mst_tree.item(sel[0], "values")[1])]
+            if not ids:
+                messagebox.showwarning("No Selection", "Select or check at least one employee in Tab 5 first.", parent=dlg)
+                return
+            master_map = merged_master(self.policy)
+            if len(ids) == 1:
+                nid = ids[0]
+                rec = dict(get_hr_master_detail(nid) or {})
+                m = master_map.get(nid)
+                if m:
+                    rec.setdefault("emp_name_aadhar", m[0] or m[2])
+                    rec.setdefault("department", m[1])
+                    rec.setdefault("raw_emp_id", m[3] or nid)
+                    rec.setdefault("company", m[5])
+                    rec.setdefault("region", m[6])
+                    rec.setdefault("base_location", m[7])
+                safe_nm = re.sub(r"[^A-Za-z0-9_-]+", "_", str(rec.get("emp_name_aadhar") or nid)).strip("_")
+                out_p = filedialog.asksaveasfilename(
+                    parent=dlg,
+                    title="Save Personal Data Form PDF",
+                    initialfile=f"Personal_Data_Form_{rec.get('raw_emp_id') or nid}_{safe_nm}.pdf",
+                    defaultextension=".pdf",
+                    filetypes=[("PDF Document", "*.pdf")],
+                )
+                if not out_p:
+                    return
+                try:
+                    generate_personal_data_form_pdf(rec, out_p)
+                    dlg.destroy()
+                    if messagebox.askyesno("PDF Generated", f"Saved to:\n{out_p}\n\nOpen now?"):
+                        self._open_path(out_p, folder_only=False)
+                except Exception as exc:
+                    messagebox.showerror("Error", str(exc), parent=dlg)
+            else:
+                out_dir = filedialog.askdirectory(parent=dlg, title="Select Output Folder for PDFs")
+                if not out_dir:
+                    return
+                cnt = 0
+                try:
+                    for nid in ids:
+                        rec = dict(get_hr_master_detail(nid) or {})
+                        m = master_map.get(nid)
+                        if m:
+                            rec.setdefault("emp_name_aadhar", m[0] or m[2])
+                            rec.setdefault("department", m[1])
+                            rec.setdefault("raw_emp_id", m[3] or nid)
+                            rec.setdefault("company", m[5])
+                            rec.setdefault("region", m[6])
+                            rec.setdefault("base_location", m[7])
+                        raw_e = str(rec.get("raw_emp_id") or nid)
+                        safe_nm = re.sub(r"[^A-Za-z0-9_-]+", "_", f"{raw_e}_{rec.get('emp_name_aadhar') or ''}").strip("_")
+                        generate_personal_data_form_pdf(rec, str(Path(out_dir) / f"Personal_Data_Form_{safe_nm}.pdf"))
+                        cnt += 1
+                    dlg.destroy()
+                    if messagebox.askyesno("PDFs Generated", f"Generated {cnt} Personal Data Form PDF(s) in:\n{out_dir}\n\nOpen folder?"):
+                        self._open_path(out_dir, folder_only=True)
+                except Exception as exc:
+                    messagebox.showerror("Error", str(exc), parent=dlg)
+
+        def _from_excel() -> None:
+            xlsx = filedialog.askopenfilename(
+                parent=dlg,
+                title="Select Excel File (Bulk Template or HR Master)",
+                filetypes=[("Excel files", "*.xlsx *.xlsm"), ("All files", "*.*")],
+            )
+            if not xlsx:
+                return
+            out_dir = filedialog.askdirectory(parent=dlg, title="Select Output Folder for Generated PDFs")
+            if not out_dir:
+                return
+            try:
+                res = generate_personal_data_forms_from_excel(xlsx, out_dir)
+                dlg.destroy()
+                if messagebox.askyesno(
+                    "PDFs Generated",
+                    f"Generated {res['count']} Personal Data Form PDF(s) from Excel in:\n{out_dir}\n\nOpen folder?",
+                ):
+                    self._open_path(out_dir, folder_only=True)
+            except Exception as exc:
+                messagebox.showerror("Error", str(exc), parent=dlg)
+
+        bf = ttk.Frame(frm, style="Card.TFrame")
+        bf.pack(fill="x", pady=(8, 0))
+        ttk.Button(bf, text="From Selected Employee(s)", style="Primary.TButton", command=_from_selected).pack(side="left", padx=(0, 8))
+        ttk.Button(bf, text="From Excel File (.xlsx)...", style="Secondary.TButton", command=_from_excel).pack(side="left")
+        ttk.Button(bf, text="Close", style="Secondary.TButton", command=dlg.destroy).pack(side="right")
+
+    @staticmethod
+    def _build_candidate_html_form(token: str, post_url: str = "", offline_mode: bool = False) -> str:
+        """Build responsive HTML5 Employee Personal Data Form matching Add New Employee + PDF fields."""
+        import html as _html
+        tok_e = _html.escape(token or "")
+        act_attr = _html.escape(post_url or f"/onboard?token={tok_e}")
+        return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Employee Personal Data Form — Candidate Onboarding</title>
+<style>
+body{{font-family:Segoe UI,Arial,sans-serif;background:#f1f5f9;margin:0;padding:18px;color:#0f172a}}
+.card{{max-width:960px;margin:0 auto;background:#fff;border-radius:10px;padding:24px;box-shadow:0 4px 18px rgba(0,0,0,.08)}}
+h1{{margin:0 0 4px;font-size:22px;color:#1e3a8a}}
+h2{{margin:22px 0 10px;font-size:15px;color:#1e3a8a;border-bottom:2px solid #e2e8f0;padding-bottom:4px}}
+.sub{{color:#64748b;font-size:13px;margin-bottom:14px}}
+.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px}}
+label{{display:block;font-size:12px;font-weight:600;margin-bottom:3px;color:#334155}}
+input,select,textarea{{width:100%;box-sizing:border-box;padding:7px 9px;border:1px solid #cbd5e1;border-radius:6px;font-size:13px}}
+textarea{{min-height:54px;resize:vertical}}
+table{{width:100%;border-collapse:collapse;margin-top:6px;font-size:12px}}
+th,td{{border:1px solid #cbd5e1;padding:4px}}
+th{{background:#f8fafc;text-align:left}}
+.chkgrid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:6px;font-size:13px}}
+.chkgrid label{{display:flex;align-items:center;gap:6px;font-weight:400}}
+.chkgrid input{{width:auto}}
+.btn{{background:#1d4ed8;color:#fff;border:none;padding:11px 24px;border-radius:7px;font-size:15px;font-weight:600;cursor:pointer;margin-top:18px}}
+.btn:hover{{background:#1e40af}}
+</style>
+</head>
+<body>
+<div class="card">
+<h1>Employee Personal Data Form</h1>
+<div class="sub">Please fill all details accurately. Your submission will be reviewed by HR before saving to Employee Master.</div>
+<form id="onbForm" method="POST" action="{act_attr}">
+<input type="hidden" name="token" value="{tok_e}">
+<h2>1. Personal & Contact Information</h2>
+<div class="grid">
+  <div><label>Full Name (As per Aadhar) *</label><input name="emp_name_aadhar" required></div>
+  <div><label>Father's / Husband Name (For Nomination)</label><input name="father_husband_name"></div>
+  <div><label>Date of Birth</label><input type="date" name="dob"></div>
+  <div><label>Joining Date</label><input type="date" name="doj"></div>
+  <div><label>Gender</label><select name="gender"><option value="">Select</option><option>Male</option><option>Female</option><option>Other</option></select></div>
+  <div><label>Marital Status</label><select name="marital_status"><option value="">Select</option><option>Single</option><option>Married</option><option>Widowed</option><option>Divorced</option></select></div>
+  <div><label>Blood Group</label><select name="blood_group"><option value="">Select</option><option>A+</option><option>A-</option><option>B+</option><option>B-</option><option>O+</option><option>O-</option><option>AB+</option><option>AB-</option></select></div>
+  <div><label>Physical Disability (if any)</label><input name="physical_disability" placeholder="None"></div>
+  <div><label>Mobile (Personal) *</label><input name="mobile_personal" required></div>
+  <div><label>E-mail (Personal) *</label><input type="email" name="email_personal" required></div>
+  <div><label>Emergency Contact Name</label><input name="emergency_contact_name"></div>
+  <div><label>Emergency Relation</label><input name="emergency_contact_relation"></div>
+  <div><label>Emergency Contact No.</label><input name="emergency_contact_number"></div>
+  <div><label>Highest Qualification</label><input name="highest_qualification"></div>
+</div>
+<h2>2. Addresses, KYC & Bank Details</h2>
+<div class="grid">
+  <div><label>Permanent Address</label><textarea name="permanent_address"></textarea></div>
+  <div><label>Present Address</label><textarea name="present_address"></textarea></div>
+  <div><label>Communication Address</label><textarea name="comm_address"></textarea></div>
+  <div><label>Address as per Aadhar</label><textarea name="aadhar_address"></textarea></div>
+  <div><label>Aadhar No (12 Digits)</label><input name="aadhar_no" maxlength="14"></div>
+  <div><label>PAN No (10 Chars)</label><input name="pan_no" maxlength="10" style="text-transform:uppercase"></div>
+  <div><label>UAN No (if any)</label><input name="uan_no"></div>
+  <div><label>ESIC No (if any)</label><input name="esic_no"></div>
+  <div><label>Bank Name</label><input name="bank_name"></div>
+  <div><label>Branch</label><input name="branch"></div>
+  <div><label>Bank Account No.</label><input name="account_no"></div>
+  <div><label>IFSC Code</label><input name="ifsc_code" style="text-transform:uppercase"></div>
+</div>
+<h2>3. Educational Information (Up to 5)</h2>
+<table><tr><th>Course</th><th>Institute Name</th><th>Place</th><th>Year of Passing</th><th>% / Grade</th></tr>
+{"".join(f'<tr><td><input name="edu_c_{i}"></td><td><input name="edu_i_{i}"></td><td><input name="edu_p_{i}"></td><td><input name="edu_y_{i}"></td><td><input name="edu_g_{i}"></td></tr>' for i in range(1, 6))}
+</table>
+<h2>4. Previous Employment Details (Up to 5)</h2>
+<table><tr><th>Company Name</th><th>Designation</th><th>Years of Experience</th><th>Salary Drawn</th></tr>
+{"".join(f'<tr><td><input name="prev_c_{i}"></td><td><input name="prev_d_{i}"></td><td><input name="prev_y_{i}"></td><td><input name="prev_s_{i}"></td></tr>' for i in range(1, 6))}
+</table>
+<h2>5. Training Program Attended (Up to 5)</h2>
+<table><tr><th>Training Topic</th><th>Duration</th><th>Certificate No (If any)</th></tr>
+{"".join(f'<tr><td><input name="trn_t_{i}"></td><td><input name="trn_d_{i}"></td><td><input name="trn_c_{i}"></td></tr>' for i in range(1, 6))}
+</table>
+<h2>6. References</h2>
+<table><tr><th>Type</th><th>Name</th><th>Designation</th><th>E-Mail</th><th>Contact No</th></tr>
+{"".join(f'<tr><td><b>{rt}</b></td><td><input name="ref_n_{i}"></td><td><input name="ref_d_{i}"></td><td><input name="ref_e_{i}"></td><td><input name="ref_c_{i}"></td></tr>' for i, rt in enumerate(("HR Manager", "Reporting Manager", "Colleague 1", "Colleague 2"), 1))}
+</table>
+<h2>7. Family Details (Up to 7)</h2>
+<table><tr><th>#</th><th>Name (As per Aadhar)</th><th>Mobile No</th><th>DOB</th><th>Relationship</th><th>Occupation</th><th>Aadhar No</th><th>PAN No</th></tr>
+{"".join(f'<tr><td>{i}</td><td><input name="fam_n_{i}"></td><td><input name="fam_m_{i}"></td><td><input type="date" name="fam_d_{i}"></td><td><input name="fam_r_{i}"></td><td><input name="fam_o_{i}"></td><td><input name="fam_a_{i}"></td><td><input name="fam_p_{i}"></td></tr>' for i in range(1, 8))}
+</table>
+<h2>8. Documents Checklist</h2>
+<div class="chkgrid">
+{"".join(f'<label><input type="checkbox" name="chk_doc" value="{d}"> {d}</label>' for d in ("Latest updated CV","Address Proof","Photo identity proof","Birth date certificate","PAN Xerox","Graduation/ Diploma certificate","HSC","SSC","Certificate of any other courses done","Last salary slip from previous employer","Experience & Relieving letter from previous employer","2 color passport size photos"))}
+</div>
+<button type="submit" class="btn">Submit Personal Data Form</button>
+</form>
+</div>
+</body></html>"""
+
+    def _ensure_onboarding_http_server(self) -> tuple[str, int]:
+        """Start a lightweight background HTTP server for shareable candidate onboarding links."""
+        srv = getattr(self, "_onb_http_server", None)
+        if srv is not None:
+            return getattr(self, "_onb_host_ip", "127.0.0.1"), int(srv.server_address[1])
+
+        import socket
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from urllib.parse import parse_qs, urlparse
+
+        app_ref = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                u = urlparse(self.path)
+                if u.path != "/onboard":
+                    self.send_response(404)
+                    self.end_headers()
+                    self.wfile.write(b"Not found")
+                    return
+                qs = parse_qs(u.query)
+                tok = (qs.get("token") or [""])[0].strip()
+                html_s = app_ref._build_candidate_html_form(tok)
+                body = html_s.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                u = urlparse(self.path)
+                if u.path != "/onboard":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                ln = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(ln).decode("utf-8", errors="replace")
+                form = parse_qs(raw, keep_blank_values=True)
+                qs = parse_qs(u.query)
+                tok = (form.get("token") or qs.get("token") or [""])[0].strip()
+
+                def _fv(k: str) -> str:
+                    return (form.get(k) or [""])[0].strip()
+
+                def _pack_rows(prefix_cols: list[str], count: int) -> str:
+                    rows = []
+                    for i in range(1, count + 1):
+                        vals = [_fv(f"{p}{i}") for p in prefix_cols]
+                        if any(vals):
+                            rows.append(" | ".join(vals))
+                    return " ; ".join(rows)
+
+                ref_titles = ("HR Manager", "Reporting Manager", "Colleague 1", "Colleague 2")
+                ref_rows = []
+                for i, rt in enumerate(ref_titles, 1):
+                    vals = [_fv(f"ref_n_{i}"), _fv(f"ref_d_{i}"), _fv(f"ref_e_{i}"), _fv(f"ref_c_{i}")]
+                    if any(vals):
+                        ref_rows.append(" | ".join([rt] + vals))
+
+                fam_rows = []
+                for i in range(1, 8):
+                    vals = [_fv(f"fam_n_{i}"), _fv(f"fam_m_{i}"), _fv(f"fam_d_{i}"), _fv(f"fam_r_{i}"), _fv(f"fam_a_{i}"), _fv(f"fam_p_{i}").upper(), _fv(f"fam_o_{i}")]
+                    if any(vals):
+                        fam_rows.append(" | ".join(vals))
+
+                payload: dict[str, object] = {
+                    k: _fv(k) for k in (
+                        "emp_name_aadhar", "father_husband_name", "dob", "doj", "gender",
+                        "marital_status", "blood_group", "physical_disability",
+                        "mobile_personal", "email_personal", "emergency_contact_name",
+                        "emergency_contact_relation", "emergency_contact_number",
+                        "highest_qualification", "permanent_address", "present_address",
+                        "comm_address", "aadhar_address", "aadhar_no", "pan_no",
+                        "uan_no", "esic_no", "bank_name", "branch", "account_no", "ifsc_code",
+                    )
+                }
+                payload["pan_no"] = str(payload.get("pan_no") or "").upper()
+                payload["ifsc_code"] = str(payload.get("ifsc_code") or "").upper()
+                payload["form_date"] = dt_mod.date.today().isoformat()
+                payload["education_details"] = _pack_rows(["edu_c_", "edu_i_", "edu_p_", "edu_y_", "edu_g_"], 5)
+                payload["previous_employment"] = _pack_rows(["prev_c_", "prev_d_", "prev_y_", "prev_s_"], 5)
+                payload["training_details"] = _pack_rows(["trn_t_", "trn_d_", "trn_c_"], 5)
+                payload["reference_details"] = " ; ".join(ref_rows)
+                payload["family_details"] = " ; ".join(fam_rows)
+                payload["submitted_docs_checklist"] = " ; ".join(form.get("chk_doc") or [])
+
+                try:
+                    submit_candidate_onboarding(tok, payload)
+                    ok_html = (
+                        "<html><body style='font-family:Segoe UI,Arial;padding:40px;text-align:center'>"
+                        "<h2 style='color:#15803d'>Thank You! Form Submitted Successfully</h2>"
+                        "<p>Your details have been sent to HR for review.</p></body></html>"
+                    ).encode("utf-8")
+                    self.send_response(200)
+                except Exception as exc:
+                    ok_html = f"<html><body><h3>Error: {exc}</h3></body></html>".encode("utf-8")
+                    self.send_response(500)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(ok_html)))
+                self.end_headers()
+                self.wfile.write(ok_html)
+
+        srv = None
+        for port in (8765, 8766, 8767, 0):
+            try:
+                srv = ThreadingHTTPServer(("0.0.0.0", port), _Handler)
+                break
+            except OSError:
+                continue
+        if srv is None:
+            raise RuntimeError("Unable to bind local HTTP port for candidate onboarding link.")
+        try:
+            s_tmp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s_tmp.connect(("8.8.8.8", 80))
+            ip = s_tmp.getsockname()[0]
+            s_tmp.close()
+        except Exception:
+            ip = "127.0.0.1"
+        self._onb_http_server = srv
+        self._onb_host_ip = ip
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return ip, int(srv.server_address[1])
+
+    def _open_candidate_onboarding_dialog(self) -> None:
+        """Shareable Candidate Onboarding Link generator & HR Review Queue."""
+        try:
+            host_ip, port = self._ensure_onboarding_http_server()
+        except Exception as exc:
+            messagebox.showerror("Server Error", str(exc))
+            return
+
+        dlg = tk.Toplevel(self)
+        dlg.title("Candidate Onboarding Link & HR Review Queue")
+        self._setup_modal_dialog(dlg, width=920, height=560, allow_minmax=True)
+        frm = ttk.Frame(dlg, style="Card.TFrame", padding=12)
+        frm.pack(fill="both", expand=True)
+        uname = str((self.current_user or {}).get("username", "") or "")
+
+        top = ttk.LabelFrame(frm, text=" Share Link with Candidate ", padding=8)
+        top.pack(fill="x", pady=(0, 8))
+        top.columnconfigure(1, weight=1)
+        v_cand = tk.StringVar()
+        v_link = tk.StringVar()
+        ttk.Label(top, text="Candidate Name (optional):", style="Card.TLabel").grid(row=0, column=0, sticky="w", padx=4)
+        ttk.Entry(top, textvariable=v_cand, width=26).grid(row=0, column=1, sticky="w", padx=4)
+        ttk.Label(top, text="Shareable Link:", style="Card.TLabel").grid(row=1, column=0, sticky="w", padx=4, pady=(6, 0))
+        ttk.Entry(top, textvariable=v_link, state="readonly").grid(row=1, column=1, sticky="ew", padx=4, pady=(6, 0))
+
+        cols = ("id", "token", "name", "email", "mobile", "status", "submitted", "emp_id")
+        tr = ttk.Treeview(frm, columns=cols, show="headings", style="Modern.Treeview")
+        for c, h, w in (
+            ("id", "ID", 42), ("token", "Token", 120), ("name", "Candidate Name", 180),
+            ("email", "E-Mail", 180), ("mobile", "Mobile", 110), ("status", "Status", 110),
+            ("submitted", "Submitted At", 130), ("emp_id", "Emp ID", 75),
+        ):
+            tr.heading(c, text=h)
+            tr.column(c, width=w, anchor="w")
+        tr.pack(fill="both", expand=True)
+
+        subs_cache: dict[int, dict[str, object]] = {}
+
+        def _refresh() -> None:
+            subs_cache.clear()
+            for iid in tr.get_children():
+                tr.delete(iid)
+            for row in list_candidate_onboarding_submissions():
+                sid = int(row["id"])
+                subs_cache[sid] = row
+                tr.insert("", "end", iid=str(sid), values=(
+                    sid, row.get("token", ""), row.get("candidate_name", ""),
+                    row.get("email", ""), row.get("mobile", ""), row.get("status", ""),
+                    row.get("submitted_at", ""), row.get("emp_id_assigned", ""),
+                ))
+
+        def _gen_link() -> None:
+            inv = create_candidate_onboarding_invite(candidate_name=v_cand.get().strip(), created_by=uname)
+            url = f"http://{host_ip}:{port}/onboard?token={inv['token']}"
+            v_link.set(url)
+            dlg.clipboard_clear()
+            dlg.clipboard_append(url)
+            _refresh()
+            messagebox.showinfo("Link Created & Copied", f"Shareable link copied to clipboard:\n\n{url}", parent=dlg)
+
+        def _review_selected() -> None:
+            sel = tr.selection()
+            if not sel:
+                messagebox.showwarning("Select Row", "Select a candidate submission to review.", parent=dlg)
+                return
+            sid = int(sel[0])
+            row = subs_cache.get(sid)
+            if not row:
+                return
+            try:
+                payload = json.loads(str(row.get("payload_json") or "{}"))
+            except Exception:
+                payload = {}
+            if not payload:
+                messagebox.showinfo("Not Submitted Yet", "Candidate has not submitted this form yet.", parent=dlg)
+                return
+            self._open_add_employee_dialog(
+                prefill=payload,
+                on_saved_cb=lambda assigned_eid: (
+                    mark_candidate_onboarding_status(sid, "Approved", emp_id_assigned=assigned_eid, reviewed_by=uname),
+                    _refresh(),
+                ),
+            )
+
+        def _pdf_selected() -> None:
+            sel = tr.selection()
+            if not sel:
+                return
+            sid = int(sel[0])
+            row = subs_cache.get(sid)
+            if not row:
+                return
+            try:
+                payload = json.loads(str(row.get("payload_json") or "{}"))
+            except Exception:
+                payload = {}
+            out_p = filedialog.asksaveasfilename(
+                parent=dlg, title="Save Candidate Personal Data Form PDF",
+                initialfile=f"Candidate_Form_{sid}.pdf", defaultextension=".pdf",
+                filetypes=[("PDF Document", "*.pdf")],
+            )
+            if not out_p:
+                return
+            generate_personal_data_form_pdf(payload, out_p)
+            if messagebox.askyesno("Saved", f"Saved to:\n{out_p}\n\nOpen now?", parent=dlg):
+                self._open_path(out_p, folder_only=False)
+
+        def _del_selected() -> None:
+            sel = tr.selection()
+            if not sel:
+                return
+            sid = int(sel[0])
+            if messagebox.askyesno("Delete", f"Delete submission #{sid}?", parent=dlg):
+                delete_candidate_onboarding_submission(sid)
+                _refresh()
+
+        ttk.Button(top, text="Generate & Copy Link", style="Primary.TButton", command=_gen_link).grid(row=0, column=2, padx=6)
+        ttk.Button(top, text="Open Form in Browser", style="Secondary.TButton", command=lambda: webbrowser.open(v_link.get()) if v_link.get() else None).grid(row=1, column=2, padx=6, pady=(6, 0))
+
+        bf = ttk.Frame(frm, style="Card.TFrame")
+        bf.pack(fill="x", pady=(8, 0))
+        ttk.Button(bf, text="Review & Save to Employee Master...", style="Primary.TButton", command=_review_selected).pack(side="left", padx=(0, 6))
+        ttk.Button(bf, text="Generate PDF...", style="Secondary.TButton", command=_pdf_selected).pack(side="left", padx=(0, 6))
+        ttk.Button(bf, text="Refresh", style="Secondary.TButton", command=_refresh).pack(side="left", padx=(0, 6))
+        ttk.Button(bf, text="Delete", style="Danger.TButton", command=_del_selected).pack(side="left")
+        ttk.Button(bf, text="Close", style="Secondary.TButton", command=dlg.destroy).pack(side="right")
+        _refresh()
 
     # ------------------------------------------------------------------
     # Tab 6: Send Attendance Alert Emails (Outlook / SMTP)
@@ -6209,7 +6705,7 @@ class AttendanceApp(tk.Tk):
         cv.create_window((0, 0), window=inner, anchor="nw")
         inner.bind("<Configure>", lambda _e: cv.configure(scrollregion=cv.bbox("all")))
 
-        hdrs = ("Sr", "Member Name", "Mobile No", "DOB (DD-MMM-YYYY)", "Relation", "Aadhar No (12)", "PAN No (10)", "Photo", "Aadhar Doc", "PAN Doc", "Marriage Cert.")
+        hdrs = ("Sr", "Member Name", "Mobile No", "DOB (DD-MMM-YYYY)", "Relation", "Occupation", "Aadhar No (12)", "PAN No (10)", "Photo", "Aadhar Doc", "PAN Doc", "Marriage Cert.")
         for ci, hdr_t in enumerate(hdrs):
             ttk.Label(inner, text=hdr_t, style="Card.TLabel", font=("Segoe UI", 9, "bold")).grid(row=0, column=ci, sticky="w", padx=4, pady=3)
 
@@ -6229,7 +6725,7 @@ class AttendanceApp(tk.Tk):
                 pass
 
         existing_lines = [x.strip() for x in re.split(r"[;\n]+", raw_family_str or "") if x.strip()]
-        fam_rows: list[tuple[tk.StringVar, tk.StringVar, tk.StringVar, tk.StringVar, tk.StringVar, tk.StringVar]] = []
+        fam_rows: list[tuple[tk.StringVar, tk.StringVar, tk.StringVar, tk.StringVar, tk.StringVar, tk.StringVar, tk.StringVar]] = []
         pending_uploads: dict[tuple[int, str], str] = {}
         btn_labels: dict[tuple[int, str], tk.StringVar] = {}
 
@@ -6264,7 +6760,7 @@ class AttendanceApp(tk.Tk):
             btn_labels[(member_idx, kind)].set(f"\u2713 {Path(fp).name[:10]}")
 
         for idx in range(7):
-            nm0 = mob0 = dob0 = rel0 = aad0 = pan0 = ""
+            nm0 = mob0 = dob0 = rel0 = occ0 = aad0 = pan0 = ""
             if idx < len(existing_lines):
                 parts = [p.strip() for p in existing_lines[idx].split("|")]
                 if len(parts) < 2 and "-" in existing_lines[idx]:
@@ -6281,13 +6777,16 @@ class AttendanceApp(tk.Tk):
                     aad0 = parts[4]
                 if len(parts) >= 6:
                     pan0 = parts[5]
+                if len(parts) >= 7:
+                    occ0 = parts[6]
             v_nm = tk.StringVar(value=nm0)
             v_mb = tk.StringVar(value=mob0)
             v_db = tk.StringVar(value=dob0)
             v_rl = tk.StringVar(value=rel0)
+            v_oc = tk.StringVar(value=occ0)
             v_aa = tk.StringVar(value=aad0)
             v_pn = tk.StringVar(value=pan0)
-            fam_rows.append((v_nm, v_mb, v_db, v_rl, v_aa, v_pn))
+            fam_rows.append((v_nm, v_mb, v_db, v_rl, v_oc, v_aa, v_pn))
             r_i = idx + 1
             m_no = idx + 1
             ttk.Label(inner, text=f"{m_no}.", style="Card.TLabel").grid(row=r_i, column=0, sticky="w", padx=4, pady=3)
@@ -6295,9 +6794,10 @@ class AttendanceApp(tk.Tk):
             ttk.Entry(inner, textvariable=v_mb, width=13).grid(row=r_i, column=2, sticky="ew", padx=3, pady=3)
             self._make_date_entry(inner, v_db, width=12).grid(row=r_i, column=3, sticky="ew", padx=3, pady=3)
             self._make_lookup_combo(inner, v_rl, "relation", allow_add=True, width=11).grid(row=r_i, column=4, sticky="ew", padx=3, pady=3)
-            ttk.Entry(inner, textvariable=v_aa, width=15).grid(row=r_i, column=5, sticky="ew", padx=3, pady=3)
-            ttk.Entry(inner, textvariable=v_pn, width=13).grid(row=r_i, column=6, sticky="ew", padx=3, pady=3)
-            for c_off, kind in ((7, "Photo"), (8, "Aadhar"), (9, "PAN"), (10, "Marriage Cert")):
+            ttk.Entry(inner, textvariable=v_oc, width=13).grid(row=r_i, column=5, sticky="ew", padx=3, pady=3)
+            ttk.Entry(inner, textvariable=v_aa, width=15).grid(row=r_i, column=6, sticky="ew", padx=3, pady=3)
+            ttk.Entry(inner, textvariable=v_pn, width=13).grid(row=r_i, column=7, sticky="ew", padx=3, pady=3)
+            for c_off, kind in ((8, "Photo"), (9, "Aadhar"), (10, "PAN"), (11, "Marriage Cert")):
                 ex_d = existing_docs.get((m_no, kind))
                 lbl_s = f"\u2713 {str(ex_d.get('file_name') or 'Saved')[:10]}" if ex_d else "Upload..."
                 bv = tk.StringVar(value=lbl_s)
@@ -6309,15 +6809,16 @@ class AttendanceApp(tk.Tk):
 
         def _get_family_str() -> str:
             out_lines: list[str] = []
-            for v_nm, v_mb, v_db, v_rl, v_aa, v_pn in fam_rows:
+            for v_nm, v_mb, v_db, v_rl, v_oc, v_aa, v_pn in fam_rows:
                 nm_s = v_nm.get().strip()
                 mb_s = v_mb.get().strip()
                 db_s = parse_dmy_to_iso(v_db.get().strip()) or v_db.get().strip()
                 rl_s = v_rl.get().strip()
+                oc_s = v_oc.get().strip()
                 aa_s = v_aa.get().strip()
                 pn_s = v_pn.get().strip().upper()
-                if any((nm_s, mb_s, db_s, rl_s, aa_s, pn_s)):
-                    out_lines.append(" | ".join((nm_s, mb_s, db_s, rl_s, aa_s, pn_s)))
+                if any((nm_s, mb_s, db_s, rl_s, oc_s, aa_s, pn_s)):
+                    out_lines.append(" | ".join((nm_s, mb_s, db_s, rl_s, aa_s, pn_s, oc_s)))
             return " ; ".join(out_lines)
 
         def _save_family_docs(target_emp_id: str, uname: str = "") -> int:
@@ -6343,6 +6844,125 @@ class AttendanceApp(tk.Tk):
             return saved_cnt
 
         return _get_family_str, _save_family_docs
+
+    def _build_form_details_tab(self, nb: ttk.Notebook, rec: dict[str, object]):
+        """Create 'Personal Data Form (Edu/Exp/Refs)' tab covering all Page 1-4 PDF fields."""
+        t_fd = ttk.Frame(nb, style="Card.TFrame", padding=6)
+        nb.add(t_fd, text="Form Details (Edu/Exp/Refs)")
+        wrap = self._make_scrollable_card(t_fd, padding=8)
+
+        def _parse_rows(raw_s: str, n_rows: int, n_cols: int) -> list[list[str]]:
+            out: list[list[str]] = []
+            for ln in [x.strip() for x in re.split(r"[;\n]+", str(raw_s or "")) if x.strip()][:n_rows]:
+                pts = [p.strip() for p in ln.split("|")]
+                while len(pts) < n_cols:
+                    pts.append("")
+                out.append(pts[:n_cols])
+            return out
+
+        def _make_grid_section(title: str, cols: list[tuple[str, int]], raw_s: str, n_rows: int):
+            lf = ttk.LabelFrame(wrap, text=f" {title} ", padding=6)
+            lf.pack(fill="x", pady=(0, 8))
+            for ci, (h_t, _) in enumerate(cols):
+                ttk.Label(lf, text=h_t, style="Card.TLabel", font=("Segoe UI", 8, "bold")).grid(row=0, column=ci, sticky="w", padx=3, pady=2)
+            parsed = _parse_rows(raw_s, n_rows, len(cols))
+            vars_grid: list[list[tk.StringVar]] = []
+            for ri in range(n_rows):
+                row_vs: list[tk.StringVar] = []
+                for ci, (_, w_c) in enumerate(cols):
+                    v0 = parsed[ri][ci] if ri < len(parsed) else ""
+                    sv = tk.StringVar(value=v0)
+                    row_vs.append(sv)
+                    ttk.Entry(lf, textvariable=sv, width=w_c).grid(row=ri + 1, column=ci, sticky="ew", padx=3, pady=2)
+                vars_grid.append(row_vs)
+            return vars_grid
+
+        edu_grid = _make_grid_section(
+            "Educational Information (Up to 5)",
+            [("Course", 14), ("Institute Name", 22), ("Place", 14), ("Year", 8), ("% / Grade", 10)],
+            str(rec.get("education_details") or ""), 5,
+        )
+        prev_grid = _make_grid_section(
+            "Previous Employment Details (Up to 5)",
+            [("Company Name", 24), ("Designation", 20), ("Years Exp", 10), ("Salary Drawn", 14)],
+            str(rec.get("previous_employment") or ""), 5,
+        )
+        trn_grid = _make_grid_section(
+            "Training Program Attended (Up to 5)",
+            [("Training Topic", 28), ("Duration", 14), ("Certificate No", 20)],
+            str(rec.get("training_details") or ""), 5,
+        )
+
+        # References (HR Manager, Reporting Manager, Colleague 1, Colleague 2)
+        lf_ref = ttk.LabelFrame(wrap, text=" References (Name, Designation, E-Mail, Contact No) ", padding=6)
+        lf_ref.pack(fill="x", pady=(0, 8))
+        for ci, h_t in enumerate(("Reference Type", "Name", "Designation", "E-Mail", "Contact No")):
+            ttk.Label(lf_ref, text=h_t, style="Card.TLabel", font=("Segoe UI", 8, "bold")).grid(row=0, column=ci, sticky="w", padx=3, pady=2)
+        ref_titles = ("HR Manager", "Reporting Manager", "Colleague 1", "Colleague 2")
+        parsed_refs = _parse_rows(str(rec.get("reference_details") or ""), 4, 5)
+        ref_map: dict[str, list[str]] = {}
+        for idx_r, rr in enumerate(parsed_refs):
+            k = rr[0] if rr[0] in ref_titles else ref_titles[idx_r]
+            ref_map[k] = rr[1:5] if rr[0] in ref_titles else rr[:4]
+        ref_vars: list[tuple[str, list[tk.StringVar]]] = []
+        for ri, r_title in enumerate(ref_titles, start=1):
+            ttk.Label(lf_ref, text=r_title, style="Card.TLabel").grid(row=ri, column=0, sticky="w", padx=3, pady=2)
+            vals0 = ref_map.get(r_title, ["", "", "", ""])
+            rvs = [tk.StringVar(value=vals0[ci] if ci < len(vals0) else "") for ci in range(4)]
+            for ci, w_c in enumerate((16, 15, 20, 14)):
+                ttk.Entry(lf_ref, textvariable=rvs[ci], width=w_c).grid(row=ri, column=ci + 1, sticky="ew", padx=3, pady=2)
+            ref_vars.append((r_title, rvs))
+
+        # Document Submission Checklist (Page 4)
+        lf_chk = ttk.LabelFrame(wrap, text=" Documents Submitted Checklist (Page 4) ", padding=6)
+        lf_chk.pack(fill="x", pady=(0, 4))
+        chk_items = [
+            "Latest updated CV",
+            "Address Proof [MSEB bill/ Ration card/Passport]",
+            "Photo identity proof [License/ Passport]",
+            "Birth date certificate",
+            "PAN Xerox",
+            "Graduation/ Diploma certificate",
+            "HSC",
+            "SSC",
+            "Certificate of any other courses done",
+            "Last salary slip from previous employer",
+            "Experience & Relieving letter from previous employer",
+            "2 color passport size photos",
+        ]
+        chk_raw = str(rec.get("submitted_docs_checklist") or "").lower()
+        chk_vars: list[tuple[str, tk.BooleanVar]] = []
+        for idx_c, itm in enumerate(chk_items):
+            r_c, c_c = divmod(idx_c, 2)
+            is_on = bool(chk_raw and itm.lower().split("[")[0].strip() in chk_raw)
+            bv = tk.BooleanVar(value=is_on)
+            chk_vars.append((itm, bv))
+            ttk.Checkbutton(lf_chk, text=itm, variable=bv, style="Card.TCheckbutton").grid(row=r_c, column=c_c, sticky="w", padx=6, pady=2)
+
+        def _serialize_grid(vg: list[list[tk.StringVar]]) -> str:
+            lines = []
+            for r_vs in vg:
+                vals = [v.get().strip() for v in r_vs]
+                if any(vals):
+                    lines.append(" | ".join(vals))
+            return " ; ".join(lines)
+
+        def _get_form_details() -> dict[str, str]:
+            ref_lines = []
+            for r_title, rvs in ref_vars:
+                vals = [v.get().strip() for v in rvs]
+                if any(vals):
+                    ref_lines.append(" | ".join([r_title] + vals))
+            chk_sel = [itm for itm, bv in chk_vars if bv.get()]
+            return {
+                "education_details": _serialize_grid(edu_grid),
+                "previous_employment": _serialize_grid(prev_grid),
+                "training_details": _serialize_grid(trn_grid),
+                "reference_details": " ; ".join(ref_lines),
+                "submitted_docs_checklist": " ; ".join(chk_sel),
+            }
+
+        return _get_form_details
 
     def _open_internship_alerts_dialog(self) -> None:
         """Show active interns nearing/past Internship End Date and send E-Mail alerts."""
@@ -8761,7 +9381,7 @@ class AttendanceApp(tk.Tk):
 
         # Helper for HR Master extra tabs
         hr_vars: dict[str, tk.StringVar] = {}
-        _DATE_FLDS_E = {"doj", "dob", "review_3m_date", "review_6m_date", "confirmation_date", "internship_end_date"}
+        _DATE_FLDS_E = {"doj", "dob", "form_date", "review_3m_date", "review_6m_date", "confirmation_date", "internship_end_date"}
         _STATIC_DD_E = {
             "gender": ["Male", "Female", "Other"],
             "marital_status": ["Single", "Married", "Widowed", "Divorced"],
@@ -8818,12 +9438,13 @@ class AttendanceApp(tk.Tk):
             ("mobile_personal", "Mobile (Personal):", False), ("mobile_official", "Mobile (Official):", False),
             ("email_personal", "E-mail (Personal):", False), ("email_official", "E-mail (Official):", False),
             ("emergency_contact_name", "Emergency Name:", False), ("emergency_contact_relation", "Emergency Relation:", False),
-            ("emergency_contact_number", "Emergency No.:", False),
+            ("emergency_contact_number", "Emergency No.:", False), ("physical_disability", "Physical Disability:", False),
+            ("form_date", "Form Date (DD-MMM-YYYY):", False),
         ])
-        ttk.Label(t2, text="Base Location:", style="Card.TLabel").grid(row=10, column=0, sticky="w", pady=3, padx=(4, 4))
-        self._make_lookup_combo(t2, v_bl, "base_location", allow_add=True).grid(row=10, column=1, sticky="ew", pady=3, padx=(0, 8))
-        ttk.Label(t2, text="Region:", style="Card.TLabel").grid(row=10, column=2, sticky="w", pady=3, padx=(4, 4))
-        self._make_lookup_combo(t2, v_rg, "region", allow_add=True).grid(row=10, column=3, sticky="ew", pady=3, padx=(0, 8))
+        ttk.Label(t2, text="Base Location:", style="Card.TLabel").grid(row=11, column=0, sticky="w", pady=3, padx=(4, 4))
+        self._make_lookup_combo(t2, v_bl, "base_location", allow_add=True).grid(row=11, column=1, sticky="ew", pady=3, padx=(0, 8))
+        ttk.Label(t2, text="Region:", style="Card.TLabel").grid(row=11, column=2, sticky="w", pady=3, padx=(4, 4))
+        self._make_lookup_combo(t2, v_rg, "region", allow_add=True).grid(row=11, column=3, sticky="ew", pady=3, padx=(0, 8))
 
         t3 = ttk.Frame(nb, style="Card.TFrame", padding=12)
         nb.add(t3, text="3. KYC, Bank & Address")
@@ -8836,6 +9457,7 @@ class AttendanceApp(tk.Tk):
             ("ifsc_code", "IFSC Code:", False), ("new_bank_ac", "New Bank A/C (Mar 26):", "account"),
             ("new_ifsc", "New IFSC (Mar 26):", False), ("permanent_address", "Permanent Address:", False),
             ("present_address", "Present Address:", False), ("comm_address", "Comm. Address:", False),
+            ("aadhar_address", "Address as per Aadhar:", False),
         ])
 
         t4 = ttk.Frame(nb, style="Card.TFrame", padding=12)
@@ -8854,6 +9476,7 @@ class AttendanceApp(tk.Tk):
             v_tp, cb_type_edit, lbl_stipend_edit, ent_stipend_edit, v_stipend, v_sc, hr_vars,
         )
         get_family_str_edit, save_family_docs_edit = self._build_family_details_tab(nb, str(hr_rec.get("family_details") or ""), emp_id=nid)
+        get_form_details_edit = self._build_form_details_tab(nb, hr_rec)
 
         t5_docs = ttk.Frame(nb, style="Card.TFrame", padding=10)
         nb.add(t5_docs, text="5. Documents")
@@ -8953,6 +9576,7 @@ class AttendanceApp(tk.Tk):
                     val_s = parse_dmy_to_iso(val_s)
                 updated_hr[fk] = val_s
             updated_hr["family_details"] = get_family_str_edit()
+            updated_hr.update(get_form_details_edit())
             updated_hr["stipend_amount"] = v_stipend.get().strip() if v_tp.get().strip() == "Paid" else ""
             if not updated_hr.get("internship_end_date") and updated_hr.get("doj") and updated_hr.get("employee_category"):
                 updated_hr["internship_end_date"] = calc_internship_end_date(str(updated_hr["doj"]), str(updated_hr["employee_category"]))
@@ -8984,8 +9608,41 @@ class AttendanceApp(tk.Tk):
             if marked_left:
                 self._show_ff_clearance_dialog([(cur_raw, cur_nm)])
 
+        def _gen_pdf_here() -> None:
+            tmp_rec = dict(hr_rec)
+            tmp_rec["emp_id"] = nid
+            tmp_rec["raw_emp_id"] = cur_raw
+            tmp_rec["emp_name_aadhar"] = v_nm.get().strip() or cur_nm
+            tmp_rec["company"] = (v_cp.get() or "").strip().upper()
+            tmp_rec["department"] = v_dp.get().strip()
+            tmp_rec["region"] = v_rg.get().strip()
+            tmp_rec["base_location"] = v_bl.get().strip()
+            for fk, sv in hr_vars.items():
+                val_s = sv.get().strip()
+                if fk in _DATE_FLDS_E:
+                    val_s = parse_dmy_to_iso(val_s) or val_s
+                tmp_rec[fk] = val_s
+            tmp_rec["family_details"] = get_family_str_edit()
+            tmp_rec.update(get_form_details_edit())
+            out_p = filedialog.asksaveasfilename(
+                parent=dlg,
+                title="Save Personal Data Form PDF",
+                initialfile=f"Personal_Data_Form_{cur_raw}_{re.sub(r'[^A-Za-z0-9_-]+', '_', cur_nm)}.pdf",
+                defaultextension=".pdf",
+                filetypes=[("PDF Document", "*.pdf")],
+            )
+            if not out_p:
+                return
+            try:
+                generate_personal_data_form_pdf(tmp_rec, out_p)
+                if messagebox.askyesno("PDF Generated", f"Saved to:\n{out_p}\n\nOpen now?", parent=dlg):
+                    self._open_path(out_p, folder_only=False)
+            except Exception as _pe:
+                messagebox.showerror("PDF Error", str(_pe), parent=dlg)
+
         bf = ttk.Frame(outer, style="Card.TFrame")
         bf.pack(fill="x", pady=(8, 0))
+        ttk.Button(bf, text="Personal Data Form (.pdf)...", style="Secondary.TButton", command=_gen_pdf_here).pack(side="left")
         ttk.Button(bf, text="Cancel", style="Secondary.TButton", command=dlg.destroy).pack(side="right", padx=(6, 0))
         ttk.Button(bf, text="Save & Sync to DB", style="Primary.TButton", command=_save).pack(side="right")
         dlg.update_idletasks()

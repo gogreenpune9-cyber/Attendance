@@ -704,6 +704,24 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
         "CREATE INDEX IF NOT EXISTS idx_loan_comp ON salary_loans(company)",
         "CREATE INDEX IF NOT EXISTS idx_loan_pay_lid ON salary_loan_payments(loan_id, month_number)",
         "CREATE INDEX IF NOT EXISTS idx_loan_ovr_lid_ym ON salary_loan_emi_overrides(loan_id, year_month)",
+        "CREATE TABLE IF NOT EXISTS candidate_onboarding_submissions (\n"
+        "    id INTEGER PRIMARY KEY AUTOINCREMENT,\n"
+        "    token TEXT NOT NULL UNIQUE,\n"
+        "    candidate_name TEXT NOT NULL DEFAULT '',\n"
+        "    email TEXT NOT NULL DEFAULT '',\n"
+        "    mobile TEXT NOT NULL DEFAULT '',\n"
+        "    status TEXT NOT NULL DEFAULT 'Pending Link',\n"
+        "    emp_id_assigned TEXT NOT NULL DEFAULT '',\n"
+        "    payload_json TEXT NOT NULL DEFAULT '{}',\n"
+        "    docs_json TEXT NOT NULL DEFAULT '[]',\n"
+        "    created_by TEXT NOT NULL DEFAULT '',\n"
+        "    created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),\n"
+        "    submitted_at TEXT NOT NULL DEFAULT '',\n"
+        "    reviewed_by TEXT NOT NULL DEFAULT '',\n"
+        "    reviewed_at TEXT NOT NULL DEFAULT '',\n"
+        "    remarks TEXT NOT NULL DEFAULT ''\n"
+        ")",
+        "CREATE INDEX IF NOT EXISTS idx_cand_onb_status ON candidate_onboarding_submissions(status)",
     ):
         conn.execute(idx_sql)
     # Safe column migrations for hr_master_details
@@ -712,6 +730,14 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
         ("employee_category", "TEXT NOT NULL DEFAULT ''"),
         ("internship_end_date", "TEXT NOT NULL DEFAULT ''"),
         ("stipend_amount", "TEXT NOT NULL DEFAULT ''"),
+        ("form_date", "TEXT NOT NULL DEFAULT ''"),
+        ("aadhar_address", "TEXT NOT NULL DEFAULT ''"),
+        ("physical_disability", "TEXT NOT NULL DEFAULT ''"),
+        ("education_details", "TEXT NOT NULL DEFAULT ''"),
+        ("previous_employment", "TEXT NOT NULL DEFAULT ''"),
+        ("training_details", "TEXT NOT NULL DEFAULT ''"),
+        ("reference_details", "TEXT NOT NULL DEFAULT ''"),
+        ("submitted_docs_checklist", "TEXT NOT NULL DEFAULT ''"),
     ):
         if _col_n not in _hr_cols_now:
             conn.execute(f"ALTER TABLE hr_master_details ADD COLUMN {_col_n} {_col_def}")
@@ -3603,6 +3629,8 @@ _HR_DETAIL_COLS = (
     "new_bank_ac", "new_ifsc", "permanent_address", "present_address", "comm_address",
     "file_allocation", "old_emp_id", "validation_flags",
     "employee_category", "internship_end_date", "stipend_amount",
+    "form_date", "aadhar_address", "physical_disability", "education_details",
+    "previous_employment", "training_details", "reference_details", "submitted_docs_checklist",
     "updated_at", "updated_by",
 )
 
@@ -6325,3 +6353,143 @@ def post_monthly_loan_deductions(
         except Exception as exc:
             errors.append(f"#{lid} ({ln.get('employee_name')}): {exc}")
     return {"posted": posted, "skipped": skipped, "dup_skipped": dup_skipped, "total_amount": total_amt, "errors": errors}
+
+
+# ---------------------------------------------------------------------------
+# Candidate Onboarding Link & Review Queue
+# ---------------------------------------------------------------------------
+def create_candidate_onboarding_invite(
+    candidate_name: str = "",
+    email: str = "",
+    mobile: str = "",
+    created_by: str = "",
+    db_file: Path | None = None,
+) -> dict[str, object]:
+    """Create a unique shareable candidate onboarding token."""
+    import secrets
+    token = secrets.token_urlsafe(12)
+    conn = get_connection(db_file)
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO candidate_onboarding_submissions
+                (token, candidate_name, email, mobile, status, created_by)
+            VALUES (?, ?, ?, ?, 'Pending Link', ?)
+            """,
+            (token, (candidate_name or "").strip(), (email or "").strip(), (mobile or "").strip(), (created_by or "").strip()),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM candidate_onboarding_submissions WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return dict(row) if row else {"id": cur.lastrowid, "token": token}
+    finally:
+        conn.close()
+
+
+def get_candidate_onboarding_by_token(token: str, db_file: Path | None = None) -> dict[str, object] | None:
+    """Fetch a candidate onboarding record by its shareable token."""
+    tok = (token or "").strip()
+    if not tok:
+        return None
+    conn = get_connection(db_file)
+    try:
+        row = conn.execute("SELECT * FROM candidate_onboarding_submissions WHERE token = ?", (tok,)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def submit_candidate_onboarding(
+    token: str,
+    payload: dict[str, object],
+    docs: list[dict[str, object]] | None = None,
+    db_file: Path | None = None,
+) -> dict[str, object]:
+    """Store candidate-submitted form JSON + optional uploaded docs for HR review."""
+    tok = (token or "").strip()
+    if not tok:
+        raise ValueError("Missing onboarding token.")
+    conn = get_connection(db_file)
+    try:
+        row = conn.execute("SELECT id FROM candidate_onboarding_submissions WHERE token = ?", (tok,)).fetchone()
+        now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        cand_nm = str(payload.get("emp_name_aadhar") or payload.get("mis_name") or "").strip()
+        cand_em = str(payload.get("email_personal") or payload.get("email_official") or payload.get("email") or "").strip()
+        cand_mb = str(payload.get("mobile_personal") or payload.get("mobile_official") or "").strip()
+        p_json = json.dumps(payload, ensure_ascii=False)
+        d_json = json.dumps(docs or [], ensure_ascii=False)
+        if row:
+            conn.execute(
+                """
+                UPDATE candidate_onboarding_submissions
+                SET candidate_name = ?, email = ?, mobile = ?, status = 'Pending Review',
+                    payload_json = ?, docs_json = ?, submitted_at = ?
+                WHERE token = ?
+                """,
+                (cand_nm, cand_em, cand_mb, p_json, d_json, now_s, tok),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO candidate_onboarding_submissions
+                    (token, candidate_name, email, mobile, status, payload_json, docs_json, submitted_at)
+                VALUES (?, ?, ?, ?, 'Pending Review', ?, ?, ?)
+                """,
+                (tok, cand_nm, cand_em, cand_mb, p_json, d_json, now_s),
+            )
+        conn.commit()
+        out = conn.execute("SELECT * FROM candidate_onboarding_submissions WHERE token = ?", (tok,)).fetchone()
+        return dict(out) if out else {"token": tok, "status": "Pending Review"}
+    finally:
+        conn.close()
+
+
+def list_candidate_onboarding_submissions(status_filter: str = "ALL", db_file: Path | None = None) -> list[dict[str, object]]:
+    """List candidate onboarding submissions ordered newest first."""
+    sf = (status_filter or "ALL").strip()
+    conn = get_connection(db_file)
+    try:
+        if sf and sf.upper() != "ALL":
+            rows = conn.execute(
+                "SELECT * FROM candidate_onboarding_submissions WHERE status = ? ORDER BY id DESC",
+                (sf,),
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM candidate_onboarding_submissions ORDER BY id DESC").fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def mark_candidate_onboarding_status(
+    sub_id: int,
+    status: str,
+    emp_id_assigned: str = "",
+    reviewed_by: str = "",
+    remarks: str = "",
+    db_file: Path | None = None,
+) -> None:
+    """Update status (Approved / Rejected) of a candidate onboarding submission after HR review."""
+    conn = get_connection(db_file)
+    try:
+        now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        conn.execute(
+            """
+            UPDATE candidate_onboarding_submissions
+            SET status = ?, emp_id_assigned = ?, reviewed_by = ?, reviewed_at = ?, remarks = ?
+            WHERE id = ?
+            """,
+            (status, (emp_id_assigned or "").strip(), (reviewed_by or "").strip(), now_s, (remarks or "").strip(), int(sub_id)),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def delete_candidate_onboarding_submission(sub_id: int, db_file: Path | None = None) -> None:
+    """Delete a candidate onboarding submission."""
+    conn = get_connection(db_file)
+    try:
+        conn.execute("DELETE FROM candidate_onboarding_submissions WHERE id = ?", (int(sub_id),))
+        conn.commit()
+    finally:
+        conn.close()

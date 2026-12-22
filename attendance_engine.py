@@ -2952,12 +2952,14 @@ def download_bulk_employee_template(out_path: str, policy: PolicyConfig | None =
         # Tab 3: KYC, Bank & Address
         "Aadhar (12 Digits)", "PAN (10 Chars)", "PF Applicable", "ESIC Applicable", "UAN No", "ESIC No", "MLWF LIN No",
         "Bank Name", "Branch", "Account No.", "IFSC Code", "New Bank A/C (Mar 26)", "New IFSC (Mar 26)",
-        "Permanent Address", "Present Address", "Comm. Address",
-        # Tab 4 & 5: Reviews, Category, Docs & Family Details
+        "Permanent Address", "Present Address", "Comm. Address", "Address as per Aadhar",
+        # Tab 4 & 5: Reviews, Category, Docs, Form Details & Family Details
         "Employee Category", "Internship End Date (DD-MMM-YYYY)", "Stipend Amount",
         "3 Months Review (DD-MMM-YYYY)", "3M Conducted", "6 Months Review (DD-MMM-YYYY)", "6M Conducted",
         "Confirmation Date (DD-MMM-YYYY)", "Qualification", "Educational Docs",
         "Original Doc / Return", "File Allocation", "Old Emp ID", "Family Details",
+        "Form Date (DD-MMM-YYYY)", "Physical Disability", "Education Details",
+        "Previous Employment", "Training Details", "Reference Details", "Submitted Docs Checklist",
     ]
     hdr_fill = PatternFill(start_color="1F4E79", end_color="1F4E79", fill_type="solid")
     hdr_font = Font(bold=True, color="FFFFFF")
@@ -2977,15 +2979,16 @@ def download_bulk_employee_template(out_path: str, policy: PolicyConfig | None =
         14: 24, 15: 24, 16: 18, 17: 18, 18: 18, 19: 12, 20: 14, 21: 12, 22: 24, 23: 18, 24: 16, 25: 16,
         26: 18, 27: 18, 28: 26, 29: 26, 30: 22, 31: 18, 32: 18,
         33: 18, 34: 16, 35: 14, 36: 15, 37: 16, 38: 16, 39: 16,
-        40: 22, 41: 18, 42: 20, 43: 16, 44: 22, 45: 16, 46: 32, 47: 32, 48: 32,
-        49: 20, 50: 28, 51: 16, 52: 26, 53: 14, 54: 26, 55: 14, 56: 26, 57: 22, 58: 26, 59: 24, 60: 20, 61: 14, 62: 42,
+        40: 22, 41: 18, 42: 20, 43: 16, 44: 22, 45: 16, 46: 32, 47: 32, 48: 32, 49: 32,
+        50: 20, 51: 28, 52: 16, 53: 26, 54: 14, 55: 26, 56: 14, 57: 26, 58: 22, 59: 26, 60: 24, 61: 20, 62: 14, 63: 42,
+        64: 20, 65: 24, 66: 44, 67: 44, 68: 44, 69: 44, 70: 36,
     }
     for col_idx, w in widths.items():
         ws.column_dimensions[get_column_letter(col_idx)].width = w
     ws.freeze_panes = "D2"
 
     # Format ID / phone / account / Aadhar columns as text for rows 2..500
-    text_cols = (2, 26, 27, 32, 33, 37, 38, 42, 44, 61)
+    text_cols = (2, 26, 27, 32, 33, 37, 38, 42, 44, 62)
     for r in range(2, 501):
         for tc in text_cols:
             ws.cell(row=r, column=tc).number_format = "@"
@@ -3011,8 +3014,8 @@ def download_bulk_employee_template(out_path: str, policy: PolicyConfig | None =
         ("U", "A+,A-,B+,B-,O+,O-,AB+,AB-"),
         ("AI", "YES,NO"),
         ("AJ", "YES,NO"),
-        ("BA", "Pending,Yes,No"),
-        ("BC", "Pending,Yes,No"),
+        ("BB", "Pending,Yes,No"),
+        ("BD", "Pending,Yes,No"),
     ]
     for col_ltr, csv_vals in static_dvs:
         dv = DataValidation(type="list", formula1=f'"{csv_vals}"', allow_blank=True)
@@ -3035,7 +3038,7 @@ def download_bulk_employee_template(out_path: str, policy: PolicyConfig | None =
             (23, "commitment", None),
             (24, "salary_type", None),
             (31, "relation", None),
-            (49, "employee_category", None),
+            (50, "employee_category", None),
         ]
         for lk_idx, (target_col_idx, cat, extra_def) in enumerate(lookup_cols, start=1):
             opts = [str(x).strip() for x in (get_hr_lookup_options(cat, extra_defaults=extra_def) or []) if str(x).strip()]
@@ -3148,6 +3151,7 @@ def process_bulk_employee_file(
         ("permanent_address", ("permanent address",), False),
         ("present_address", ("present address",), False),
         ("comm_address", ("comm. address", "comm address"), False),
+        ("aadhar_address", ("address as per aadhar", "aadhar address"), False),
         ("employee_category", ("employee category",), False),
         ("internship_end_date", ("internship end date",), True),
         ("stipend_amount", ("stipend amount", "stipend"), False),
@@ -3162,6 +3166,13 @@ def process_bulk_employee_file(
         ("file_allocation", ("file allocation",), False),
         ("old_emp_id", ("old emp id",), False),
         ("family_details", ("family details",), False),
+        ("form_date", ("form date",), True),
+        ("physical_disability", ("physical disability",), False),
+        ("education_details", ("education details",), False),
+        ("previous_employment", ("previous employment",), False),
+        ("training_details", ("training details",), False),
+        ("reference_details", ("reference details",), False),
+        ("submitted_docs_checklist", ("submitted docs checklist",), False),
     ]
     try:
         if "Bulk_Employees" in wb_in.sheetnames:
@@ -5981,6 +5992,28 @@ def _map_hr_header_to_field(norm_h: str) -> str:
         return "comm_address"
     if "file allocation" in norm_h:
         return "file_allocation"
+    if "employee category" in norm_h:
+        return "employee_category"
+    if "internship end" in norm_h:
+        return "internship_end_date"
+    if "stipend" in norm_h:
+        return "stipend_amount"
+    if "form date" in norm_h:
+        return "form_date"
+    if "address as per aadhar" in norm_h or "aadhar address" in norm_h:
+        return "aadhar_address"
+    if "physical disability" in norm_h:
+        return "physical_disability"
+    if "education details" in norm_h:
+        return "education_details"
+    if "previous employment" in norm_h:
+        return "previous_employment"
+    if "training details" in norm_h:
+        return "training_details"
+    if "reference details" in norm_h:
+        return "reference_details"
+    if "submitted docs checklist" in norm_h:
+        return "submitted_docs_checklist"
     return ""
 
 
@@ -6258,6 +6291,9 @@ _HR_EXPORT_HEADERS = [
     "Account No.", "IFSC Code", "New bank A/C no. (Mar 26)", "New IFSC (Mar.26)",
     "Permanent Address As per Aadhar(Pin Code Mandatory)", "Present Address\n(Pin Code Mandatory)",
     "Address for Communication\n(Pin Code Mandatory)", "File Allocation", "Age in Organisation",
+    "Employee Category", "Internship End Date", "Stipend Amount", "Form Date",
+    "Address as per Aadhar", "Physical Disability", "Education Details",
+    "Previous Employment", "Training Details", "Reference Details", "Submitted Docs Checklist",
 ]
 
 
@@ -6373,6 +6409,17 @@ def export_hr_master_workbook(
                 rec.get("comm_address", ""),
                 rec.get("file_allocation", ""),
                 f'=IF(M{idx}="","",DATEDIF(M{idx},IF(N{idx}="",TODAY(),N{idx}),"Y")&"Y "&DATEDIF(M{idx},IF(N{idx}="",TODAY(),N{idx}),"YM")&"M")',
+                rec.get("employee_category", ""),
+                _dt_or_blank(str(rec.get("internship_end_date") or "")),
+                rec.get("stipend_amount", ""),
+                _dt_or_blank(str(rec.get("form_date") or "")),
+                rec.get("aadhar_address", ""),
+                rec.get("physical_disability", ""),
+                rec.get("education_details", ""),
+                rec.get("previous_employment", ""),
+                rec.get("training_details", ""),
+                rec.get("reference_details", ""),
+                rec.get("submitted_docs_checklist", ""),
             ]
             for c_idx, val in enumerate(vals, start=1):
                 c = ws.cell(row=idx, column=c_idx, value=val)
@@ -7067,3 +7114,448 @@ def export_custom_employee_master_report(
 
     wb.save(out_path)
     return {"out_path": out_path, "rows": len(filtered), "fields": len(cols)}
+
+
+# ---------------------------------------------------------------------------
+# Employee Personal Data Form PDF Generator (iAm/HR/F-08/26022026, 4 Pages)
+# ---------------------------------------------------------------------------
+def _pdf_esc_str(txt: str) -> str:
+    s = str(txt or "").replace("\r", " ").replace("\n", " ")
+    s = s.encode("latin-1", "replace").decode("latin-1")
+    return s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+
+def _build_multipage_pdf(pages_cmds: list[list[str]], out_path: str) -> str:
+    """Write a multi-page A4 (595x842) PDF using Helvetica (/F1) & Helvetica-Bold (/F2)."""
+    objs: list[bytes] = []
+    n_pages = len(pages_cmds)
+    # 1: Catalog, 2: Pages, 3: F1, 4: F2, then pairs of (Page, Content)
+    page_ids = [5 + i * 2 for i in range(n_pages)]
+    kids_str = " ".join(f"{pid} 0 R" for pid in page_ids)
+    objs.append(b"<< /Type /Catalog /Pages 2 0 R >>")
+    objs.append(f"<< /Type /Pages /Kids [{kids_str}] /Count {n_pages} >>".encode("ascii"))
+    objs.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    objs.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>")
+
+    for i, cmds in enumerate(pages_cmds):
+        p_id = 5 + i * 2
+        c_id = p_id + 1
+        stream_bytes = "\n".join(cmds).encode("latin-1", "replace")
+        objs.append(
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
+            f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents {c_id} 0 R >>".encode("ascii")
+        )
+        objs.append(
+            f"<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii")
+            + stream_bytes
+            + b"\nendstream"
+        )
+
+    buf = bytearray(b"%PDF-1.4\n")
+    offsets: list[int] = [0]
+    for idx, body in enumerate(objs, start=1):
+        offsets.append(len(buf))
+        buf.extend(f"{idx} 0 obj\n".encode("ascii"))
+        buf.extend(body)
+        buf.extend(b"\nendobj\n")
+    xref_pos = len(buf)
+    buf.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets[1:]:
+        buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    buf.extend(
+        f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii")
+    )
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    Path(out_path).write_bytes(bytes(buf))
+    return out_path
+
+
+def _parse_pipe_rows(raw: str, max_rows: int, n_cols: int) -> list[list[str]]:
+    out: list[list[str]] = []
+    for ln in [x.strip() for x in re.split(r"[;\n]+", raw or "") if x.strip()][:max_rows]:
+        parts = [p.strip() for p in ln.split("|")]
+        while len(parts) < n_cols:
+            parts.append("")
+        out.append(parts[:n_cols])
+    return out
+
+
+def generate_personal_data_form_pdf(rec: dict[str, object], out_path: str) -> str:
+    """Generate the 4-page Employee Personal Data Form (iAm/HR/F-08/26022026) PDF in exact format."""
+    def _g(k: str, default: str = "") -> str:
+        return str(rec.get(k) or default).strip()
+
+    def _draw_rect(cmds: list[str], x: float, y: float, w: float, h: float, fill_rgb: tuple[float, float, float] | None = None) -> None:
+        if fill_rgb:
+            r, g, b = fill_rgb
+            cmds.append(f"{r:.2f} {g:.2f} {b:.2f} rg {x:.1f} {y:.1f} {w:.1f} {h:.1f} re f")
+        cmds.append(f"0 0 0 RG 0.6 w {x:.1f} {y:.1f} {w:.1f} {h:.1f} re S")
+
+    def _draw_txt(cmds: list[str], x: float, y: float, txt: str, size: float = 8.0, bold: bool = False, max_ch: int = 85) -> None:
+        t = _g_str = str(txt or "")[:max_ch]
+        fn = "/F2" if bold else "/F1"
+        cmds.append(f"0 0 0 rg BT {fn} {size:.1f} Tf {x:.1f} {y:.1f} Td ({_pdf_esc_str(t)}) Tj ET")
+
+    def _draw_company_header(cmds: list[str], page_no: int) -> None:
+        y_top = 758.0
+        h_box = 56.0
+        col_w = 543.0 / 3.0
+        blocks = [
+            ("Integrated Active Monitoring Pvt. Ltd.", "1st Floor, Block No: 27,", "Electronic Co-Operative Estate Ltd,", "Opp City Pride, Pune-Satara Road, Pune - 411 009"),
+            ("KIAM Intl Pvt. Ltd.", "1st Floor, Block No: 27,", "Electronic Co-Operative Estate Ltd,", "Opp City Pride, Pune-Satara Road, Pune - 411 009"),
+            ("IESG Labs Pvt. Ltd." if page_no < 4 else "TagID Solutions Pvt. Ltd.",
+             "2nd Floor, Block No: 27," if page_no < 4 else "5th Floor, Flat No 21, Orion Building,",
+             "Electronic Co-Operative Estate Ltd," if page_no < 4 else "Omer Park, Bhulabhai Desai Road,",
+             "Opp City Pride, Pune-Satara Road, Pune - 411 009" if page_no < 4 else "August Kranti Marg, Mumbai - 400036"),
+        ]
+        for idx_b, (nm, l1, l2, l3) in enumerate(blocks):
+            bx = 26.0 + idx_b * col_w
+            _draw_rect(cmds, bx, y_top, col_w, h_box)
+            _draw_txt(cmds, bx + 5, y_top + 43, nm, size=7.5, bold=True, max_ch=38)
+            _draw_txt(cmds, bx + 5, y_top + 32, l1, size=6.8, max_ch=40)
+            _draw_txt(cmds, bx + 5, y_top + 22, l2, size=6.8, max_ch=40)
+            _draw_txt(cmds, bx + 5, y_top + 12, l3, size=6.5, max_ch=44)
+        _draw_txt(cmds, 28, 30, f"Page {page_no} of 4", size=7.5)
+        _draw_txt(cmds, 445, 30, "iAm/HR/F-08/26022026", size=7.5)
+
+    # Calculate age if DOB is available
+    dob_iso = parse_dmy_to_iso(_g("dob")) or _g("dob")
+    dob_disp = fmt_dmy(dob_iso) or _g("dob")
+    age_s = ""
+    if dob_iso:
+        try:
+            d_b = dt_mod.date.fromisoformat(dob_iso)
+            td = dt_mod.date.today()
+            age_y = td.year - d_b.year - ((td.month, td.day) < (d_b.month, d_b.day))
+            age_s = f"{age_y} Yrs"
+        except ValueError:
+            pass
+    doj_disp = fmt_dmy(_g("doj")) or _g("doj")
+    form_dt_disp = fmt_dmy(_g("form_date")) or _g("form_date") or dt_mod.date.today().strftime("%d-%b-%Y")
+
+    # ---------------- PAGE 1 ----------------
+    p1: list[str] = []
+    _draw_company_header(p1, 1)
+    _draw_txt(p1, 225, 742, "Employee Personal Data Form", size=10.5, bold=True)
+    _draw_rect(p1, 26, 722, 543, 15, (0.85, 0.85, 0.85))
+    _draw_txt(p1, 238, 726, "PERSONAL INFORMATION", size=9.0, bold=True)
+    _draw_rect(p1, 26, 706, 543, 15, (0.93, 0.93, 0.93))
+    _draw_txt(p1, 255, 710, "Office Use Only", size=8.5, bold=True)
+
+    office_rows = [
+        ("Company", _g("company"), "Emp ID", _g("raw_emp_id") or _g("emp_id")),
+        ("Department", _g("department"), "Location", _g("location") or _g("base_location")),
+        ("Designation", _g("designation"), "", ""),
+        ("Reporting Manager", _g("reporting_manager"), "", ""),
+        ("PF Applicability", _g("pf_applicable"), "", ""),
+        ("ESIC Applicability", _g("esic_applicable"), "", ""),
+    ]
+    y = 691.0
+    for l1, v1, l2, v2 in office_rows:
+        _draw_rect(p1, 26, y, 105, 15)
+        _draw_rect(p1, 131, y, 175, 15)
+        _draw_rect(p1, 306, y, 85, 15)
+        _draw_rect(p1, 391, y, 178, 15)
+        _draw_txt(p1, 30, y + 4, l1, size=7.5, bold=True)
+        _draw_txt(p1, 135, y + 4, v1, size=7.8, max_ch=32)
+        _draw_txt(p1, 310, y + 4, l2, size=7.5, bold=True)
+        _draw_txt(p1, 395, y + 4, v2, size=7.8, max_ch=32)
+        y -= 15.0
+
+    # Form Date + Applicant Info
+    y -= 4.0
+    _draw_rect(p1, 26, y, 240, 15)
+    _draw_rect(p1, 266, y, 90, 15, (1.0, 1.0, 0.45))
+    _draw_rect(p1, 356, y, 213, 15)
+    _draw_txt(p1, 270, y + 4, "Date", size=7.5, bold=True)
+    _draw_txt(p1, 360, y + 4, form_dt_disp, size=7.8)
+    y -= 15.0
+
+    for lbl, val in (
+        ("Name of the Applicant (As per Aadhar)", _g("emp_name_aadhar") or _g("mis_name")),
+        ("Father's Name/Husband Name ( For Nomination )", _g("father_husband_name")),
+        ("Date of Birth & Age", f"{dob_disp}  ({age_s})" if age_s else dob_disp),
+    ):
+        _draw_rect(p1, 26, y, 240, 15)
+        _draw_rect(p1, 266, y, 303, 15)
+        _draw_txt(p1, 30, y + 4, lbl, size=7.2, bold=True)
+        _draw_txt(p1, 270, y + 4, val, size=7.8, max_ch=52)
+        y -= 15.0
+
+    for l1, v1, l2, v2 in (
+        ("E-Mail", _g("email_personal") or _g("email_official"), "Contact No", _g("mobile_personal") or _g("mobile_official")),
+        ("Joining Date", doj_disp, "Marital Status", _g("marital_status")),
+    ):
+        _draw_rect(p1, 26, y, 105, 15)
+        _draw_rect(p1, 131, y, 135, 15)
+        _draw_rect(p1, 266, y, 90, 15)
+        _draw_rect(p1, 356, y, 213, 15)
+        _draw_txt(p1, 30, y + 4, l1, size=7.5, bold=True)
+        _draw_txt(p1, 135, y + 4, v1, size=7.5, max_ch=24)
+        _draw_txt(p1, 270, y + 4, l2, size=7.5, bold=True)
+        _draw_txt(p1, 360, y + 4, v2, size=7.5, max_ch=34)
+        y -= 15.0
+
+    # Permanent & Communication Address
+    y -= 36.0
+    _draw_rect(p1, 26, y, 240, 36)
+    _draw_rect(p1, 266, y, 303, 36)
+    _draw_txt(p1, 30, y + 26, "Permanent Address:", size=7.2, bold=True)
+    _draw_txt(p1, 30, y + 14, _g("permanent_address")[:48], size=7.2, max_ch=48)
+    _draw_txt(p1, 30, y + 4, _g("permanent_address")[48:96], size=7.2, max_ch=48)
+    _draw_txt(p1, 270, y + 26, "Communication Address:", size=7.2, bold=True)
+    _draw_txt(p1, 270, y + 14, (_g("comm_address") or _g("present_address"))[:55], size=7.2, max_ch=55)
+    _draw_txt(p1, 270, y + 4, (_g("comm_address") or _g("present_address"))[55:110], size=7.2, max_ch=55)
+
+    # Address as per Aadhar + Aadhar/PAN/UAN/ESIC
+    y -= 58.0
+    _draw_rect(p1, 26, y, 240, 58)
+    _draw_rect(p1, 266, y, 303, 58)
+    _draw_txt(p1, 30, y + 48, "Address as per Aadhar:", size=7.2, bold=True)
+    aa_addr = _g("aadhar_address") or _g("permanent_address")
+    _draw_txt(p1, 30, y + 34, aa_addr[:48], size=7.2, max_ch=48)
+    _draw_txt(p1, 30, y + 22, aa_addr[48:96], size=7.2, max_ch=48)
+    _draw_txt(p1, 270, y + 45, f"Aadhar No :  {_g('aadhar_no')}", size=7.5, bold=True, max_ch=45)
+    _draw_txt(p1, 270, y + 32, f"PAN No    :  {_g('pan_no')}", size=7.5, bold=True, max_ch=45)
+    _draw_txt(p1, 270, y + 19, f"UAN No    :  {_g('uan_no')}", size=7.5, bold=True, max_ch=45)
+    _draw_txt(p1, 270, y + 6, f"ESIC No   :  {_g('esic_no')}", size=7.5, bold=True, max_ch=45)
+
+    # Gender/Blood/Disability/Emergency + Bank
+    for l1, v1, l2, v2 in (
+        ("Gender", _g("gender"), "Bank Name :", _g("bank_name")),
+        ("Blood Group", _g("blood_group"), "Bank Account No :", _g("account_no")),
+        ("Physical disability (if any):", _g("physical_disability") or "None", "IFSC Code :", _g("ifsc_code")),
+        ("Emergency Contact Name", _g("emergency_contact_name"), "Bank Branch :", _g("branch")),
+        ("Emergency Contact Relation", _g("emergency_contact_relation"), "Emergency Contact Number", _g("emergency_contact_number")),
+    ):
+        y -= 15.0
+        _draw_rect(p1, 26, y, 105, 15)
+        _draw_rect(p1, 131, y, 135, 15)
+        _draw_rect(p1, 266, y, 90, 15)
+        _draw_rect(p1, 356, y, 213, 15)
+        _draw_txt(p1, 30, y + 4, l1, size=7.0, bold=True)
+        _draw_txt(p1, 135, y + 4, v1, size=7.5, max_ch=24)
+        _draw_txt(p1, 270, y + 4, l2, size=7.0, bold=True)
+        _draw_txt(p1, 360, y + 4, v2, size=7.5, max_ch=34)
+
+    # EDUCATIONAL INFORMATION (5 rows)
+    y -= 20.0
+    _draw_rect(p1, 26, y, 543, 15, (0.85, 0.85, 0.85))
+    _draw_txt(p1, 232, y + 4, "EDUCATIONAL INFORMATION", size=8.5, bold=True)
+    edu_cols = [("Course", 100), ("Institute Name", 165), ("Place", 95), ("Year Of Passing", 85), ("Percentage / Grade", 98)]
+    y -= 16.0
+    cx = 26.0
+    for h_t, cw in edu_cols:
+        _draw_rect(p1, cx, y, cw, 16, (0.93, 0.93, 0.93))
+        _draw_txt(p1, cx + 4, y + 5, h_t, size=7.5, bold=True)
+        cx += cw
+    edu_rows = _parse_pipe_rows(_g("education_details"), 5, 5)
+    if not edu_rows and _g("highest_qualification"):
+        edu_rows = [[_g("highest_qualification"), "", "", "", ""]]
+    for ri in range(5):
+        y -= 15.0
+        vals = edu_rows[ri] if ri < len(edu_rows) else ["", "", "", "", ""]
+        cx = 26.0
+        for ci, (_, cw) in enumerate(edu_cols):
+            _draw_rect(p1, cx, y, cw, 15)
+            _draw_txt(p1, cx + 4, y + 4, vals[ci], size=7.2, max_ch=int(cw / 4.5))
+            cx += cw
+
+    # ---------------- PAGE 2 ----------------
+    p2: list[str] = []
+    _draw_company_header(p2, 2)
+    y = 720.0
+    _draw_rect(p2, 26, y, 543, 16, (0.85, 0.85, 0.85))
+    _draw_txt(p2, 222, y + 4, "PREVIOUS EMPLOYMENT DETAILS", size=8.5, bold=True)
+    emp_cols = [("Company Name", 190), ("Designation", 155), ("Years of Experience", 98), ("Salary Drawn", 100)]
+    y -= 18.0
+    cx = 26.0
+    for h_t, cw in emp_cols:
+        _draw_rect(p2, cx, y, cw, 18, (0.93, 0.93, 0.93))
+        _draw_txt(p2, cx + 4, y + 5, h_t, size=7.8, bold=True)
+        cx += cw
+    prev_rows = _parse_pipe_rows(_g("previous_employment"), 7, 4)
+    for ri in range(7):
+        y -= 24.0
+        vals = prev_rows[ri] if ri < len(prev_rows) else ["", "", "", ""]
+        cx = 26.0
+        for ci, (_, cw) in enumerate(emp_cols):
+            _draw_rect(p2, cx, y, cw, 24)
+            _draw_txt(p2, cx + 4, y + 8, vals[ci], size=7.5, max_ch=int(cw / 4.5))
+            cx += cw
+
+    y -= 30.0
+    _draw_rect(p2, 26, y, 543, 16, (0.85, 0.85, 0.85))
+    _draw_txt(p2, 224, y + 4, "TRAINING PROGRAM ATTENDED", size=8.5, bold=True)
+    trn_cols = [("Training Topic", 260), ("Duration", 120), ("Certificate No (If any)", 163)]
+    y -= 18.0
+    cx = 26.0
+    for h_t, cw in trn_cols:
+        _draw_rect(p2, cx, y, cw, 18, (0.93, 0.93, 0.93))
+        _draw_txt(p2, cx + 4, y + 5, h_t, size=7.8, bold=True)
+        cx += cw
+    trn_rows = _parse_pipe_rows(_g("training_details"), 7, 3)
+    for ri in range(7):
+        y -= 24.0
+        vals = trn_rows[ri] if ri < len(trn_rows) else ["", "", ""]
+        cx = 26.0
+        for ci, (_, cw) in enumerate(trn_cols):
+            _draw_rect(p2, cx, y, cw, 24)
+            _draw_txt(p2, cx + 4, y + 8, vals[ci], size=7.5, max_ch=int(cw / 4.5))
+            cx += cw
+
+    # ---------------- PAGE 3 ----------------
+    p3: list[str] = []
+    _draw_company_header(p3, 3)
+    _draw_txt(p3, 28, 738, "References quote along with Designation & contact number-:", size=8.0, bold=True)
+    ref_rows = _parse_pipe_rows(_g("reference_details"), 4, 5)
+    ref_titles = ("HR Manager", "Reporting Manager", "Colleague 1", "Colleague 2")
+    ref_map: dict[str, list[str]] = {}
+    for idx_r, rr in enumerate(ref_rows):
+        key = rr[0] if rr[0] in ref_titles else ref_titles[idx_r]
+        ref_map[key] = rr[1:5] if rr[0] in ref_titles else rr[:4]
+
+    positions = [(26.0, 646.0, "HR Manager"), (306.0, 646.0, "Reporting Manager"), (26.0, 548.0, "Colleague 1"), (306.0, 548.0, "Colleague 2")]
+    for rx, ry, r_title in positions:
+        _draw_rect(p3, rx, ry + 64, 263, 16, (0.35, 0.72, 0.78))
+        _draw_txt(p3, rx + 85, ry + 68, r_title, size=8.0, bold=True)
+        r_vals = ref_map.get(r_title, ["", "", "", ""])
+        for fi, f_lbl in enumerate(("Name:", "Designation:", "E-Mail:", "Contact No:")):
+            fy = ry + 48 - fi * 16
+            _draw_rect(p3, rx, fy, 75, 16)
+            _draw_rect(p3, rx + 75, fy, 188, 16)
+            _draw_txt(p3, rx + 4, fy + 4, f_lbl, size=7.2, bold=True)
+            _draw_txt(p3, rx + 79, fy + 4, r_vals[fi] if fi < len(r_vals) else "", size=7.3, max_ch=34)
+
+    app_nm = _g("emp_name_aadhar") or _g("mis_name") or "__________________________"
+    _draw_txt(p3, 28, 510, f"I, {app_nm}, am joining Integrated Active Monitoring Pvt. Ltd./ KIAM Intl Pvt. Ltd/IESG Labs Pvt. Ltd./TagID Pvt. Ltd.", size=7.8, bold=True, max_ch=110)
+    _draw_txt(p3, 28, 494, f"from {doj_disp or '___ / ___ / ____'}. I have agreed to the terms of training/employment/contract discussed. I have furnished all information above to the best of", size=7.5, max_ch=120)
+    _draw_txt(p3, 235, 480, "my knowledge and ability.", size=7.5, bold=True)
+
+    for cx, cw, h_t, v_t in ((26, 181, "Applicant Name", app_nm), (207, 181, "Applicant Signature", ""), (388, 181, "Date", form_dt_disp)):
+        _draw_rect(p3, cx, 446, cw, 16, (0.93, 0.93, 0.93))
+        _draw_rect(p3, cx, 418, cw, 28)
+        _draw_txt(p3, cx + 45, 450, h_t, size=7.8, bold=True)
+        _draw_txt(p3, cx + 8, 428, v_t, size=7.8, max_ch=30)
+
+    _draw_rect(p3, 26, 384, 543, 14, (0.93, 0.93, 0.93))
+    _draw_txt(p3, 175, 387, "FAMILY DETAILS ((Parents/ brother/ sister/ spouse/ children):", size=7.8, bold=True)
+    fam_cols = [("Sr. No", 42), ("Name As per Aadhar", 145), ("Contact Number", 95), ("DOB As per Aadhar", 85), ("Relationship", 85), ("Occupation", 91)]
+    fy = 364.0
+    cx = 26.0
+    for h_t, cw in fam_cols:
+        _draw_rect(p3, cx, fy, cw, 20, (0.95, 0.95, 0.95))
+        _draw_txt(p3, cx + 4, fy + 6, h_t, size=7.2, bold=True)
+        cx += cw
+    fam_rows = _parse_pipe_rows(_g("family_details"), 7, 7)
+    for ri in range(7):
+        fy -= 22.0
+        fr = fam_rows[ri] if ri < len(fam_rows) else ["", "", "", "", "", "", ""]
+        disp_fr = [str(ri + 1), fr[0], fr[1], fmt_dmy(fr[2]) or fr[2], fr[3], fr[6] if len(fr) > 6 else ""]
+        cx = 26.0
+        for ci, (_, cw) in enumerate(fam_cols):
+            _draw_rect(p3, cx, fy, cw, 22)
+            _draw_txt(p3, cx + 4, fy + 7, disp_fr[ci], size=7.2, max_ch=int(cw / 4.5))
+            cx += cw
+
+    # ---------------- PAGE 4 ----------------
+    p4: list[str] = []
+    _draw_company_header(p4, 4)
+    _draw_txt(p4, 28, 732, "Please submit the following documents-", size=8.5, bold=True)
+    chk_raw = _g("submitted_docs_checklist").lower()
+    checklist_items = [
+        "Latest updated CV",
+        "Address Proof [MSEB bill/ Ration card/Passport]",
+        "Photo identity proof [License/ Passport]",
+        "Birth date certificate",
+        "PAN Xerox",
+        "Graduation/ Diploma certificate",
+        "HSC",
+        "SSC",
+        "Certificate of any other courses done",
+        "Last salary slip from previous employer",
+        "Experience & Relieving letter from previous employer",
+        "2 color passport size photos",
+    ]
+    cy = 716.0
+    for item in checklist_items:
+        checked = item.lower().split("[")[0].strip() in chk_raw or any(w in chk_raw for w in item.lower().split() if len(w) > 3)
+        mark = "[X]" if (chk_raw and checked) else "[ ]"
+        _draw_txt(p4, 34, cy, f"{mark}  {item}", size=8.0, max_ch=75)
+        cy -= 13.5
+
+    cy -= 14.0
+    _draw_rect(p4, 26, cy, 543, 18, (0.85, 0.85, 0.85))
+    _draw_txt(p4, 210, cy + 5, "DOCUMENT TO BE SUBMITTED BY APPLICANT", size=8.2, bold=True)
+    sub_rows = [
+        ("Copy of Educational Certificate", _g("educational_docs")),
+        ("Address Proof", _g("aadhar_address") or _g("permanent_address")),
+        ("Copy of Experience Certificate", _g("original_doc_submitted")),
+        ("", ""),
+        ("", ""),
+    ]
+    for l_t, v_t in sub_rows:
+        cy -= 18.0
+        _draw_rect(p4, 26, cy, 271.5, 18)
+        _draw_rect(p4, 297.5, cy, 271.5, 18)
+        _draw_txt(p4, 30, cy + 5, l_t, size=7.5, bold=True)
+        _draw_txt(p4, 302, cy + 5, v_t, size=7.5, max_ch=50)
+
+    return _build_multipage_pdf([p1, p2, p3, p4], out_path)
+
+
+def generate_personal_data_forms_from_excel(excel_path: str, out_dir: str) -> dict[str, object]:
+    """Read an Excel workbook (HR Master or Bulk format) and generate 4-page Personal Data Form PDFs."""
+    wb = openpyxl.load_workbook(excel_path, data_only=True, read_only=True)
+    out_p = Path(out_dir)
+    out_p.mkdir(parents=True, exist_ok=True)
+    generated: list[str] = []
+    try:
+        for ws in wb.worksheets:
+            if ws.title.strip().lower() in {"instructions", "summary", "emp count", "_lookups", "employee_list"}:
+                continue
+            rows_iter = ws.iter_rows(values_only=True)
+            header_row = next(rows_iter, None)
+            if not header_row:
+                continue
+            col_map: dict[int, str] = {}
+            for idx, hv in enumerate(header_row):
+                nh = _norm_hr_header(hv)
+                fld = _map_hr_header_to_field(nh)
+                if not fld:
+                    if nh in ("mis name", "name"):
+                        fld = "emp_name_aadhar"
+                    elif nh in ("e-mail", "email"):
+                        fld = "email_official"
+                    elif nh == "base location":
+                        fld = "location"
+                if fld:
+                    col_map[idx] = fld
+            if "raw_emp_id" not in col_map.values() and "emp_name_aadhar" not in col_map.values():
+                continue
+            for r_vals in rows_iter:
+                if not r_vals:
+                    continue
+                rec: dict[str, object] = {}
+                for ci, fk in col_map.items():
+                    if ci < len(r_vals) and r_vals[ci] is not None:
+                        v = r_vals[ci]
+                        if fk in ("dob", "doj", "date_of_exit", "form_date"):
+                            rec[fk] = _parse_excel_date_str(v)
+                        else:
+                            rec[fk] = str(v).strip()
+                if "excel_company" in rec and not rec.get("company"):
+                    rec["company"] = rec.pop("excel_company")
+                eid = str(rec.get("raw_emp_id") or "").strip()
+                nm = str(rec.get("emp_name_aadhar") or "").strip()
+                if not eid and not nm:
+                    continue
+                safe_name = re.sub(r"[^A-Za-z0-9_-]+", "_", f"{eid}_{nm}").strip("_") or f"emp_{len(generated)+1}"
+                pdf_file = str(out_p / f"Personal_Data_Form_{safe_name}.pdf")
+                generate_personal_data_form_pdf(rec, pdf_file)
+                generated.append(pdf_file)
+    finally:
+        wb.close()
+    if not generated:
+        raise ValueError("No employee rows found in the selected Excel file.")
+    return {"count": len(generated), "out_dir": str(out_p), "files": generated}
