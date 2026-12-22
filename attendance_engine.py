@@ -1281,16 +1281,23 @@ def _write_out_sheets(
     fills: dict[str, PatternFill],
     efsr_ds: EFSRDataset | None = None,
 ) -> list[str]:
-    """Write either 3 company sheets (IAM, KIAM, IESG) for ALL or a single sheet."""
+    """Write company sheets for all available companies (from DB/Master) for ALL or a single sheet."""
     not_in_master: list[str] = []
     if company == "ALL":
-        company_order = ["IAM", "KIAM", "IESG"]
+        try:
+            dyn_comps = [c.strip().upper() for c in (get_company_codes() or []) if c.strip() and c.strip().upper() != "NONE"]
+        except Exception:
+            dyn_comps = []
+        company_order = dyn_comps or ["IAM", "KIAM", "IESG"]
         grouped: dict[str, list[dict[str, object]]] = {c: [] for c in company_order}
         extra: list[dict[str, object]] = []
         for b in blocks:
             rec = b["rec"]
             c_tag = rec[5].strip().upper() if rec else ""
-            if c_tag in grouped:
+            if c_tag and c_tag != "NONE":
+                if c_tag not in grouped:
+                    grouped[c_tag] = []
+                    company_order.append(c_tag)
                 grouped[c_tag].append(b)
             else:
                 extra.append(b)
@@ -1749,6 +1756,65 @@ def update_finalised_attendance(
             wb_fin, row_map, type_col_map, dup_keys, excl_set, target_set, master_map, policy, log,
         )
 
+        # Auto-detect & add mapped employees (including newly created companies) if missing from wb_fin
+        _sheet_by_comp: dict[str, tuple[object, dict[int, int], int]] = {}
+        for _ws_f, _hdr_f, _cs_f in sheets_fin:
+            _fd_f = _find_day_header(_ws_f, mo, yr)
+            if _fd_f:
+                _sheet_by_comp[_ws_f.title.strip().upper()] = (_ws_f, _fd_f[1], _cs_f)
+
+        def _ensure_mapped_row_in_fin(emp_code_s: str) -> bool:
+            _nid = norm_id(emp_code_s)
+            _k = key_id(emp_code_s)
+            if _k in row_map or _k in dup_keys:
+                return _k in row_map
+            _rec = master_map.get(_nid)
+            if not _rec:
+                return False
+            _ctag = _rec[5].strip().upper()
+            if not _ctag or _ctag == "NONE":
+                return False
+            if _ctag not in _sheet_by_comp:
+                _new_ws = wb_fin.create_sheet(_ctag[:31])
+                _write_attendance_sheet(
+                    _new_ws, [], _ctag, yr, mo, eff_hi, days_in_mo,
+                    {d: 10 + d for d in range(1, days_in_mo + 1)}, policy, ph_set, master_map, dept_rules_map, fills, [],
+                    efsr_ds=efsr_ds,
+                )
+                _fd_n = _find_day_header(_new_ws, mo, yr)
+                _cs_n = 10 + days_in_mo
+                if _fd_n:
+                    _sheet_by_comp[_ctag] = (_new_ws, _fd_n[1], _cs_n)
+                    sheets_fin.append((_new_ws, 4, _cs_n))
+                    type_col_map[id(_new_ws)] = 7
+                log(f"Auto-created sheet '{_ctag}' in finalised workbook for mapped employee(s).")
+            if _ctag not in _sheet_by_comp:
+                return False
+            _ws_t, _f_day_t, _cs_t = _sheet_by_comp[_ctag]
+            _fdc_t = min(_f_day_t.values()) if _f_day_t else 10
+            _last_r = 5
+            for _rr in range(6, _ws_t.max_row + 1):
+                if _cell_text(_ws_t, _rr, 2).strip():
+                    _last_r = _rr
+            _nr = _last_r + 1
+            _ws_t.cell(row=_nr, column=1, value=_nr - 5)
+            _id_c = _ws_t.cell(row=_nr, column=2, value=_rec[3] or emp_code_s)
+            _id_c.number_format = "@"
+            _ws_t.cell(row=_nr, column=3, value=_rec[1])
+            _ws_t.cell(row=_nr, column=4, value=_rec[0])
+            _ws_t.cell(row=_nr, column=5, value=_rec[2])
+            _ws_t.cell(row=_nr, column=6, value=_ctag)
+            _ws_t.cell(row=_nr, column=7, value=_rec[4] or "ESSL")
+            if _fdc_t >= 9:
+                _ws_t.cell(row=_nr, column=8, value=_rec[6])
+            if _fdc_t >= 10:
+                _ws_t.cell(row=_nr, column=9, value=_rec[9])
+            _write_summary_formulas(_ws_t, _nr, _fdc_t, _cs_t - 1, _cs_t)
+            _ws_t.cell(row=_nr, column=_cs_t + 6, value=0)
+            row_map[_k] = (_ws_t, _nr, _f_day_t)
+            _log_sheet_change(wb_fin, "AUTO_ADD", emp_code_s, _rec[0], f"Auto-added mapped employee to {_ctag} row {_nr}")
+            return True
+
         for src, hdr_row, name_col, s_day_col, s_max_day in parsed_sheets:
             for r in range(hdr_row + 1, src.max_row + 1):
                 t = _cell_text(src, r, name_col).strip()
@@ -1770,7 +1836,10 @@ def update_finalised_attendance(
                 if k in dup_keys:
                     dup_skipped += 1
                     continue
-                if k not in row_map or k in done_ids:
+                if k not in row_map:
+                    if not _ensure_mapped_row_in_fin(code):
+                        continue
+                if k in done_ids:
                     continue
 
                 done_ids.add(k)
@@ -4059,12 +4128,19 @@ def import_register_to_db(
     db_file: Path | None = None,
     log_cb: Callable[[str], None] | None = None,
     wb=None,
+    policy: PolicyConfig | None = None,
 ) -> dict[str, object]:
     """Import all daily statuses and proof comments from an attendance register into SQLite."""
     owns_wb = wb is None
     if owns_wb:
         wb = openpyxl.load_workbook(sheet_path, data_only=True)
-    master_map = merged_master(policy)
+    if policy is None:
+        try:
+            from config_store import load_config as _lc
+            policy = _lc()
+        except Exception:
+            policy = None
+    master_map = merged_master(policy) if policy is not None else {}
     try:
         sheets = _iter_attendance_sheets(wb)
         if not sheets:
@@ -4072,7 +4148,7 @@ def import_register_to_db(
         db_rows: list[tuple] = []
         emp_count = 0
         mo, yr = 0, 0
-        for ws, _, col_sum in sheets:
+        for ws, hdr_r, col_sum in sheets:
             s_mo, s_yr = _sheet_month_year(ws)
             if mo == 0:
                 mo, yr = s_mo, s_yr
@@ -4080,17 +4156,43 @@ def import_register_to_db(
             fdc = _first_day_col(ws)
             max_d = min(days_in_mo, max(1, col_sum - fdc))
 
+            # Detect column positions from Row 4 headers so shifted sheets never corrupt DB
+            hdr_map: dict[str, int] = {}
+            for cc in range(1, max(12, fdc)):
+                ht = _cell_text(ws, hdr_r, cc).strip().lower()
+                if ht:
+                    hdr_map[ht] = cc
+            c_id = next((v for k, v in hdr_map.items() if "emp id" in k or k == "id"), 2)
+            c_dept = next((v for k, v in hdr_map.items() if "dept" in k or "department" in k), 3)
+            c_mis = next((v for k, v in hdr_map.items() if "mis name" in k or k == "name"), 4)
+            c_essl = next((v for k, v in hdr_map.items() if "essl" in k), 5)
+            c_comp = next((v for k, v in hdr_map.items() if "company" in k), 6)
+            c_reg = next((v for k, v in hdr_map.items() if "region" in k), 8)
+            c_sch = next((v for k, v in hdr_map.items() if "scheme" in k), 9)
+            try:
+                valid_comps = {c.strip().upper() for c in (get_company_codes() or []) if c.strip()}
+            except Exception:
+                valid_comps = {"IAM", "KIAM", "IESG", "AVS", "TAGID"}
+
             for r in range(6, ws.max_row + 1):
-                raw_id = _cell_text(ws, r, 2).strip()
+                raw_id = _cell_text(ws, r, c_id).strip()
                 nid = norm_id(raw_id)
                 if not nid:
                     continue
                 emp_count += 1
-                dept = _cell_text(ws, r, 3).strip()
-                name = _cell_text(ws, r, 4).strip() or _cell_text(ws, r, 5).strip()
-                comp = _cell_text(ws, r, 6).strip()
-                region = _cell_text(ws, r, 8).strip() if fdc >= 9 else ""
-                scheme = _cell_text(ws, r, 9).strip() if fdc >= 10 else ""
+                m_rec = master_map.get(nid)
+                dept = _cell_text(ws, r, c_dept).strip() or (m_rec[1] if m_rec else "")
+                name = _cell_text(ws, r, c_mis).strip() or _cell_text(ws, r, c_essl).strip()
+                if m_rec and (not name or "/" in name or name.upper() in ("PUNE", "MH", "MUMBAI")):
+                    name = m_rec[0] or m_rec[2] or name
+                comp = _cell_text(ws, r, c_comp).strip().upper()
+                if comp not in valid_comps:
+                    if m_rec and m_rec[5].strip().upper() in valid_comps:
+                        comp = m_rec[5].strip().upper()
+                    elif ws.title.strip().upper() in valid_comps:
+                        comp = ws.title.strip().upper()
+                region = (_cell_text(ws, r, c_reg).strip() if fdc >= 9 else "") or (m_rec[6] if m_rec else "")
+                scheme = (_cell_text(ws, r, c_sch).strip() if fdc >= 10 else "") or (m_rec[9] if m_rec else "")
                 for d in range(1, max_d + 1):
                     c = (fdc - 1) + d
                     cel = ws.cell(row=r, column=c)
