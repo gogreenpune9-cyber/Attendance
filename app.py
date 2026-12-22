@@ -5743,6 +5743,9 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         for row in self.mail_scan_rows:
             nid_r = norm_id(row.get("emp_id", ""))
             rec_m = mst.get(nid_r)
+            raw_nm = str(row.get("name") or "").strip()
+            if rec_m and (not raw_nm or "/" in raw_nm):
+                row["name"] = rec_m[0] or rec_m[2] or raw_nm
             scheme = (rec_m[9] if rec_m else "") or ""
             mgr = str((hr_map.get(nid_r) or {}).get("reporting_manager") or "").strip()
             row["reporting_manager"] = mgr

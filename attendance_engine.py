@@ -2434,6 +2434,7 @@ def apply_sandwich_to_row(
 def load_sheet_employees_multi(sheet_path: str) -> list[tuple[str, int, str, str, str, str]]:
     """Return list of (sheet_title, row, emp_id, name, dept, company) across all attendance sheets."""
     wb = openpyxl.load_workbook(sheet_path, data_only=True)
+    master_map = merged_master(policy)
     try:
         sheets = _iter_attendance_sheets(wb)
         if not sheets:
@@ -3977,6 +3978,7 @@ def scan_attendance_for_emails(
         raise ValueError("Select at least one status code to scan.")
 
     wb = openpyxl.load_workbook(sheet_path, data_only=True)
+    master_map = merged_master(policy)
     try:
         sheets = _iter_attendance_sheets(wb)
         if not sheets:
@@ -4005,6 +4007,11 @@ def scan_attendance_for_emails(
                     continue
                 dept = _cell_text(ws, r, 3).strip()
                 name = _cell_text(ws, r, 4).strip() or _cell_text(ws, r, 5).strip()
+                m_rec = master_map.get(norm_id(emp_id))
+                if m_rec and (not name or "/" in name or name.upper() in ("PUNE", "MH", "MUMBAI")):
+                    name = m_rec[0] or m_rec[2] or name
+                if m_rec and not dept:
+                    dept = m_rec[1]
                 comp = _cell_text(ws, r, 6).strip() or ws.title
 
                 counts: dict[str, int] = {}
@@ -4057,6 +4064,7 @@ def import_register_to_db(
     owns_wb = wb is None
     if owns_wb:
         wb = openpyxl.load_workbook(sheet_path, data_only=True)
+    master_map = merged_master(policy)
     try:
         sheets = _iter_attendance_sheets(wb)
         if not sheets:
@@ -5434,6 +5442,7 @@ def upload_final_attendance_to_db(
     if not p.exists() or p.suffix.lower() not in (".xlsx", ".xlsm"):
         raise ValueError("Final attendance file must be an existing .xlsx or .xlsm workbook.")
     wb = openpyxl.load_workbook(sheet_path, data_only=True)
+    master_map = merged_master(policy)
     try:
         ws, _, _ = _get_attendance_sheet(wb)
         det_mo, det_yr = _sheet_month_year(ws)
