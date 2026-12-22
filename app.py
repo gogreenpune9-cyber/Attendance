@@ -589,7 +589,7 @@ class AttendanceApp(tk.Tk):
             style="Secondary.TButton",
             command=self._toggle_theme,
         )
-        self.theme_btn.pack(side="right", padx=(6, 18))
+        self.theme_btn.pack(side="right", padx=(2, 10))
         ttk.Button(
             header,
             text="Check Updates",
@@ -3562,32 +3562,36 @@ class AttendanceApp(tk.Tk):
             self._mst_st_btns[st_key] = b_st
 
         bulk_frm = ttk.Frame(wrap, style="Card.TFrame")
-        bulk_frm.pack(side="bottom", fill="x", pady=(8, 0))
+        bulk_frm.pack(side="bottom", fill="x", pady=(4, 0))
         ttk.Label(bulk_frm, text="Bulk & HR Master:", style="Muted.TLabel").pack(side="left")
         ttk.Button(
             bulk_frm, text="Bulk Upload (.xlsx)", style="Primary.TButton", command=self._run_bulk_upload,
-        ).pack(side="right", padx=(6, 0))
+        ).pack(side="right", padx=(4, 0))
         ttk.Button(
             bulk_frm, text="Download Bulk Template (.xlsx)", style="Secondary.TButton", command=self._download_bulk_template,
         ).pack(side="right")
         ttk.Button(
             bulk_frm, text="Download Master & LEFT (.xlsx)", style="Secondary.TButton", command=self._download_master_and_left,
-        ).pack(side="right", padx=(0, 6))
+        ).pack(side="right", padx=(0, 4))
         ttk.Button(
             bulk_frm, text="Export HR Master (.xlsx)", style="Secondary.TButton", command=self._export_hr_master_excel,
-        ).pack(side="right", padx=(0, 6))
+        ).pack(side="right", padx=(0, 4))
         ttk.Button(
             bulk_frm, text="Import HR Master (.xlsx)", style="Secondary.TButton", command=self._import_hr_master_excel,
-        ).pack(side="right", padx=(0, 6))
+        ).pack(side="right", padx=(0, 4))
+
+        form_frm = ttk.Frame(wrap, style="Card.TFrame")
+        form_frm.pack(side="bottom", fill="x", pady=(6, 0))
+        ttk.Label(form_frm, text="Onboarding & Forms:", style="Muted.TLabel").pack(side="left")
         ttk.Button(
-            bulk_frm, text="Personal Data Form (.pdf)...", style="Secondary.TButton", command=self._open_personal_data_form_dialog,
+            form_frm, text="Personal Data Form (.pdf)...", style="Secondary.TButton", command=self._open_personal_data_form_dialog,
         ).pack(side="left", padx=(8, 0))
         ttk.Button(
-            bulk_frm, text="Candidate Onboarding Link...", style="Secondary.TButton", command=self._open_candidate_onboarding_dialog,
+            form_frm, text="Candidate Onboarding Link...", style="Secondary.TButton", command=self._open_candidate_onboarding_dialog,
         ).pack(side="left", padx=(6, 0))
 
         bot = ttk.Frame(wrap, style="Card.TFrame")
-        bot.pack(side="bottom", fill="x", pady=(8, 0))
+        bot.pack(side="bottom", fill="x", pady=(6, 0))
         bot.columnconfigure(1, weight=1)
         ttk.Label(bot, text="Attendance Sheet (optional):", style="Card.TLabel").grid(row=0, column=0, sticky="w")
         ttk.Entry(bot, textvariable=self.mst_sheet_var).grid(row=0, column=1, sticky="ew", padx=8)
@@ -3604,21 +3608,24 @@ class AttendanceApp(tk.Tk):
         ttk.Button(
             bot_acts, text="Employee Statement (.xlsx)", style="Secondary.TButton",
             command=self._export_selected_emp_statement,
-        ).pack(side="left", padx=(0, 6))
+        ).pack(side="left")
+
+        bot_acts2 = ttk.Frame(bot, style="Card.TFrame")
+        bot_acts2.grid(row=2, column=0, columnspan=3, sticky="w", pady=(4, 0))
         ttk.Button(
-            bot_acts, text="Reviews & Confirmations...", style="Primary.TButton",
+            bot_acts2, text="Reviews & Confirmations...", style="Primary.TButton",
             command=self._open_hr_reviews_confirmations_dialog,
         ).pack(side="left", padx=(0, 6))
         ttk.Button(
-            bot_acts, text="Internship Alerts...", style="Secondary.TButton",
+            bot_acts2, text="Internship Alerts...", style="Secondary.TButton",
             command=self._open_internship_alerts_dialog,
         ).pack(side="left", padx=(0, 6))
         ttk.Button(
-            bot_acts, text="Transfer Employee...", style="Secondary.TButton",
+            bot_acts2, text="Transfer Employee...", style="Secondary.TButton",
             command=self._open_transfer_employee_dialog,
         ).pack(side="left", padx=(0, 6))
         ttk.Button(
-            bot_acts, text="Custom Report (.xlsx)...", style="Secondary.TButton",
+            bot_acts2, text="Custom Report (.xlsx)...", style="Secondary.TButton",
             command=self._open_custom_emp_report_dialog,
         ).pack(side="left")
 
@@ -3952,10 +3959,14 @@ class AttendanceApp(tk.Tk):
         ttk.Button(btns, text="Add Employee", style="Primary.TButton", command=on_save).pack(side="right")
 
         dlg.update_idletasks()
-        w = max(480, dlg.winfo_reqwidth() + 20)
-        h = dlg.winfo_reqheight() + 12
-        dlg.geometry(f"{w}x{h}")
-        dlg.minsize(w, h)
+        sw = max(800, dlg.winfo_screenwidth())
+        sh = max(600, dlg.winfo_screenheight())
+        w = min(max(760, dlg.winfo_reqwidth() + 20), sw - 60)
+        h = min(max(560, dlg.winfo_reqheight() + 12), sh - 80)
+        px = max(0, (sw - w) // 2)
+        py = max(0, (sh - h) // 2)
+        dlg.geometry(f"{w}x{h}+{px}+{py}")
+        dlg.minsize(min(w, 680), min(h, 500))
 
     def _open_edit_employee_dialog(self) -> None:
         if len(self.mst_checked_ids) >= 2:
@@ -4092,10 +4103,14 @@ class AttendanceApp(tk.Tk):
         ttk.Button(btns, text="Cancel", style="Secondary.TButton", command=dlg.destroy).pack(side="left", padx=6)
 
         dlg.update_idletasks()
-        w = max(480, dlg.winfo_reqwidth() + 20)
-        h = dlg.winfo_reqheight() + 12
-        dlg.geometry(f"{w}x{h}")
-        dlg.minsize(w, h)
+        sw = max(800, dlg.winfo_screenwidth())
+        sh = max(600, dlg.winfo_screenheight())
+        w = min(max(760, dlg.winfo_reqwidth() + 20), sw - 60)
+        h = min(max(560, dlg.winfo_reqheight() + 12), sh - 80)
+        px = max(0, (sw - w) // 2)
+        py = max(0, (sh - h) // 2)
+        dlg.geometry(f"{w}x{h}+{px}+{py}")
+        dlg.minsize(min(w, 680), min(h, 500))
 
     def _open_bulk_edit_employees_dialog(self) -> None:
         checked_nids = sorted(self.mst_checked_ids)
@@ -6608,12 +6623,18 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         dlg: tk.Toplevel,
         width: int | None = None,
         height: int | None = None,
-        allow_minmax: bool = False,
+        allow_minmax: bool = True,
     ) -> None:
-        """Attach transient + grab_set safely (unless allow_minmax=True), set geometry, and apply active theme."""
+        """Apply active theme, clamp to screen bounds, center, and enable Minimize/Maximize."""
         dlg.configure(bg=self._cur_theme()["bg_card"])
+        sw = max(800, dlg.winfo_screenwidth())
+        sh = max(600, dlg.winfo_screenheight())
         if width and height:
-            dlg.geometry(f"{int(width)}x{int(height)}")
+            w = min(int(width), sw - 60)
+            h = min(int(height), sh - 80)
+            px = max(0, (sw - w) // 2)
+            py = max(0, (sh - h) // 2)
+            dlg.geometry(f"{w}x{h}+{px}+{py}")
         if allow_minmax:
             dlg.resizable(True, True)
             return
@@ -10001,10 +10022,14 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         ttk.Button(bf, text="Cancel", style="Secondary.TButton", command=dlg.destroy).pack(side="right", padx=(6, 0))
         ttk.Button(bf, text="Save & Sync to DB", style="Primary.TButton", command=_save).pack(side="right")
         dlg.update_idletasks()
-        rw = max(680, dlg.winfo_reqwidth() + 20)
-        rh = max(580, dlg.winfo_reqheight() + 20)
-        dlg.minsize(rw, rh)
-        dlg.geometry(f"{rw}x{rh}")
+        sw = max(800, dlg.winfo_screenwidth())
+        sh = max(600, dlg.winfo_screenheight())
+        rw = min(max(780, dlg.winfo_reqwidth() + 20), sw - 60)
+        rh = min(max(580, dlg.winfo_reqheight() + 20), sh - 80)
+        px = max(0, (sw - rw) // 2)
+        py = max(0, (sh - rh) // 2)
+        dlg.minsize(min(rw, 680), min(rh, 520))
+        dlg.geometry(f"{rw}x{rh}+{px}+{py}")
 
     def _export_company_mapping(self) -> None:
         master_map = merged_master(self.policy)
@@ -10073,6 +10098,19 @@ document.getElementById("btnCopy").addEventListener("click", function(){
             pass
 
     def _on_app_close(self) -> None:
+        try:
+            proc = getattr(self, "_onb_cf_proc", None)
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+        except Exception:
+            pass
+        try:
+            srv = getattr(self, "_onb_http_server", None)
+            if srv is not None:
+                srv.shutdown()
+                srv.server_close()
+        except Exception:
+            pass
         try:
             if get_mirror_db_setting() or detect_nextcloud_db_conflicts():
                 sync_db_safe(archive_conflicts=True)
