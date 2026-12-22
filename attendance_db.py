@@ -506,6 +506,8 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
             file_allocation TEXT NOT NULL DEFAULT '',
             old_emp_id TEXT NOT NULL DEFAULT '',
             validation_flags TEXT NOT NULL DEFAULT '',
+            employee_category TEXT NOT NULL DEFAULT '',
+            internship_end_date TEXT NOT NULL DEFAULT '',
             updated_at TEXT NOT NULL DEFAULT '',
             updated_by TEXT NOT NULL DEFAULT ''
         )
@@ -703,8 +705,20 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
         "CREATE INDEX IF NOT EXISTS idx_loan_ovr_lid_ym ON salary_loan_emi_overrides(loan_id, year_month)",
     ):
         conn.execute(idx_sql)
+    # Safe column migrations for hr_master_details
+    _hr_cols_now = {r[1] for r in conn.execute("PRAGMA table_info(hr_master_details)").fetchall()}
+    for _col_n, _col_def in (
+        ("employee_category", "TEXT NOT NULL DEFAULT ''"),
+        ("internship_end_date", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        if _col_n not in _hr_cols_now:
+            conn.execute(f"ALTER TABLE hr_master_details ADD COLUMN {_col_n} {_col_def}")
     conn.commit()
     _INITIALIZED_DBS.add(cache_key)
+    try:
+        migrate_scheme_to_employee_category(target)
+    except Exception:
+        pass
     return conn
 
 
@@ -3585,7 +3599,9 @@ _HR_DETAIL_COLS = (
     "review_3m_date", "review_3m_conducted", "review_6m_date", "review_6m_conducted",
     "confirmation_date", "bank_name", "branch", "account_no", "ifsc_code",
     "new_bank_ac", "new_ifsc", "permanent_address", "present_address", "comm_address",
-    "file_allocation", "old_emp_id", "validation_flags", "updated_at", "updated_by",
+    "file_allocation", "old_emp_id", "validation_flags",
+    "employee_category", "internship_end_date",
+    "updated_at", "updated_by",
 )
 
 
@@ -4379,6 +4395,148 @@ def add_hr_lookup_value(
         conn.close()
 
 
+def calc_internship_end_date(doj_iso: str, category: str) -> str:
+    """Calculate Internship End Date = (DOJ + N months) - 1 day for 2/3/6 Month Intern categories."""
+    s = str(doj_iso or "").strip()[:10]
+    cat = str(category or "").strip().lower()
+    if not s or len(s) < 10 or "intern" not in cat:
+        return ""
+    months = 0
+    if "6" in cat:
+        months = 6
+    elif "3" in cat:
+        months = 3
+    elif "2" in cat:
+        months = 2
+    if months <= 0:
+        return ""
+    try:
+        d = dt_mod.date.fromisoformat(s)
+    except ValueError:
+        return ""
+    import calendar as _cal
+    tot_m = d.month - 1 + months
+    ny = d.year + tot_m // 12
+    nm = tot_m % 12 + 1
+    nd = min(d.day, _cal.monthrange(ny, nm)[1])
+    end_d = dt_mod.date(ny, nm, nd) - dt_mod.timedelta(days=1)
+    return end_d.isoformat()
+
+
+_SCHEME_CANONICAL_ONLY = {"cmykpy", "trainee"}
+
+
+def _normalize_emp_category(raw_val: str) -> str:
+    s = (raw_val or "").strip()
+    low = s.lower()
+    if not s:
+        return ""
+    if "6" in low and "intern" in low:
+        return "6 Month Intern"
+    if "3" in low and "intern" in low:
+        return "3 Month Intern"
+    if "2" in low and "intern" in low:
+        return "2 Month Intern"
+    if "intern" in low:
+        return "Intern"
+    if "consultant" in low:
+        return "Consultant"
+    return s
+
+
+def migrate_scheme_to_employee_category(db_file: Path | None = None) -> int:
+    """One-time safe migration: move intern/consultant/legacy values out of Scheme into employee_category."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    moved = 0
+    try:
+        rows = conn.execute(
+            "SELECT emp_id, doj, scheme_other_status, employee_category, internship_end_date FROM hr_master_details"
+        ).fetchall()
+        for r in rows:
+            sch = str(r["scheme_other_status"] or "").strip()
+            cat = str(r["employee_category"] or "").strip()
+            end_d = str(r["internship_end_date"] or "").strip()
+            if sch and sch.lower() not in _SCHEME_CANONICAL_ONLY:
+                low = sch.lower()
+                new_cat = cat
+                if any(k in low for k in ("intern", "consultant")):
+                    new_cat = _normalize_emp_category(sch)
+                new_end = end_d or calc_internship_end_date(str(r["doj"] or ""), new_cat)
+                conn.execute(
+                    "UPDATE hr_master_details SET employee_category = ?, internship_end_date = ?, scheme_other_status = '' WHERE emp_id = ?",
+                    (new_cat, new_end, r["emp_id"]),
+                )
+                moved += 1
+            elif cat and not end_d:
+                new_end = calc_internship_end_date(str(r["doj"] or ""), cat)
+                if new_end:
+                    conn.execute(
+                        "UPDATE hr_master_details SET internship_end_date = ? WHERE emp_id = ?",
+                        (new_end, r["emp_id"]),
+                    )
+        for mr in conn.execute("SELECT emp_id, scheme FROM master_employees WHERE scheme != ''").fetchall():
+            ms = str(mr["scheme"] or "").strip()
+            if ms.lower() not in _SCHEME_CANONICAL_ONLY and (
+                any(k in ms.lower() for k in ("intern", "consultant", "hold", "transfer")) or ms.isdigit()
+            ):
+                conn.execute("UPDATE master_employees SET scheme = '' WHERE emp_id = ?", (mr["emp_id"],))
+        for lv in conn.execute("SELECT value FROM hr_lookup_values WHERE category = 'scheme'").fetchall():
+            v = str(lv["value"] or "").strip()
+            if v.lower() not in _SCHEME_CANONICAL_ONLY and (
+                any(k in v.lower() for k in ("intern", "consultant", "hold", "transfer")) or v.isdigit()
+            ):
+                conn.execute("DELETE FROM hr_lookup_values WHERE category = 'scheme' AND value = ?", (v,))
+        conn.commit()
+        return moved
+    finally:
+        conn.close()
+
+
+def get_due_internship_completions(
+    ref_date: dt_mod.date | None = None,
+    within_days: int = 30,
+    db_file: Path | None = None,
+) -> list[dict[str, object]]:
+    """Return active interns whose Internship End Date is overdue or due within `within_days`."""
+    ref = ref_date or dt_mod.date.today()
+    cutoff = (ref + dt_mod.timedelta(days=int(within_days))).isoformat()
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute(
+            """
+            SELECT h.emp_id, h.raw_emp_id, h.emp_name_aadhar, h.company, h.department,
+                   h.designation, h.reporting_manager, h.doj, h.employee_category,
+                   h.internship_end_date, h.email_official, h.email_personal
+              FROM hr_master_details h
+             WHERE COALESCE(h.is_left, 0) = 0
+               AND (LOWER(h.employee_category) LIKE '%intern%' OR h.internship_end_date != '')
+             ORDER BY h.internship_end_date ASC, h.emp_name_aadhar COLLATE NOCASE
+            """
+        ).fetchall()
+        out: list[dict[str, object]] = []
+        for r in rows:
+            d = dict(r)
+            end_s = str(d.get("internship_end_date") or "").strip()[:10]
+            if not end_s:
+                end_s = calc_internship_end_date(str(d.get("doj") or ""), str(d.get("employee_category") or ""))
+            if not end_s:
+                continue
+            if end_s <= cutoff:
+                try:
+                    days_left = (dt_mod.date.fromisoformat(end_s) - ref).days
+                except ValueError:
+                    days_left = 0
+                d["internship_end_date"] = end_s
+                d["days_remaining"] = days_left
+                d["status_label"] = f"Overdue ({abs(days_left)}d)" if days_left < 0 else ("Due Today" if days_left == 0 else f"Due in {days_left}d")
+                out.append(d)
+        return out
+    finally:
+        conn.close()
+
+
 def get_hr_lookup_options(
     category: str,
     extra_defaults: list[str] | None = None,
@@ -4386,7 +4544,13 @@ def get_hr_lookup_options(
 ) -> list[str]:
     """Return sorted distinct lookup values from hr_lookup_values + master_employees + hr_master_details."""
     cat = (category or "").strip().lower()
-    vals: set[str] = {str(x).strip() for x in (extra_defaults or []) if str(x).strip()}
+    builtin_defaults = {
+        "scheme": ["CMYKPY", "Trainee"],
+        "employee_category": ["2 Month Intern", "3 Month Intern", "6 Month Intern", "Intern", "Consultant"],
+        "salary_type": ["Consolidated", "On Roll"],
+        "relation": ["Father", "Mother", "Spouse", "Brother", "Sister", "Son", "Daughter", "Guardian", "Friend", "Relative", "Other"],
+    }.get(cat, [])
+    vals: set[str] = {str(x).strip() for x in (list(builtin_defaults) + list(extra_defaults or [])) if str(x).strip()}
     conn = get_connection(db_file)
     try:
         for (v,) in conn.execute("SELECT value FROM hr_lookup_values WHERE category = ?", (cat,)).fetchall():
@@ -4403,6 +4567,15 @@ def get_hr_lookup_options(
             "scheme": [
                 "SELECT DISTINCT scheme FROM master_employees WHERE scheme != ''",
                 "SELECT DISTINCT scheme_other_status FROM hr_master_details WHERE scheme_other_status != ''",
+            ],
+            "employee_category": [
+                "SELECT DISTINCT employee_category FROM hr_master_details WHERE employee_category != ''",
+            ],
+            "salary_type": [
+                "SELECT DISTINCT salary_type FROM hr_master_details WHERE salary_type != ''",
+            ],
+            "commitment": [
+                "SELECT DISTINCT commitment FROM hr_master_details WHERE commitment != ''",
             ],
             "region": [
                 "SELECT DISTINCT region FROM master_employees WHERE region != ''",
@@ -4421,7 +4594,11 @@ def get_hr_lookup_options(
         for q in col_queries:
             for (v,) in conn.execute(q).fetchall():
                 if v and str(v).strip():
-                    vals.add(str(v).strip())
+                    vs = str(v).strip()
+                    if cat == "scheme" and vs.lower() not in _SCHEME_CANONICAL_ONLY:
+                        if any(k in vs.lower() for k in ("intern", "consultant", "hold", "transfer")) or vs.isdigit():
+                            continue
+                    vals.add(vs)
     finally:
         conn.close()
     return sorted(vals, key=lambda s: s.lower())
@@ -4705,7 +4882,13 @@ def get_hr_lookup_options(
 ) -> list[str]:
     """Return sorted distinct lookup values from hr_lookup_values + master_employees + hr_master_details."""
     cat = (category or "").strip().lower()
-    vals: set[str] = {str(x).strip() for x in (extra_defaults or []) if str(x).strip()}
+    builtin_defaults = {
+        "scheme": ["CMYKPY", "Trainee"],
+        "employee_category": ["2 Month Intern", "3 Month Intern", "6 Month Intern", "Intern", "Consultant"],
+        "salary_type": ["Consolidated", "On Roll"],
+        "relation": ["Father", "Mother", "Spouse", "Brother", "Sister", "Son", "Daughter", "Guardian", "Friend", "Relative", "Other"],
+    }.get(cat, [])
+    vals: set[str] = {str(x).strip() for x in (list(builtin_defaults) + list(extra_defaults or [])) if str(x).strip()}
     conn = get_connection(db_file)
     try:
         for (v,) in conn.execute("SELECT value FROM hr_lookup_values WHERE category = ?", (cat,)).fetchall():
@@ -4722,6 +4905,15 @@ def get_hr_lookup_options(
             "scheme": [
                 "SELECT DISTINCT scheme FROM master_employees WHERE scheme != ''",
                 "SELECT DISTINCT scheme_other_status FROM hr_master_details WHERE scheme_other_status != ''",
+            ],
+            "employee_category": [
+                "SELECT DISTINCT employee_category FROM hr_master_details WHERE employee_category != ''",
+            ],
+            "salary_type": [
+                "SELECT DISTINCT salary_type FROM hr_master_details WHERE salary_type != ''",
+            ],
+            "commitment": [
+                "SELECT DISTINCT commitment FROM hr_master_details WHERE commitment != ''",
             ],
             "region": [
                 "SELECT DISTINCT region FROM master_employees WHERE region != ''",
@@ -4740,7 +4932,11 @@ def get_hr_lookup_options(
         for q in col_queries:
             for (v,) in conn.execute(q).fetchall():
                 if v and str(v).strip():
-                    vals.add(str(v).strip())
+                    vs = str(v).strip()
+                    if cat == "scheme" and vs.lower() not in _SCHEME_CANONICAL_ONLY:
+                        if any(k in vs.lower() for k in ("intern", "consultant", "hold", "transfer")) or vs.isdigit():
+                            continue
+                    vals.add(vs)
     finally:
         conn.close()
     return sorted(vals, key=lambda s: s.lower())

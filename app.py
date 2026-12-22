@@ -49,12 +49,14 @@ from attendance_db import (
     foreclose_salary_loan,
     generate_loan_amortization_schedule,
     backup_database_snapshot,
+    calc_internship_end_date,
     delete_salary_loan_emi_override,
     get_active_loans_for_employee,
     get_comp_off_summary,
     get_company_codes,
     get_db_dir_setting,
     get_db_left_ids,
+    get_due_internship_completions,
     get_due_reviews_and_confirmations,
     get_effective_loan_emi,
     get_employee_loan_summary,
@@ -3294,6 +3296,10 @@ class AttendanceApp(tk.Tk):
             command=self._open_hr_reviews_confirmations_dialog,
         ).pack(side="left", padx=(0, 6))
         ttk.Button(
+            bot_acts, text="Internship Alerts...", style="Secondary.TButton",
+            command=self._open_internship_alerts_dialog,
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
             bot_acts, text="Transfer Employee...", style="Secondary.TButton",
             command=self._open_transfer_employee_dialog,
         ).pack(side="left", padx=(0, 6))
@@ -3409,9 +3415,9 @@ class AttendanceApp(tk.Tk):
             if lbl == "Department:":
                 self._make_lookup_combo(frm, var, "department", allow_add=True).grid(row=idx, column=1, sticky="ew", padx=8, pady=3)
             elif lbl == "Region:":
-                self._make_lookup_combo(frm, var, "region").grid(row=idx, column=1, sticky="ew", padx=8, pady=3)
+                self._make_lookup_combo(frm, var, "region", allow_add=True).grid(row=idx, column=1, sticky="ew", padx=8, pady=3)
             elif lbl == "Base Location:":
-                self._make_lookup_combo(frm, var, "base_location").grid(row=idx, column=1, sticky="ew", padx=8, pady=3)
+                self._make_lookup_combo(frm, var, "base_location", allow_add=True).grid(row=idx, column=1, sticky="ew", padx=8, pady=3)
             else:
                 ttk.Entry(frm, textvariable=var).grid(row=idx, column=1, sticky="ew", padx=8, pady=3)
 
@@ -3441,7 +3447,7 @@ class AttendanceApp(tk.Tk):
         chk.grid(row=11, column=0, columnspan=2, sticky="w", pady=(6, 4))
 
         hr_vars: dict[str, tk.StringVar] = {}
-        _DATE_FLDS = {"doj", "dob", "review_3m_date", "review_6m_date", "confirmation_date"}
+        _DATE_FLDS = {"doj", "dob", "review_3m_date", "review_6m_date", "confirmation_date", "internship_end_date"}
         _STATIC_DD = {
             "gender": ["Male", "Female", "Other"],
             "marital_status": ["Single", "Married", "Widowed", "Divorced"],
@@ -3453,8 +3459,12 @@ class AttendanceApp(tk.Tk):
         }
         _LOOKUP_DD = {
             "designation": ("designation", True),
-            "reporting_manager": ("reporting_manager", False),
-            "location": ("location", False),
+            "reporting_manager": ("reporting_manager", True),
+            "location": ("location", True),
+            "commitment": ("commitment", True),
+            "salary_type": ("salary_type", True),
+            "emergency_contact_relation": ("relation", True),
+            "employee_category": ("employee_category", True),
         }
 
         def _build_add_hr_grid(parent_tab: ttk.Frame, spec: list[tuple[str, str]]) -> None:
@@ -3487,13 +3497,13 @@ class AttendanceApp(tk.Tk):
             ("mobile_personal", "Mobile (Personal):"), ("mobile_official", "Mobile (Official):"),
             ("email_personal", "E-mail (Personal):"), ("email_official", "E-mail (Official):"),
             ("emergency_contact_name", "Emergency Name:"), ("emergency_contact_relation", "Emergency Relation:"),
-            ("emergency_contact_number", "Emergency No.:"), ("family_details", "Family Details:"),
+            ("emergency_contact_number", "Emergency No.:"),
         ])
         r2_extra = 10
         ttk.Label(t2, text="Base Location:", style="Card.TLabel").grid(row=r2_extra, column=0, sticky="w", pady=3, padx=(4, 4))
-        self._make_lookup_combo(t2, v_base_loc, "base_location").grid(row=r2_extra, column=1, sticky="ew", pady=3, padx=(0, 8))
+        self._make_lookup_combo(t2, v_base_loc, "base_location", allow_add=True).grid(row=r2_extra, column=1, sticky="ew", pady=3, padx=(0, 8))
         ttk.Label(t2, text="Region:", style="Card.TLabel").grid(row=r2_extra, column=2, sticky="w", pady=3, padx=(4, 4))
-        self._make_lookup_combo(t2, v_region, "region").grid(row=r2_extra, column=3, sticky="ew", pady=3, padx=(0, 8))
+        self._make_lookup_combo(t2, v_region, "region", allow_add=True).grid(row=r2_extra, column=3, sticky="ew", pady=3, padx=(0, 8))
 
         t3 = ttk.Frame(nb, style="Card.TFrame", padding=12)
         nb.add(t3, text="3. KYC, Bank & Address")
@@ -3509,14 +3519,17 @@ class AttendanceApp(tk.Tk):
         ])
 
         t4 = ttk.Frame(nb, style="Card.TFrame", padding=12)
-        nb.add(t4, text="4. Reviews, Docs & Exit")
+        nb.add(t4, text="4. Reviews, Category & Docs")
         _build_add_hr_grid(t4, [
+            ("employee_category", "Employee Category:"), ("internship_end_date", "Internship End Date:"),
             ("review_3m_date", "3 Months Review:"), ("review_3m_conducted", "3M Conducted:"),
             ("review_6m_date", "6 Months Review:"), ("review_6m_conducted", "6M Conducted:"),
             ("confirmation_date", "Confirmation Date:"), ("highest_qualification", "Qualification:"),
             ("educational_docs", "Educational Docs:"), ("original_doc_submitted", "Original Doc / Return:"),
             ("file_allocation", "File Allocation:"), ("old_emp_id", "Old Emp ID:"),
         ])
+        self._wire_internship_autocalc(hr_vars)
+        get_family_str_add = self._build_family_details_tab(nb, "")
 
         def on_save() -> None:
             eid = v_id.get().strip()
@@ -3556,9 +3569,12 @@ class AttendanceApp(tk.Tk):
                 }
                 for fk, sv in hr_vars.items():
                     val_s = sv.get().strip()
-                    if fk in ("doj", "dob", "review_3m_date", "review_6m_date", "confirmation_date"):
+                    if fk in _DATE_FLDS:
                         val_s = parse_dmy_to_iso(val_s)
                     hr_rec[fk] = val_s
+                hr_rec["family_details"] = get_family_str_add()
+                if not hr_rec.get("internship_end_date") and hr_rec.get("doj") and hr_rec.get("employee_category"):
+                    hr_rec["internship_end_date"] = calc_internship_end_date(str(hr_rec["doj"]), str(hr_rec["employee_category"]))
                 if em and not hr_rec.get("email_official"):
                     hr_rec["email_official"] = em
                 doj_s = str(hr_rec.get("doj") or "").strip()
@@ -5792,6 +5808,196 @@ class AttendanceApp(tk.Tk):
             cur_tags = [t for t in tree.item(iid, "tags") if t not in ("_grid_even", "_grid_odd")]
             g_tag = "_grid_even" if (idx % 2 == 1) else "_grid_odd"
             tree.item(iid, tags=(g_tag, *cur_tags))
+
+    def _wire_internship_autocalc(self, hr_vars: dict[str, tk.StringVar]) -> None:
+        """Auto-calculate Internship End Date = (DOJ + 2/3/6 months) - 1 day when DOJ or Category changes."""
+        v_doj = hr_vars.get("doj")
+        v_cat = hr_vars.get("employee_category")
+        v_end = hr_vars.get("internship_end_date")
+        if not (v_doj and v_cat and v_end):
+            return
+
+        def _recalc(*_a) -> None:
+            doj_iso = parse_dmy_to_iso(v_doj.get().strip())
+            end_iso = calc_internship_end_date(doj_iso, v_cat.get().strip())
+            if end_iso:
+                v_end.set(fmt_dmy(end_iso))
+
+        v_doj.trace_add("write", _recalc)
+        v_cat.trace_add("write", _recalc)
+
+    def _build_family_details_tab(self, nb: ttk.Notebook, raw_family_str: str):
+        """Create a dedicated 'Family Details (Up to 7)' tab and return a getter returning serialized text."""
+        t_fam = ttk.Frame(nb, style="Card.TFrame", padding=10)
+        nb.add(t_fam, text="Family Details (Up to 7)")
+        ttk.Label(
+            t_fam,
+            text="Enter up to 7 family members (Name, Mobile Number, DOB, Relation):",
+            style="Muted.TLabel",
+        ).grid(row=0, column=0, columnspan=5, sticky="w", pady=(0, 8))
+        for ci, hdr_t in enumerate(("Sr", "Member Name", "Mobile Number", "DOB (DD-MMM-YYYY)", "Relation")):
+            ttk.Label(t_fam, text=hdr_t, style="Card.TLabel", font=("Segoe UI", 9, "bold")).grid(row=1, column=ci, sticky="w", padx=4, pady=2)
+        t_fam.columnconfigure(1, weight=2)
+        t_fam.columnconfigure(2, weight=1)
+        t_fam.columnconfigure(3, weight=1)
+        t_fam.columnconfigure(4, weight=1)
+
+        existing_lines = [x.strip() for x in re.split(r"[;\n]+", raw_family_str or "") if x.strip()]
+        fam_rows: list[tuple[tk.StringVar, tk.StringVar, tk.StringVar, tk.StringVar]] = []
+        for idx in range(7):
+            nm0 = mob0 = dob0 = rel0 = ""
+            if idx < len(existing_lines):
+                parts = [p.strip() for p in existing_lines[idx].split("|")]
+                if len(parts) < 2 and "-" in existing_lines[idx]:
+                    parts = [p.strip() for p in existing_lines[idx].split("-", 3)]
+                if len(parts) >= 1:
+                    nm0 = parts[0]
+                if len(parts) >= 2:
+                    mob0 = parts[1]
+                if len(parts) >= 3:
+                    dob0 = fmt_dmy(parts[2]) or parts[2]
+                if len(parts) >= 4:
+                    rel0 = parts[3]
+            v_nm = tk.StringVar(value=nm0)
+            v_mb = tk.StringVar(value=mob0)
+            v_db = tk.StringVar(value=dob0)
+            v_rl = tk.StringVar(value=rel0)
+            fam_rows.append((v_nm, v_mb, v_db, v_rl))
+            r_i = idx + 2
+            ttk.Label(t_fam, text=f"{idx + 1}.", style="Card.TLabel").grid(row=r_i, column=0, sticky="w", padx=4, pady=3)
+            ttk.Entry(t_fam, textvariable=v_nm).grid(row=r_i, column=1, sticky="ew", padx=4, pady=3)
+            ttk.Entry(t_fam, textvariable=v_mb, width=14).grid(row=r_i, column=2, sticky="ew", padx=4, pady=3)
+            self._make_date_entry(t_fam, v_db, width=13).grid(row=r_i, column=3, sticky="ew", padx=4, pady=3)
+            self._make_lookup_combo(t_fam, v_rl, "relation", allow_add=True, width=13).grid(row=r_i, column=4, sticky="ew", padx=4, pady=3)
+
+        def _get_family_str() -> str:
+            out_lines: list[str] = []
+            for v_nm, v_mb, v_db, v_rl in fam_rows:
+                nm_s = v_nm.get().strip()
+                mb_s = v_mb.get().strip()
+                db_s = parse_dmy_to_iso(v_db.get().strip()) or v_db.get().strip()
+                rl_s = v_rl.get().strip()
+                if any((nm_s, mb_s, db_s, rl_s)):
+                    out_lines.append(" | ".join((nm_s, mb_s, db_s, rl_s)))
+            return " ; ".join(out_lines)
+
+        return _get_family_str
+
+    def _open_internship_alerts_dialog(self) -> None:
+        """Show active interns nearing/past Internship End Date and send E-Mail alerts."""
+        dlg = tk.Toplevel(self)
+        dlg.title("Internship Completion Alerts & E-Mail Notification")
+        self._setup_modal_dialog(dlg, width=900, height=500, allow_minmax=True)
+        frm = ttk.Frame(dlg, style="Card.TFrame", padding=12)
+        frm.pack(fill="both", expand=True)
+
+        top = ttk.Frame(frm, style="Card.TFrame")
+        top.pack(fill="x", pady=(0, 8))
+        v_days = tk.StringVar(value="30")
+        v_to = tk.StringVar(value=str(self.policy.mail_settings.get("hr_to") or ""))
+        v_cc = tk.StringVar(value=str(self.policy.mail_settings.get("hr_cc") or ""))
+        ttk.Label(top, text="Due Within (Days):", style="Card.TLabel").pack(side="left")
+        ttk.Entry(top, textvariable=v_days, width=5).pack(side="left", padx=(4, 10))
+        ttk.Label(top, text="To E-mail(s):", style="Card.TLabel").pack(side="left")
+        ttk.Entry(top, textvariable=v_to, width=28).pack(side="left", padx=(4, 10), fill="x", expand=True)
+        ttk.Label(top, text="CC:", style="Card.TLabel").pack(side="left")
+        ttk.Entry(top, textvariable=v_cc, width=22).pack(side="left", padx=(4, 8))
+
+        cols = ("eid", "name", "comp", "dept", "cat", "mgr", "doj", "end_dt", "status")
+        tr = ttk.Treeview(frm, columns=cols, show="headings", style="Modern.Treeview")
+        for c, h, w in (
+            ("eid", "Emp ID", 68), ("name", "Intern Name", 170), ("comp", "Company", 70),
+            ("dept", "Department", 110), ("cat", "Category", 110), ("mgr", "Reporting Manager", 130),
+            ("doj", "DOJ", 88), ("end_dt", "Internship End", 96), ("status", "Status", 105),
+        ):
+            tr.heading(c, text=h)
+            tr.column(c, width=w, anchor="center" if c in ("eid", "comp", "doj", "end_dt") else "w")
+        tr.pack(fill="both", expand=True)
+
+        items_cache: list[dict[str, object]] = []
+
+        def _load() -> None:
+            nonlocal items_cache
+            for iid in tr.get_children():
+                tr.delete(iid)
+            try:
+                wd = int(v_days.get().strip() or 30)
+            except ValueError:
+                wd = 30
+            items_cache = get_due_internship_completions(within_days=wd)
+            for it in items_cache:
+                tr.insert("", "end", values=(
+                    it.get("raw_emp_id") or it.get("emp_id", ""),
+                    it.get("emp_name_aadhar", ""),
+                    it.get("company", ""),
+                    it.get("department", ""),
+                    it.get("employee_category", ""),
+                    it.get("reporting_manager", ""),
+                    fmt_dmy(str(it.get("doj") or "")),
+                    fmt_dmy(str(it.get("internship_end_date") or "")),
+                    it.get("status_label", ""),
+                ))
+            self._apply_tree_grid_stripes(tr)
+
+        ttk.Button(top, text="Refresh", style="Secondary.TButton", command=_load).pack(side="right")
+        _load()
+
+        def _send_mail() -> None:
+            to_s = v_to.get().strip()
+            if not to_s:
+                messagebox.showwarning("Recipient Required", "Enter one or more To E-mail IDs (separate with ; or ,).", parent=dlg)
+                return
+            if not items_cache:
+                messagebox.showinfo("No Due Internships", "No internships are due/overdue within the selected days.", parent=dlg)
+                return
+            today_s = dt_mod.date.today().strftime("%d-%b-%Y")
+            subj = f"Internship Completion Alert ({len(items_cache)} Due/Upcoming) - {today_s}"
+            lines = [f"Dear Team,\n\nThe following {len(items_cache)} intern(s) have reached or are approaching their Internship End Date:\n"]
+            rows_html = []
+            for idx_i, it in enumerate(items_cache, start=1):
+                lines.append(
+                    f"{idx_i}. {it.get('emp_name_aadhar')} ({it.get('raw_emp_id') or it.get('emp_id')}) | "
+                    f"{it.get('company')} | {it.get('employee_category')} | DOJ: {fmt_dmy(str(it.get('doj') or ''))} | "
+                    f"End Date: {fmt_dmy(str(it.get('internship_end_date') or ''))} | {it.get('status_label')} | Mgr: {it.get('reporting_manager') or '-'}"
+                )
+                rows_html.append(
+                    f"<tr><td>{idx_i}</td><td>{it.get('raw_emp_id') or it.get('emp_id')}</td>"
+                    f"<td><b>{it.get('emp_name_aadhar')}</b></td><td>{it.get('company')}</td>"
+                    f"<td>{it.get('employee_category')}</td><td>{it.get('reporting_manager') or '-'}</td>"
+                    f"<td>{fmt_dmy(str(it.get('doj') or ''))}</td>"
+                    f"<td><b>{fmt_dmy(str(it.get('internship_end_date') or ''))}</b></td>"
+                    f"<td>{it.get('status_label')}</td></tr>"
+                )
+            lines.append("\nPlease initiate completion / extension / conversion formalities.\n\nRegards,\nHR Operations")
+            plain = "\n".join(lines)
+            html = (
+                "<html><body style='font-family:Segoe UI,Arial,sans-serif;font-size:13px'>"
+                f"<h3 style='color:#1E3A8A'>Internship Completion Alert ({today_s})</h3>"
+                "<p>Dear Team,<br>The following intern(s) are due or approaching their Internship End Date:</p>"
+                "<table border='1' cellspacing='0' cellpadding='5' style='border-collapse:collapse;font-size:12px'>"
+                "<tr style='background:#1E3A8A;color:#FFFFFF'><th>Sr</th><th>Emp ID</th><th>Name</th><th>Company</th>"
+                "<th>Category</th><th>Reporting Mgr</th><th>DOJ</th><th>End Date</th><th>Status</th></tr>"
+                + "".join(rows_html)
+                + "</table><p>Regards,<br>HR Operations</p></body></html>"
+            )
+            try:
+                send_hr_digest_email(
+                    to_emails=to_s, cc_emails=v_cc.get().strip(),
+                    subject=subj, plain_body=plain, html_body=html,
+                    mode=str(self.policy.mail_settings.get("hr_mail_mode") or "outlook"),
+                    smtp_cfg=self.policy.mail_settings, action_key="",
+                    mail_kind="internship_completion",
+                    actioned_by=str((self.current_user or {}).get("username") or ""),
+                )
+                self._audit("SENT_MAIL", "Internship Alert", to_s, f"count={len(items_cache)}")
+                messagebox.showinfo("Sent", f"Internship completion alert sent to {to_s}.", parent=dlg)
+            except Exception as exc:
+                messagebox.showerror("Mail Error", str(exc), parent=dlg)
+
+        bf = ttk.Frame(frm, style="Card.TFrame")
+        bf.pack(fill="x", pady=(8, 0))
+        ttk.Button(bf, text="Close", style="Secondary.TButton", command=dlg.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(bf, text="Send Internship Alert Mail", style="Primary.TButton", command=_send_mail).pack(side="right")
 
     def _make_date_entry(self, parent: tk.Widget, var: tk.StringVar, width: int = 16) -> ttk.Frame:
         """Create an Entry + Calendar button returning DD-MMM-YYYY."""
@@ -8056,9 +8262,9 @@ class AttendanceApp(tk.Tk):
             if lbl == "Department:":
                 self._make_lookup_combo(frm, var, "department", allow_add=True).grid(row=ri, column=1, sticky="ew", padx=8, pady=3)
             elif lbl == "Region:":
-                self._make_lookup_combo(frm, var, "region").grid(row=ri, column=1, sticky="ew", padx=8, pady=3)
+                self._make_lookup_combo(frm, var, "region", allow_add=True).grid(row=ri, column=1, sticky="ew", padx=8, pady=3)
             elif lbl == "Base Location:":
-                self._make_lookup_combo(frm, var, "base_location").grid(row=ri, column=1, sticky="ew", padx=8, pady=3)
+                self._make_lookup_combo(frm, var, "base_location", allow_add=True).grid(row=ri, column=1, sticky="ew", padx=8, pady=3)
             else:
                 ttk.Entry(frm, textvariable=var).grid(row=ri, column=1, sticky="ew", padx=8, pady=3)
 
@@ -8090,7 +8296,7 @@ class AttendanceApp(tk.Tk):
 
         # Helper for HR Master extra tabs
         hr_vars: dict[str, tk.StringVar] = {}
-        _DATE_FLDS_E = {"doj", "dob", "review_3m_date", "review_6m_date", "confirmation_date"}
+        _DATE_FLDS_E = {"doj", "dob", "review_3m_date", "review_6m_date", "confirmation_date", "internship_end_date"}
         _STATIC_DD_E = {
             "gender": ["Male", "Female", "Other"],
             "marital_status": ["Single", "Married", "Widowed", "Divorced"],
@@ -8102,8 +8308,12 @@ class AttendanceApp(tk.Tk):
         }
         _LOOKUP_DD_E = {
             "designation": ("designation", True),
-            "reporting_manager": ("reporting_manager", False),
-            "location": ("location", False),
+            "reporting_manager": ("reporting_manager", True),
+            "location": ("location", True),
+            "commitment": ("commitment", True),
+            "salary_type": ("salary_type", True),
+            "emergency_contact_relation": ("relation", True),
+            "employee_category": ("employee_category", True),
         }
 
         def _build_hr_grid(parent_tab: ttk.Frame, spec: list[tuple[str, str, bool]]) -> None:
@@ -8143,12 +8353,12 @@ class AttendanceApp(tk.Tk):
             ("mobile_personal", "Mobile (Personal):", False), ("mobile_official", "Mobile (Official):", False),
             ("email_personal", "E-mail (Personal):", False), ("email_official", "E-mail (Official):", False),
             ("emergency_contact_name", "Emergency Name:", False), ("emergency_contact_relation", "Emergency Relation:", False),
-            ("emergency_contact_number", "Emergency No.:", False), ("family_details", "Family Details:", False),
+            ("emergency_contact_number", "Emergency No.:", False),
         ])
         ttk.Label(t2, text="Base Location:", style="Card.TLabel").grid(row=10, column=0, sticky="w", pady=3, padx=(4, 4))
-        self._make_lookup_combo(t2, v_bl, "base_location").grid(row=10, column=1, sticky="ew", pady=3, padx=(0, 8))
+        self._make_lookup_combo(t2, v_bl, "base_location", allow_add=True).grid(row=10, column=1, sticky="ew", pady=3, padx=(0, 8))
         ttk.Label(t2, text="Region:", style="Card.TLabel").grid(row=10, column=2, sticky="w", pady=3, padx=(4, 4))
-        self._make_lookup_combo(t2, v_rg, "region").grid(row=10, column=3, sticky="ew", pady=3, padx=(0, 8))
+        self._make_lookup_combo(t2, v_rg, "region", allow_add=True).grid(row=10, column=3, sticky="ew", pady=3, padx=(0, 8))
 
         t3 = ttk.Frame(nb, style="Card.TFrame", padding=12)
         nb.add(t3, text="3. KYC, Bank & Address")
@@ -8164,8 +8374,9 @@ class AttendanceApp(tk.Tk):
         ])
 
         t4 = ttk.Frame(nb, style="Card.TFrame", padding=12)
-        nb.add(t4, text="4. Reviews, Docs & Exit")
+        nb.add(t4, text="4. Reviews, Category & Docs")
         _build_hr_grid(t4, [
+            ("employee_category", "Employee Category:", False), ("internship_end_date", "Internship End Date:", False),
             ("review_3m_date", "3 Months Review:", False), ("review_3m_conducted", "3M Conducted:", False),
             ("review_6m_date", "6 Months Review:", False), ("review_6m_conducted", "6M Conducted:", False),
             ("confirmation_date", "Confirmation Date:", False), ("highest_qualification", "Qualification:", False),
@@ -8173,6 +8384,8 @@ class AttendanceApp(tk.Tk):
             ("file_allocation", "File Allocation:", False), ("old_emp_id", "Old Emp ID:", False),
             ("validation_flags", "Validation Flags:", False), ("source_sheet", "HR Sheet:", False),
         ])
+        self._wire_internship_autocalc(hr_vars)
+        get_family_str_edit = self._build_family_details_tab(nb, str(hr_rec.get("family_details") or ""))
 
         t5_docs = ttk.Frame(nb, style="Card.TFrame", padding=10)
         nb.add(t5_docs, text="5. Documents")
@@ -8268,9 +8481,12 @@ class AttendanceApp(tk.Tk):
                 if not is_admin and fk in ("aadhar_no", "pan_no", "account_no", "new_bank_ac"):
                     continue
                 val_s = sv.get().strip()
-                if fk in ("doj", "dob", "review_3m_date", "review_6m_date", "confirmation_date"):
+                if fk in _DATE_FLDS_E:
                     val_s = parse_dmy_to_iso(val_s)
                 updated_hr[fk] = val_s
+            updated_hr["family_details"] = get_family_str_edit()
+            if not updated_hr.get("internship_end_date") and updated_hr.get("doj") and updated_hr.get("employee_category"):
+                updated_hr["internship_end_date"] = calc_internship_end_date(str(updated_hr["doj"]), str(updated_hr["employee_category"]))
             if em_val and not updated_hr.get("email_official"):
                 updated_hr["email_official"] = em_val
             upsert_hr_master_details([updated_hr], updated_by=uname)
