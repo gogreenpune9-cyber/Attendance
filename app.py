@@ -4869,26 +4869,9 @@ document.getElementById("onbForm").addEventListener("submit", function(e){
   document.getElementById("metaBox").style.display = "block";
   document.getElementById("metaBox").scrollIntoView({behavior: "smooth"});
 });
-document.getElementById("btnWa").addEventListener("click", function(){
-  if(!_shareText) return;
-  if(navigator.share){
-    navigator.share({title: "Onboarding Form - " + _candName, text: _shareText}).catch(function(){
-      window.location.href = "whatsapp://send?text=" + encodeURIComponent(_shareText);
-    });
-  } else {
-    window.location.href = "whatsapp://send?text=" + encodeURIComponent(_shareText);
-  }
-});
-document.getElementById("btnMail").addEventListener("click", function(){
-  if(!_shareText) return;
-  var subj = encodeURIComponent("Employee Personal Data Form - " + _candName);
-  var body = encodeURIComponent(_shareText);
-  window.location.href = "mailto:?subject=" + subj + "&body=" + body;
-});
-document.getElementById("btnCopy").addEventListener("click", function(){
-  if(!_shareText) return;
+function _copyTextSilently(txt){
   var tmp = document.createElement("textarea");
-  tmp.value = _shareText;
+  tmp.value = txt;
   tmp.style.position = "fixed";
   tmp.style.opacity = "0";
   document.body.appendChild(tmp);
@@ -4897,8 +4880,40 @@ document.getElementById("btnCopy").addEventListener("click", function(){
   try { document.execCommand("copy"); } catch(_e) {}
   document.body.removeChild(tmp);
   if(navigator.clipboard && navigator.clipboard.writeText){
-    navigator.clipboard.writeText(_shareText).catch(function(){});
+    navigator.clipboard.writeText(txt).catch(function(){});
   }
+}
+document.getElementById("btnWa").addEventListener("click", function(){
+  if(!_shareText) return;
+  _copyTextSilently(_shareText);
+  if(navigator.share){
+    navigator.share({title: "Onboarding Form - " + _candName, text: _shareText}).catch(function(){
+      document.getElementById("copyMsg").textContent = "Copied! Tap X (top-left) and Paste directly in HR's WhatsApp chat.";
+    });
+  } else if(window.location.protocol !== "content:") {
+    window.location.href = "whatsapp://send?text=" + encodeURIComponent(_shareText);
+  } else {
+    document.getElementById("copyMsg").textContent = "Copied! Android viewer blocks direct links — tap X (top-left) and Paste in WhatsApp.";
+  }
+});
+document.getElementById("btnMail").addEventListener("click", function(){
+  if(!_shareText) return;
+  _copyTextSilently(_shareText);
+  if(navigator.share){
+    navigator.share({title: "Employee Personal Data Form - " + _candName, text: _shareText}).catch(function(){
+      document.getElementById("copyMsg").textContent = "Copied! Tap X (top-left) and Paste into your Email app.";
+    });
+  } else if(window.location.protocol !== "content:") {
+    var subj = encodeURIComponent("Employee Personal Data Form - " + _candName);
+    var body = encodeURIComponent(_shareText);
+    window.location.href = "mailto:?subject=" + subj + "&body=" + body;
+  } else {
+    document.getElementById("copyMsg").textContent = "Copied! Android viewer blocks direct links — tap X (top-left) and Paste in Email.";
+  }
+});
+document.getElementById("btnCopy").addEventListener("click", function(){
+  if(!_shareText) return;
+  _copyTextSilently(_shareText);
   document.getElementById("copyMsg").textContent = "Copied! Paste and send to HR on WhatsApp or Email.";
 });
 </script>'''}
