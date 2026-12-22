@@ -11100,10 +11100,14 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         ttk.Button(bf, text="Proceed with Upload", style="Primary.TButton", command=_proceed).pack(side="right")
 
         dlg.update_idletasks()
-        dw = max(620, dlg.winfo_reqwidth() + 24)
-        dh = max(360, dlg.winfo_reqheight() + 20)
-        dlg.minsize(dw, dh)
-        dlg.geometry(f"{dw}x{dh}")
+        sw = max(800, dlg.winfo_screenwidth())
+        sh = max(600, dlg.winfo_screenheight())
+        dw = min(max(760, dlg.winfo_reqwidth() + 48), sw - 60)
+        dh = min(max(420, dlg.winfo_reqheight() + 24), sh - 80)
+        px = max(0, (sw - dw) // 2)
+        py = max(0, (sh - dh) // 2)
+        dlg.minsize(min(dw, 680), min(dh, 380))
+        dlg.geometry(f"{dw}x{dh}+{px}+{py}")
         self.wait_window(dlg)
         return result["val"]
 

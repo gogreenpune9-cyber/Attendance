@@ -6044,6 +6044,8 @@ def _map_hr_header_to_field(norm_h: str) -> str:
         return "sr_no"
     if norm_h == "company":
         return "excel_company"
+    if norm_h == "action":
+        return "action"
     if norm_h == "commitment":
         return "commitment"
     if "salary type" in norm_h:
@@ -6052,23 +6054,25 @@ def _map_hr_header_to_field(norm_h: str) -> str:
         return "gmc_gpa"
     if "scheme" in norm_h or norm_h == "other status":
         return "scheme_other_status"
+    if "old emp id" in norm_h:
+        return "old_emp_id"
     if "employee id" in norm_h or norm_h == "emp id":
         return "raw_emp_id"
-    if "employee name" in norm_h:
+    if "employee name" in norm_h or norm_h in ("mis name", "name"):
         return "emp_name_aadhar"
     if "father" in norm_h or "husband" in norm_h:
         return "father_husband_name"
     if norm_h == "gender":
         return "gender"
-    if "date of birth" in norm_h or norm_h == "dob":
+    if "date of birth" in norm_h or norm_h == "dob" or norm_h.startswith("dob "):
         return "dob"
     if norm_h == "marital status":
         return "marital_status"
-    if "date of joining" in norm_h or norm_h == "doj":
+    if "date of joining" in norm_h or norm_h == "doj" or norm_h.startswith("doj "):
         return "doj"
-    if "date of exit" in norm_h:
+    if "date of exit" in norm_h or norm_h.startswith("exit date"):
         return "date_of_exit"
-    if norm_h == "location":
+    if norm_h in ("location", "location (hr)", "base location"):
         return "location"
     if "region" in norm_h:
         return "region"
@@ -6078,6 +6082,8 @@ def _map_hr_header_to_field(norm_h: str) -> str:
         return "designation"
     if "reporting manager" in norm_h:
         return "reporting_manager"
+    if norm_h in ("e-mail", "email", "e-mail (optional)"):
+        return "email_official"
     if "permanent address" in norm_h:
         return "permanent_address"
     if "present address" in norm_h:
@@ -6209,10 +6215,23 @@ def import_hr_master_workbook(
         "IESG": ("IESG", 0),
         "IESG LEFT": ("IESG", 1),
         "TAG ID": ("TAG ID", 0),
+        "TAGID": ("TAG ID", 0),
         "TAGID LEFT": ("TAG ID", 1),
         "CMYKPY": ("CMYKPY", 0),
         "CMYKPY LEFT": ("CMYKPY", 1),
+        "BULK_EMPLOYEES": ("", 0),
+        "MASTER_EMPLOYEES": ("", 0),
+        "LEFT_EMPLOYEES": ("", 1),
     }
+    try:
+        for _dc in (get_company_codes(db_file=db_file) or []):
+            _dcu = _dc.strip().upper()
+            if _dcu and _dcu != "NONE":
+                sheet_company_map.setdefault(_dcu, (_dcu, 0))
+                sheet_company_map.setdefault(f"{_dcu} LEFT", (_dcu, 1))
+    except Exception:
+        pass
+    _skip_sheets = {"EMP COUNT", "INSTRUCTIONS", "SUMMARY", "_LOOKUPS", "EMPLOYEE_LIST"}
 
     records: list[dict] = []
     seen_aadhar: dict[str, str] = {}
@@ -6223,7 +6242,7 @@ def import_hr_master_workbook(
     try:
         for sname in wb.sheetnames:
             su = sname.strip().upper()
-            if su == "EMP COUNT" or su not in sheet_company_map:
+            if su in _skip_sheets or su not in sheet_company_map:
                 continue
             comp_default, is_left_flag = sheet_company_map[su]
             ws = wb[sname]
@@ -6293,6 +6312,9 @@ def import_hr_master_workbook(
                 ex_comp = str(row_dict.pop("excel_company", "") or "").strip().upper()
                 if ex_comp:
                     row_dict["company"] = ex_comp
+                act_v = str(row_dict.pop("action", "") or "").strip().upper()
+                if act_v in ("LEFT", "EXIT"):
+                    row_dict["is_left"] = 1
                 if str(row_dict.get("company") or "").strip().upper() == "TAGID":
                     row_dict["company"] = "TAG ID"
                 if row_dict.get("department"):
