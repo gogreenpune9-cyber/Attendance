@@ -796,6 +796,7 @@ def save_hr_employee_document(
     digest = hashlib.sha256(blob).hexdigest()
     now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute(
             """
@@ -890,6 +891,7 @@ def get_hr_employee_document_blob(doc_id: int, db_file: Path | None = None) -> d
 def delete_hr_employee_document(doc_id: int, db_file: Path | None = None) -> int:
     """Delete an employee document record by id."""
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute("DELETE FROM hr_employee_documents WHERE id = ?", (int(doc_id),))
         conn.commit()
@@ -1121,6 +1123,7 @@ def upsert_attendance_rows(
 def list_available_months(db_file: Path | None = None) -> list[tuple[int, int]]:
     """Return distinct (year, month) pairs stored in the DB, newest first."""
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute(
             "SELECT DISTINCT year, month FROM attendance_records ORDER BY year DESC, month DESC"
@@ -1250,6 +1253,7 @@ def add_deviation(
     """Insert a deviation or comp-off allotment record for an employee in a given month."""
     now_iso = dt_mod.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute(
             """
@@ -1437,6 +1441,7 @@ def mark_deviations_complete(
     completed_val = now_iso if complete else ""
     placeholders = ", ".join(["?"] * len(dev_ids))
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute(
             f"UPDATE deviations SET completion_status = ?, completed_at = ?, updated_at = ? WHERE id IN ({placeholders})",
@@ -1454,6 +1459,7 @@ def delete_deviations(dev_ids: list[int], db_file: Path | None = None) -> int:
         return 0
     placeholders = ", ".join(["?"] * len(dev_ids))
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute(
             f"DELETE FROM deviations WHERE id IN ({placeholders})",
@@ -1511,6 +1517,7 @@ def add_comp_off(
     now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
 
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute(
             """
@@ -1699,6 +1706,7 @@ def delete_comp_offs(co_ids: list[int], db_file: Path | None = None) -> int:
         return 0
     placeholders = ", ".join(["?"] * len(co_ids))
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute(
             f"DELETE FROM comp_off_register WHERE id IN ({placeholders})",
@@ -1855,6 +1863,7 @@ def lock_month(
 def unlock_month(year: int, month: int, db_file: Path | None = None) -> bool:
     """Unlock (year, month) and return True if a lock existed."""
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute(
             "DELETE FROM locked_months WHERE year = ? AND month = ?",
@@ -1914,6 +1923,7 @@ def save_hr_employee_document(
     digest = hashlib.sha256(blob).hexdigest()
     now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute(
             """
@@ -2008,6 +2018,7 @@ def get_hr_employee_document_blob(doc_id: int, db_file: Path | None = None) -> d
 def delete_hr_employee_document(doc_id: int, db_file: Path | None = None) -> int:
     """Delete an employee document record by id."""
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute("DELETE FROM hr_employee_documents WHERE id = ?", (int(doc_id),))
         conn.commit()
@@ -2103,6 +2114,7 @@ def log_sent_email(
     """Record a sent HR notification email in email_log."""
     now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute(
             """
@@ -2180,6 +2192,7 @@ def save_hr_employee_document(
     digest = hashlib.sha256(blob).hexdigest()
     now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute(
             """
@@ -2274,6 +2287,7 @@ def get_hr_employee_document_blob(doc_id: int, db_file: Path | None = None) -> d
 def delete_hr_employee_document(doc_id: int, db_file: Path | None = None) -> int:
     """Delete an employee document record by id."""
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute("DELETE FROM hr_employee_documents WHERE id = ?", (int(doc_id),))
         conn.commit()
@@ -2506,6 +2520,7 @@ def create_app_user(
     now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
     pw_h = _hash_password(password or "")
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute(
             """
@@ -2684,6 +2699,7 @@ def reset_app_user_password(
     now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
     pw_h = _hash_password(new_password)
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute(
             "UPDATE app_users SET password_hash = ?, updated_at = ? WHERE LOWER(TRIM(username)) = ?",
@@ -2707,6 +2723,7 @@ def log_admin_action(
     """Record an administrative create/update/delete/status change with timestamp."""
     now_iso = dt_mod.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute(
             """
@@ -2790,6 +2807,7 @@ def save_hr_employee_document(
     digest = hashlib.sha256(blob).hexdigest()
     now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute(
             """
@@ -2884,6 +2902,7 @@ def get_hr_employee_document_blob(doc_id: int, db_file: Path | None = None) -> d
 def delete_hr_employee_document(doc_id: int, db_file: Path | None = None) -> int:
     """Delete an employee document record by id."""
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute("DELETE FROM hr_employee_documents WHERE id = ?", (int(doc_id),))
         conn.commit()
@@ -3391,6 +3410,7 @@ def delete_company(code: str, db_file: Path | None = None) -> bool:
     if c_code in BUILTIN_COMPANIES:
         raise ValueError(f"Built-in company '{c_code}' cannot be deleted.")
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute("DELETE FROM companies WHERE code = ?", (c_code,))
         conn.commit()
@@ -3573,6 +3593,7 @@ def mark_employee_left_db(
     now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
     ex = (exit_date or "").strip()
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute(
             "UPDATE master_employees SET is_left = 1, exit_date = ?, updated_at = ? WHERE emp_id = ?",
@@ -3599,6 +3620,7 @@ def mark_employee_active_db(
         return 0
     now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute(
             "UPDATE master_employees SET is_left = 0, exit_date = '', updated_at = ? WHERE emp_id = ?",
@@ -3805,6 +3827,7 @@ def save_hr_employee_document(
     digest = hashlib.sha256(blob).hexdigest()
     now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute(
             """
@@ -3899,6 +3922,7 @@ def get_hr_employee_document_blob(doc_id: int, db_file: Path | None = None) -> d
 def delete_hr_employee_document(doc_id: int, db_file: Path | None = None) -> int:
     """Delete an employee document record by id."""
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute("DELETE FROM hr_employee_documents WHERE id = ?", (int(doc_id),))
         conn.commit()
@@ -4009,6 +4033,7 @@ def update_hr_review_status(
         return False
     now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute(
             f"UPDATE hr_master_details SET {field_name} = ?, updated_at = ?, updated_by = ? WHERE emp_id = ?",
@@ -4178,6 +4203,7 @@ def save_hr_review_form(
     digest = hashlib.sha256(blob).hexdigest()
     now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute(
             """
@@ -4299,6 +4325,7 @@ def save_hr_employee_document(
     digest = hashlib.sha256(blob).hexdigest()
     now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute(
             """
@@ -4393,6 +4420,7 @@ def get_hr_employee_document_blob(doc_id: int, db_file: Path | None = None) -> d
 def delete_hr_employee_document(doc_id: int, db_file: Path | None = None) -> int:
     """Delete an employee document record by id."""
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute("DELETE FROM hr_employee_documents WHERE id = ?", (int(doc_id),))
         conn.commit()
@@ -4648,6 +4676,7 @@ def get_hr_review_form_blob(form_id: int, db_file: Path | None = None) -> dict |
 def delete_hr_review_form(form_id: int, db_file: Path | None = None) -> int:
     """Delete an attached review form record by id."""
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute("DELETE FROM hr_review_forms WHERE id = ?", (int(form_id),))
         conn.commit()
@@ -4779,6 +4808,7 @@ def save_hr_employee_document(
     digest = hashlib.sha256(blob).hexdigest()
     now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute(
             """
@@ -4873,6 +4903,7 @@ def get_hr_employee_document_blob(doc_id: int, db_file: Path | None = None) -> d
 def delete_hr_employee_document(doc_id: int, db_file: Path | None = None) -> int:
     """Delete an employee document record by id."""
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute("DELETE FROM hr_employee_documents WHERE id = ?", (int(doc_id),))
         conn.commit()
@@ -5347,6 +5378,7 @@ def create_salary_loan(
     now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
     sd = (start_date or dt_mod.date.today().isoformat()).strip()
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute(
             """
@@ -5970,6 +6002,7 @@ def delete_salary_loan_emi_override(
     lid = int(loan_id)
     ym = _norm_ym(year_month)
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute(
             "DELETE FROM salary_loan_emi_overrides WHERE loan_id = ? AND year_month = ?",
@@ -6369,6 +6402,7 @@ def create_candidate_onboarding_invite(
     import secrets
     token = secrets.token_urlsafe(12)
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute(
             """
@@ -6391,6 +6425,7 @@ def get_candidate_onboarding_by_token(token: str, db_file: Path | None = None) -
     if not tok:
         return None
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         row = conn.execute("SELECT * FROM candidate_onboarding_submissions WHERE token = ?", (tok,)).fetchone()
         return dict(row) if row else None
@@ -6409,9 +6444,10 @@ def submit_candidate_onboarding(
     if not tok:
         raise ValueError("Missing onboarding token.")
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         row = conn.execute("SELECT id FROM candidate_onboarding_submissions WHERE token = ?", (tok,)).fetchone()
-        now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        now_s = dt_mod.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         cand_nm = str(payload.get("emp_name_aadhar") or payload.get("mis_name") or "").strip()
         cand_em = str(payload.get("email_personal") or payload.get("email_official") or payload.get("email") or "").strip()
         cand_mb = str(payload.get("mobile_personal") or payload.get("mobile_official") or "").strip()
@@ -6447,6 +6483,7 @@ def list_candidate_onboarding_submissions(status_filter: str = "ALL", db_file: P
     """List candidate onboarding submissions ordered newest first."""
     sf = (status_filter or "ALL").strip()
     conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
     try:
         if sf and sf.upper() != "ALL":
             rows = conn.execute(
@@ -6471,7 +6508,7 @@ def mark_candidate_onboarding_status(
     """Update status (Approved / Rejected) of a candidate onboarding submission after HR review."""
     conn = get_connection(db_file)
     try:
-        now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        now_s = dt_mod.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         conn.execute(
             """
             UPDATE candidate_onboarding_submissions

@@ -4835,9 +4835,26 @@ th{{background:#f8fafc;text-align:left}}
 <div class="chkgrid">
 {"".join(f'<label><input type="checkbox" name="chk_doc" value="{d}"> {d}</label>' for d in ("Latest updated CV","Address Proof","Photo identity proof","Birth date certificate","PAN Xerox","Graduation/ Diploma certificate","HSC","SSC","Certificate of any other courses done","Last salary slip from previous employer","Experience & Relieving letter from previous employer","2 color passport size photos"))}
 </div>
-<button type="submit" class="btn">Submit Personal Data Form</button>
+<button type="submit" class="btn">{"Download Filled Form (.json)" if offline_mode else "Submit Personal Data Form"}</button>
 </form>
 </div>
+{"" if not offline_mode else '''<script>
+document.getElementById("onbForm").addEventListener("submit", function(e){
+  e.preventDefault();
+  var fd = new FormData(this);
+  var obj = {chk_doc: []};
+  fd.forEach(function(v, k){
+    if(k === "chk_doc"){ obj.chk_doc.push(v); }
+    else { obj[k] = v; }
+  });
+  var nm = (obj.emp_name_aadhar || "candidate").replace(/[^A-Za-z0-9_-]+/g, "_");
+  var blob = new Blob([JSON.stringify(obj, null, 2)], {type: "application/json"});
+  var a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "Candidate_Form_" + nm + ".json";
+  a.click();
+});
+</script>'''}
 </body></html>"""
 
     def _ensure_onboarding_http_server(self) -> tuple[str, int]:
@@ -5018,14 +5035,132 @@ th{{background:#f8fafc;text-align:left}}
                     row.get("submitted_at", ""), row.get("emp_id_assigned", ""),
                 ))
 
+        def _on_tree_select(_e=None) -> None:
+            sel = tr.selection()
+            if not sel:
+                return
+            row = subs_cache.get(int(sel[0]))
+            if row and row.get("token"):
+                v_link.set(f"http://{host_ip}:{port}/onboard?token={row['token']}")
+
+        tr.bind("<<TreeviewSelect>>", _on_tree_select)
+
         def _gen_link() -> None:
-            inv = create_candidate_onboarding_invite(candidate_name=v_cand.get().strip(), created_by=uname)
-            url = f"http://{host_ip}:{port}/onboard?token={inv['token']}"
-            v_link.set(url)
+            try:
+                inv = create_candidate_onboarding_invite(candidate_name=v_cand.get().strip(), created_by=uname)
+                url = f"http://{host_ip}:{port}/onboard?token={inv['token']}"
+                v_link.set(url)
+                dlg.clipboard_clear()
+                dlg.clipboard_append(url)
+                dlg.update()
+                _refresh()
+                messagebox.showinfo(
+                    "Link Created & Copied",
+                    f"Shareable link copied to clipboard:\n\n{url}\n\n"
+                    f"Note: Works on the same office network/Wi-Fi while AttendanceGen is open.\n"
+                    f"For remote candidates outside the office, use 'Export Offline Form (.html)...'.",
+                    parent=dlg,
+                )
+            except Exception as exc:
+                messagebox.showerror("Generate Link Error", str(exc), parent=dlg)
+
+        def _copy_current_link() -> None:
+            url = v_link.get().strip()
+            if not url:
+                messagebox.showwarning("No Link", "Generate a link or select a row first.", parent=dlg)
+                return
             dlg.clipboard_clear()
             dlg.clipboard_append(url)
-            _refresh()
-            messagebox.showinfo("Link Created & Copied", f"Shareable link copied to clipboard:\n\n{url}", parent=dlg)
+            dlg.update()
+            messagebox.showinfo("Copied", f"Link copied to clipboard:\n\n{url}", parent=dlg)
+
+        def _export_offline_html() -> None:
+            try:
+                inv = create_candidate_onboarding_invite(candidate_name=v_cand.get().strip(), created_by=uname)
+                tok = str(inv["token"])
+                safe_c = re.sub(r"[^A-Za-z0-9_-]+", "_", v_cand.get().strip() or "Candidate").strip("_")
+                out_h = filedialog.asksaveasfilename(
+                    parent=dlg,
+                    title="Save Offline Candidate Form (.html)",
+                    initialfile=f"Candidate_Onboarding_Form_{safe_c}.html",
+                    defaultextension=".html",
+                    filetypes=[("HTML File", "*.html")],
+                )
+                if not out_h:
+                    return
+                Path(out_h).write_text(self._build_candidate_html_form(tok, offline_mode=True), encoding="utf-8")
+                _refresh()
+                messagebox.showinfo(
+                    "Offline Form Saved",
+                    f"Saved to:\n{out_h}\n\nSend this HTML file to the candidate. When they submit it, "
+                    f"it downloads a .json file they can send back for you to import via 'Import Candidate File (.json)...'.",
+                    parent=dlg,
+                )
+            except Exception as exc:
+                messagebox.showerror("Export Error", str(exc), parent=dlg)
+
+        def _import_offline_json() -> None:
+            jp = filedialog.askopenfilename(
+                parent=dlg,
+                title="Select Candidate Filled JSON File",
+                filetypes=[("JSON Files", "*.json"), ("All files", "*.*")],
+            )
+            if not jp:
+                return
+            try:
+                data = json.loads(Path(jp).read_text(encoding="utf-8"))
+                tok = str(data.get("token") or "").strip()
+                if not tok:
+                    inv = create_candidate_onboarding_invite(candidate_name=str(data.get("emp_name_aadhar") or ""), created_by=uname)
+                    tok = str(inv["token"])
+
+                def _fv(k: str) -> str:
+                    return str(data.get(k) or "").strip()
+
+                def _pack(prefs: list[str], cnt: int) -> str:
+                    rows = []
+                    for i in range(1, cnt + 1):
+                        vals = [_fv(f"{p}{i}") for p in prefs]
+                        if any(vals):
+                            rows.append(" | ".join(vals))
+                    return " ; ".join(rows)
+
+                ref_rows = []
+                for i, rt in enumerate(("HR Manager", "Reporting Manager", "Colleague 1", "Colleague 2"), 1):
+                    vals = [_fv(f"ref_n_{i}"), _fv(f"ref_d_{i}"), _fv(f"ref_e_{i}"), _fv(f"ref_c_{i}")]
+                    if any(vals):
+                        ref_rows.append(" | ".join([rt] + vals))
+                fam_rows = []
+                for i in range(1, 8):
+                    vals = [_fv(f"fam_n_{i}"), _fv(f"fam_m_{i}"), _fv(f"fam_d_{i}"), _fv(f"fam_r_{i}"), _fv(f"fam_a_{i}"), _fv(f"fam_p_{i}").upper(), _fv(f"fam_o_{i}")]
+                    if any(vals):
+                        fam_rows.append(" | ".join(vals))
+
+                payload: dict[str, object] = {
+                    k: _fv(k) for k in (
+                        "emp_name_aadhar", "father_husband_name", "dob", "doj", "gender",
+                        "marital_status", "blood_group", "physical_disability",
+                        "mobile_personal", "email_personal", "emergency_contact_name",
+                        "emergency_contact_relation", "emergency_contact_number",
+                        "highest_qualification", "permanent_address", "present_address",
+                        "comm_address", "aadhar_address", "aadhar_no", "pan_no",
+                        "uan_no", "esic_no", "bank_name", "branch", "account_no", "ifsc_code",
+                    )
+                }
+                payload["pan_no"] = str(payload.get("pan_no") or "").upper()
+                payload["ifsc_code"] = str(payload.get("ifsc_code") or "").upper()
+                payload["form_date"] = dt_mod.date.today().isoformat()
+                payload["education_details"] = _pack(["edu_c_", "edu_i_", "edu_p_", "edu_y_", "edu_g_"], 5)
+                payload["previous_employment"] = _pack(["prev_c_", "prev_d_", "prev_y_", "prev_s_"], 5)
+                payload["training_details"] = _pack(["trn_t_", "trn_d_", "trn_c_"], 5)
+                payload["reference_details"] = " ; ".join(ref_rows)
+                payload["family_details"] = " ; ".join(fam_rows)
+                payload["submitted_docs_checklist"] = " ; ".join(data.get("chk_doc") or [])
+                submit_candidate_onboarding(tok, payload)
+                _refresh()
+                messagebox.showinfo("Imported", "Candidate form imported as 'Pending Review'. Click 'Review & Save to Employee Master...' to approve.", parent=dlg)
+            except Exception as exc:
+                messagebox.showerror("Import Error", str(exc), parent=dlg)
 
         def _review_selected() -> None:
             sel = tr.selection()
@@ -5084,11 +5219,14 @@ th{{background:#f8fafc;text-align:left}}
                 _refresh()
 
         ttk.Button(top, text="Generate & Copy Link", style="Primary.TButton", command=_gen_link).grid(row=0, column=2, padx=6)
-        ttk.Button(top, text="Open Form in Browser", style="Secondary.TButton", command=lambda: webbrowser.open(v_link.get()) if v_link.get() else None).grid(row=1, column=2, padx=6, pady=(6, 0))
+        ttk.Button(top, text="Export Offline Form (.html)...", style="Secondary.TButton", command=_export_offline_html).grid(row=0, column=3, padx=4)
+        ttk.Button(top, text="Copy Selected Link", style="Secondary.TButton", command=_copy_current_link).grid(row=1, column=2, padx=6, pady=(6, 0))
+        ttk.Button(top, text="Open in Browser", style="Secondary.TButton", command=lambda: webbrowser.open(v_link.get()) if v_link.get() else None).grid(row=1, column=3, padx=4, pady=(6, 0))
 
         bf = ttk.Frame(frm, style="Card.TFrame")
         bf.pack(fill="x", pady=(8, 0))
         ttk.Button(bf, text="Review & Save to Employee Master...", style="Primary.TButton", command=_review_selected).pack(side="left", padx=(0, 6))
+        ttk.Button(bf, text="Import Candidate File (.json)...", style="Secondary.TButton", command=_import_offline_json).pack(side="left", padx=(0, 6))
         ttk.Button(bf, text="Generate PDF...", style="Secondary.TButton", command=_pdf_selected).pack(side="left", padx=(0, 6))
         ttk.Button(bf, text="Refresh", style="Secondary.TButton", command=_refresh).pack(side="left", padx=(0, 6))
         ttk.Button(bf, text="Delete", style="Danger.TButton", command=_del_selected).pack(side="left")
