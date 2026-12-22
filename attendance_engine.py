@@ -5787,7 +5787,7 @@ def scan_form_j_unassigned(
                     continue
                 yr, mo = 0, 0
                 try:
-                    mo, yr = _parse_month_year_from_title(_cell_text(ws, 1, 1))
+                    mo, yr = _sheet_month_year(ws)
                 except Exception:
                     pass
                 for r in range(hdr_r + 1, ws.max_row + 1):

@@ -203,6 +203,7 @@ from attendance_engine import (
     sync_master_to_db,
     update_employee_details,
     update_finalised_attendance,
+    upload_final_attendance_to_db,
 )
 from config_store import PolicyConfig, load_config, save_config
 from master_data import LEFT_DATA
