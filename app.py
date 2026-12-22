@@ -5065,7 +5065,7 @@ document.getElementById("btnCopy").addEventListener("click", function(){
 
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         proc = subprocess.Popen(
-            [cf_bin, "tunnel", "--url", f"http://127.0.0.1:{local_port}", "--no-autoupdate"],
+            [cf_bin, "tunnel", "--url", f"http://127.0.0.1:{local_port}", "--protocol", "http2", "--no-autoupdate"],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -5075,20 +5075,29 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         )
         self._onb_cf_proc = proc
         found_url = ""
+        registered = False
         import time as _t_mod
-        deadline = _t_mod.time() + 25.0
+        deadline = _t_mod.time() + 30.0
         while _t_mod.time() < deadline and proc.stdout is not None:
             ln = proc.stdout.readline()
             if not ln:
                 if proc.poll() is not None:
                     break
                 continue
-            m = re.search(r"(https://[a-zA-Z0-9.-]+\.trycloudflare\.com)", ln)
-            if m:
-                found_url = m.group(1)
-                break
-        if not found_url:
-            raise RuntimeError("Could not obtain trycloudflare.com tunnel URL. Check internet connection.")
+            if not found_url:
+                m = re.search(r"(https://[a-zA-Z0-9.-]+\.trycloudflare\.com)", ln)
+                if m:
+                    found_url = m.group(1)
+            if "Registered tunnel connection" in ln:
+                registered = True
+                if found_url:
+                    break
+        if not found_url or not registered:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            raise RuntimeError("Could not register trycloudflare.com tunnel. Check internet/firewall connection.")
         self._onb_public_url = found_url
 
         def _drain() -> None:
