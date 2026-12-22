@@ -2503,7 +2503,6 @@ def apply_sandwich_to_row(
 def load_sheet_employees_multi(sheet_path: str) -> list[tuple[str, int, str, str, str, str]]:
     """Return list of (sheet_title, row, emp_id, name, dept, company) across all attendance sheets."""
     wb = openpyxl.load_workbook(sheet_path, data_only=True)
-    master_map = merged_master(policy)
     try:
         sheets = _iter_attendance_sheets(wb)
         if not sheets:
@@ -5544,7 +5543,6 @@ def upload_final_attendance_to_db(
     if not p.exists() or p.suffix.lower() not in (".xlsx", ".xlsm"):
         raise ValueError("Final attendance file must be an existing .xlsx or .xlsm workbook.")
     wb = openpyxl.load_workbook(sheet_path, data_only=True)
-    master_map = merged_master(policy)
     try:
         ws, _, _ = _get_attendance_sheet(wb)
         det_mo, det_yr = _sheet_month_year(ws)
