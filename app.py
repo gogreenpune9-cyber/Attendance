@@ -13051,6 +13051,7 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         act2 = ttk.Frame(act_wrap, style="Card.TFrame")
         act2.pack(fill="x", pady=(0, 4))
         ttk.Button(act2, text="Post Monthly Deductions", style="Secondary.TButton", command=self._post_monthly_loan_deductions_ui).pack(side="left", padx=(0, 5))
+        ttk.Button(act2, text="Month-wise Outstanding & EMI Due...", style="Primary.TButton", command=self._open_monthwise_loan_outstanding_dialog).pack(side="left", padx=(0, 5))
         ttk.Button(act2, text="Alerts / Aging", style="Secondary.TButton", command=self._open_salary_loan_alerts_dialog).pack(side="left", padx=(0, 5))
         ttk.Button(act2, text="By Employee", style="Secondary.TButton", command=self._open_employee_loan_summary_dialog).pack(side="left", padx=(0, 5))
         ttk.Button(act2, text="Generate NOC PDF...", style="Secondary.TButton", command=self._generate_loan_noc_pdf).pack(side="left", padx=(0, 5))
@@ -13781,6 +13782,263 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         ttk.Button(bf, text="Edit Selected EMI...", style="Secondary.TButton", command=_edit_emi).pack(side="left")
         ttk.Button(bf, text="Cancel", style="Secondary.TButton", command=pd.destroy).pack(side="right", padx=(6, 0))
         ttk.Button(bf, text="Post Deductions Now", style="Primary.TButton", command=_confirm_post).pack(side="right")
+
+    def _open_monthwise_loan_outstanding_dialog(self) -> None:
+        """Select any Month/Year to view all employees with outstanding loans & EMI due, edit EMI, post deductions, and export Excel."""
+        dlg = tk.Toplevel(self)
+        dlg.title("Month-wise Salary Loan Outstanding & EMI Due")
+        self._setup_modal_dialog(dlg, width=1060, height=580, allow_minmax=True)
+        frm = ttk.Frame(dlg, style="Card.TFrame", padding=12)
+        frm.pack(fill="both", expand=True)
+        uname = str((self.current_user or {}).get("username") or "User")
+        today = dt_mod.date.today()
+
+        top = ttk.Frame(frm, style="Card.TFrame")
+        top.pack(fill="x", pady=(0, 6))
+        v_mo = tk.StringVar(value=f"{today.month:02d}")
+        v_yr = tk.StringVar(value=str(today.year))
+        v_comp = tk.StringVar(value=self.loan_comp_var.get().strip() or "ALL")
+        v_search = tk.StringVar()
+        v_only_due = tk.BooleanVar(value=False)
+
+        ttk.Label(top, text="Month:", style="Card.TLabel").pack(side="left")
+        cb_mo = ttk.Combobox(top, textvariable=v_mo, values=[f"{m:02d}" for m in range(1, 13)], state="readonly", width=4)
+        cb_mo.pack(side="left", padx=(4, 8))
+        ttk.Label(top, text="Year:", style="Card.TLabel").pack(side="left")
+        cb_yr = ttk.Combobox(top, textvariable=v_yr, values=[str(y) for y in range(2024, 2032)], state="readonly", width=6)
+        cb_yr.pack(side="left", padx=(4, 8))
+        ttk.Label(top, text="Company:", style="Card.TLabel").pack(side="left")
+        cb_cp = ttk.Combobox(top, textvariable=v_comp, values=get_company_codes(include_all=True, include_none=False), state="readonly", width=9)
+        cb_cp.pack(side="left", padx=(4, 8))
+        ttk.Label(top, text="Search (ID / Name):", style="Card.TLabel").pack(side="left")
+        ttk.Entry(top, textvariable=v_search, width=20).pack(side="left", padx=(4, 8))
+        ttk.Checkbutton(top, text="Only Due (Unpaid in Month)", variable=v_only_due, command=lambda: _load()).pack(side="left", padx=(0, 8))
+        ttk.Button(top, text="Load", style="Primary.TButton", command=lambda: _load()).pack(side="left")
+
+        sum_lbl = ttk.Label(frm, text="", style="Card.TLabel", font=("Segoe UI", 9, "bold"))
+        sum_lbl.pack(anchor="w", pady=(0, 6))
+
+        cols = ("id", "emp_id", "name", "comp", "branch", "sdate", "pri", "paid", "rem", "emi", "mstat", "note")
+        tf = ttk.Frame(frm, style="Card.TFrame")
+        tf.pack(fill="both", expand=True)
+        tf.rowconfigure(0, weight=1)
+        tf.columnconfigure(0, weight=1)
+        tr = ttk.Treeview(tf, columns=cols, show="headings", style="Modern.Treeview", selectmode="extended")
+        for c, h, w in (
+            ("id", "Loan ID", 58), ("emp_id", "Emp ID", 68), ("name", "Employee Name", 185),
+            ("comp", "Company", 68), ("branch", "Branch", 92), ("sdate", "Start Date", 90),
+            ("pri", "Principal", 90), ("paid", "Total Paid", 90), ("rem", "Outstanding", 98),
+            ("emi", "EMI Due", 92), ("mstat", "Month Status", 95), ("note", "Schedule / Note", 170),
+        ):
+            tr.heading(c, text=h)
+            tr.column(c, width=w, anchor="e" if c in ("pri", "paid", "rem", "emi") else ("center" if c in ("id", "emp_id", "comp", "sdate", "mstat") else "w"))
+        sb_y = ttk.Scrollbar(tf, orient="vertical", command=tr.yview)
+        sb_x = ttk.Scrollbar(tf, orient="horizontal", command=tr.xview)
+        tr.configure(yscrollcommand=sb_y.set, xscrollcommand=sb_x.set)
+        tr.grid(row=0, column=0, sticky="nsew")
+        sb_y.grid(row=0, column=1, sticky="ns")
+        sb_x.grid(row=1, column=0, sticky="ew")
+
+        rows_cache: list[dict[str, object]] = []
+
+        def _selected_ym() -> str:
+            return f"{v_yr.get().strip()}-{int(v_mo.get() or today.month):02d}"
+
+        def _load(*_a) -> None:
+            rows_cache.clear()
+            for iid in tr.get_children():
+                tr.delete(iid)
+            ym = _selected_ym()
+            yr_i, mo_i = int(ym[:4]), int(ym[5:7])
+            import calendar as _cal
+            last_dom = f"{yr_i:04d}-{mo_i:02d}-{_cal.monthrange(yr_i, mo_i)[1]:02d}"
+            comp_f = v_comp.get().strip() or "ALL"
+            q_words = v_search.get().strip().lower().split()
+            all_loans = list_salary_loans(status="ALL", company=comp_f)
+            tot_out = 0.0
+            tot_due = 0.0
+            due_cnt = 0
+            for ln in all_loans:
+                rem_v = float(ln.get("remaining_principal") or 0.0)
+                if rem_v <= 0.01:
+                    continue
+                sdate = str(ln.get("start_date") or "").strip()
+                if sdate and sdate > last_dom:
+                    continue
+                if q_words:
+                    hay = f"{ln.get('emp_id', '')} {ln.get('employee_name', '')} {ln.get('company', '')} {ln.get('branch', '')}".lower()
+                    if not all(w in hay for w in q_words):
+                        continue
+                lid = int(ln["id"])
+                emi_v, is_ovr, rsn = get_effective_loan_emi(ln, ym)
+                paid_this_mo = has_loan_payment_for_month(lid, ym)
+                if paid_this_mo:
+                    m_stat = "Paid"
+                    eff_due = 0.0
+                elif emi_v <= 0:
+                    m_stat = "Skipped"
+                    eff_due = 0.0
+                else:
+                    m_stat = "Due"
+                    eff_due = min(emi_v, rem_v)
+                    due_cnt += 1
+                if v_only_due.get() and m_stat != "Due":
+                    continue
+                note_s = f"[Override{': ' + rsn if rsn else ''}]" if is_ovr else "Standard EMI"
+                rec_d = {
+                    "loan": ln, "id": lid, "emp_id": ln.get("emp_id", ""),
+                    "name": ln.get("employee_name", ""), "comp": ln.get("company", ""),
+                    "branch": ln.get("branch", ""), "sdate": fmt_dmy(sdate),
+                    "pri": float(ln.get("principal") or 0.0), "paid": float(ln.get("total_paid") or 0.0),
+                    "rem": rem_v, "emi": eff_due if paid_this_mo else emi_v,
+                    "due_amt": eff_due, "mstat": m_stat, "note": note_s,
+                }
+                rows_cache.append(rec_d)
+                tot_out += rem_v
+                tot_due += eff_due
+                tr.insert("", "end", iid=str(lid), values=(
+                    lid, rec_d["emp_id"], rec_d["name"], rec_d["comp"], rec_d["branch"], rec_d["sdate"],
+                    f"{rec_d['pri']:,.2f}", f"{rec_d['paid']:,.2f}", f"{rem_v:,.2f}",
+                    f"{rec_d['emi']:,.2f}", m_stat, note_s,
+                ))
+            sum_lbl.configure(
+                text=f"Selected Month: {ym}   |   Loans with Outstanding: {len(rows_cache)}   |   "
+                     f"Due This Month: {due_cnt}   |   Total Outstanding: {tot_out:,.2f}   |   Total EMI Due: {tot_due:,.2f}"
+            )
+
+        def _edit_override(*_a) -> None:
+            sel = tr.selection()
+            if not sel:
+                messagebox.showwarning("Select Row", "Select a loan row to edit its EMI for this month.", parent=dlg)
+                return
+            lid = int(sel[0])
+            rec = next((r for r in rows_cache if r["id"] == lid), None)
+            if not rec:
+                return
+            ym = _selected_ym()
+            from tkinter import simpledialog
+            new_s = simpledialog.askstring(
+                f"Edit EMI for {ym}",
+                f"Loan #{lid} — {rec['name']} (Outstanding: {rec['rem']:,.2f})\n"
+                f"Enter EMI amount for {ym} (enter 0 to Skip this month):",
+                initialvalue=f"{rec['emi']:.2f}",
+                parent=dlg,
+            )
+            if new_s is None:
+                return
+            try:
+                nv = float(new_s.strip())
+                if nv < 0:
+                    raise ValueError
+            except ValueError:
+                messagebox.showerror("Invalid Amount", "Enter a valid non-negative number.", parent=dlg)
+                return
+            rsn = simpledialog.askstring(
+                "Override Reason",
+                f"Optional note for {ym} (e.g. Half deduction / Hold):",
+                initialvalue="" if nv > 0 else "Skipped / Hold",
+                parent=dlg,
+            )
+            set_salary_loan_emi_override(lid, ym, nv, reason=(rsn or "").strip(), updated_by=uname)
+            _load()
+
+        def _post_selected() -> None:
+            sel = tr.selection()
+            if not sel:
+                messagebox.showwarning("Select Row(s)", "Select one or more Due rows to post deductions.", parent=dlg)
+                return
+            ym = _selected_ym()
+            targets = [r for r in rows_cache if str(r["id"]) in sel]
+            if not messagebox.askyesno("Confirm Post", f"Post monthly deduction(s) for {len(targets)} selected loan(s) in {ym}?", parent=dlg):
+                return
+            dt_rec = f"{ym}-28" if ym[5:7] == "02" else f"{ym}-30"
+            posted = 0
+            for r in targets:
+                lid = int(r["id"])
+                if has_loan_payment_for_month(lid, ym):
+                    continue
+                amt = float(r["emi"])
+                if amt <= 0:
+                    continue
+                pays = list_salary_loan_payments(lid)
+                next_mo = max((int(p["month_number"]) for p in pays), default=0) + 1
+                record_salary_loan_payment(
+                    loan_id=lid, month_number=next_mo, amount_paid=amt,
+                    date_received=dt_rec, remarks=f"Month-wise deduction ({ym})",
+                    created_by=uname,
+                )
+                posted += 1
+            _load()
+            self._refresh_loans_tree()
+            messagebox.showinfo("Posted", f"Recorded {posted} deduction(s) for {ym}.", parent=dlg)
+
+        def _export_xlsx() -> None:
+            if not rows_cache:
+                messagebox.showinfo("No Rows", "No outstanding loans to export for the selected month.", parent=dlg)
+                return
+            ym = _selected_ym()
+            comp_f = v_comp.get().strip() or "ALL"
+            out_p = filedialog.asksaveasfilename(
+                parent=dlg,
+                title=f"Save Month-wise Outstanding & EMI Due ({ym})",
+                initialfile=f"Salary_Loan_Outstanding_EMI_Due_{ym}_{comp_f}.xlsx",
+                defaultextension=".xlsx",
+                filetypes=[("Excel Workbook", "*.xlsx")],
+            )
+            if not out_p:
+                return
+            import openpyxl
+            from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+            from openpyxl.utils import get_column_letter
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = f"Due_{ym}"
+            hdrs = ["Loan ID", "Emp ID", "Employee Name", "Company", "Branch", "Start Date", "Principal", "Total Paid", "Outstanding Balance", f"EMI Due ({ym})", "Month Status", "Schedule / Note"]
+            fill_h = PatternFill("solid", fgColor="1E3A8A")
+            font_h = Font(bold=True, color="FFFFFF")
+            thin = Side(style="thin", color="CBD5E1")
+            bdr = Border(left=thin, right=thin, top=thin, bottom=thin)
+            for ci, ht in enumerate(hdrs, start=1):
+                c = ws.cell(1, ci, ht)
+                c.fill = fill_h
+                c.font = font_h
+                c.alignment = Alignment(horizontal="center", vertical="center")
+                c.border = bdr
+            for ri, r in enumerate(rows_cache, start=2):
+                vals = [r["id"], r["emp_id"], r["name"], r["comp"], r["branch"], r["sdate"], r["pri"], r["paid"], r["rem"], r["emi"], r["mstat"], r["note"]]
+                for ci, v in enumerate(vals, start=1):
+                    c = ws.cell(ri, ci, v)
+                    c.border = bdr
+                    if ci in (7, 8, 9, 10):
+                        c.number_format = "#,##0.00"
+            tr_row = len(rows_cache) + 2
+            ws.cell(tr_row, 6, "TOTAL").font = Font(bold=True)
+            for ci in (7, 8, 9, 10):
+                cl = get_column_letter(ci)
+                c = ws.cell(tr_row, ci, f"=SUM({cl}2:{cl}{tr_row - 1})")
+                c.font = Font(bold=True)
+                c.number_format = "#,##0.00"
+                c.border = bdr
+            for ci, w in enumerate((10, 10, 28, 10, 14, 14, 14, 14, 18, 16, 14, 24), start=1):
+                ws.column_dimensions[get_column_letter(ci)].width = w
+            ws.freeze_panes = "A2"
+            wb.save(out_p)
+            if messagebox.askyesno("Exported", f"Saved to:\n{out_p}\n\nOpen now?", parent=dlg):
+                self._open_path(out_p, folder_only=False)
+
+        cb_mo.bind("<<ComboboxSelected>>", _load)
+        cb_yr.bind("<<ComboboxSelected>>", _load)
+        cb_cp.bind("<<ComboboxSelected>>", _load)
+        v_search.trace_add("write", _load)
+        tr.bind("<Double-1>", _edit_override)
+
+        bf = ttk.Frame(frm, style="Card.TFrame")
+        bf.pack(fill="x", pady=(8, 0))
+        ttk.Button(bf, text="Edit / Override EMI for Month...", style="Secondary.TButton", command=_edit_override).pack(side="left", padx=(0, 6))
+        ttk.Button(bf, text="Post Deduction for Selected...", style="Primary.TButton", command=_post_selected).pack(side="left", padx=(0, 6))
+        ttk.Button(bf, text="Download Excel (.xlsx)...", style="Secondary.TButton", command=_export_xlsx).pack(side="left")
+        ttk.Button(bf, text="Close", style="Secondary.TButton", command=dlg.destroy).pack(side="right")
+        _load()
 
     def _open_salary_loan_alerts_dialog(self) -> None:
         al = get_salary_loan_alerts()
