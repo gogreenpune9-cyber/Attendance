@@ -7431,14 +7431,14 @@ def generate_personal_data_form_pdf(rec: dict[str, object], out_path: str) -> st
         ("Emergency Contact Relation", _g("emergency_contact_relation"), "Emergency Contact Number", _g("emergency_contact_number")),
     ):
         y -= 15.0
-        _draw_rect(p1, 26, y, 105, 15)
-        _draw_rect(p1, 131, y, 135, 15)
-        _draw_rect(p1, 266, y, 90, 15)
-        _draw_rect(p1, 356, y, 213, 15)
-        _draw_txt(p1, 30, y + 4, l1, size=7.0, bold=True)
-        _draw_txt(p1, 135, y + 4, v1, size=7.5, max_ch=24)
-        _draw_txt(p1, 270, y + 4, l2, size=7.0, bold=True)
-        _draw_txt(p1, 360, y + 4, v2, size=7.5, max_ch=34)
+        _draw_rect(p1, 26, y, 112, 15)
+        _draw_rect(p1, 138, y, 128, 15)
+        _draw_rect(p1, 266, y, 108, 15)
+        _draw_rect(p1, 374, y, 195, 15)
+        _draw_txt(p1, 30, y + 4, l1, size=6.8, bold=True)
+        _draw_txt(p1, 142, y + 4, v1, size=7.4, max_ch=23)
+        _draw_txt(p1, 270, y + 4, l2, size=6.8, bold=True)
+        _draw_txt(p1, 378, y + 4, v2, size=7.4, max_ch=32)
 
     # EDUCATIONAL INFORMATION (5 rows)
     y -= 20.0
