@@ -3814,10 +3814,46 @@ def export_master_and_left(out_path: str, policy: PolicyConfig, status_filter: s
     thin_side = Side(style="thin", color="A6A6A6")
     thin_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
 
+    mst_extra_specs = [
+        ("Designation", "designation"), ("Reporting Manager", "reporting_manager"),
+        ("Location (HR)", "location"), ("DOJ", "doj"), ("DOB", "dob"),
+        ("Gender", "gender"), ("Marital Status", "marital_status"), ("Blood Group", "blood_group"),
+        ("Father/Husband", "father_husband_name"), ("Commitment", "commitment"),
+        ("Salary Type", "salary_type"), ("GMC/GPA", "gmc_gpa"),
+        ("Mobile (Personal)", "mobile_personal"), ("Mobile (Official)", "mobile_official"),
+        ("E-mail (Personal)", "email_personal"), ("E-mail (Official)", "email_official"),
+        ("Emergency Name", "emergency_contact_name"), ("Emergency Relation", "emergency_contact_relation"),
+        ("Emergency No.", "emergency_contact_number"), ("Aadhar No", "aadhar_no"), ("PAN No", "pan_no"),
+        ("PF Applicable", "pf_applicable"), ("ESIC Applicable", "esic_applicable"),
+        ("UAN No", "uan_no"), ("ESIC No", "esic_no"), ("MLWF LIN No", "mlwf_lin_no"),
+        ("Bank Name", "bank_name"), ("Branch", "branch"), ("Account No.", "account_no"),
+        ("IFSC Code", "ifsc_code"), ("New Bank A/C", "new_bank_ac"), ("New IFSC", "new_ifsc"),
+        ("Permanent Address", "permanent_address"), ("Present Address", "present_address"),
+        ("Comm. Address", "comm_address"), ("Address as per Aadhar", "aadhar_address"),
+        ("Employee Category", "employee_category"), ("Internship End Date", "internship_end_date"),
+        ("Stipend Amount", "stipend_amount"), ("3M Review", "review_3m_date"),
+        ("3M Conducted", "review_3m_conducted"), ("6M Review", "review_6m_date"),
+        ("6M Conducted", "review_6m_conducted"), ("Confirmation Date", "confirmation_date"),
+        ("Qualification", "highest_qualification"), ("Educational Docs", "educational_docs"),
+        ("Original Doc / Return", "original_doc_submitted"), ("File Allocation", "file_allocation"),
+        ("Old Emp ID", "old_emp_id"), ("Family Details", "family_details"),
+        ("Form Date", "form_date"), ("Physical Disability", "physical_disability"),
+        ("Education Details", "education_details"), ("Previous Employment", "previous_employment"),
+        ("Training Details", "training_details"), ("Reference Details", "reference_details"),
+        ("Submitted Docs Checklist", "submitted_docs_checklist"),
+    ]
     mst_headers = [
         "Sr No", "Emp ID", "MIS Name", "Department", "ESSL Name",
         "Company", "Type", "Region", "Base Location", "CO Applicable", "Scheme", "E-mail", "Status",
-    ]
+    ] + [h for h, _ in mst_extra_specs]
+    hr_by_nid: dict[str, dict] = {}
+    try:
+        for _hr in list_hr_master_details(include_left=True):
+            _hn = norm_id(str(_hr.get("emp_id") or ""))
+            if _hn:
+                hr_by_nid[_hn] = _hr
+    except Exception:
+        pass
     for idx, title in enumerate(mst_headers, start=1):
         c = ws_mst.cell(row=1, column=idx, value=title)
         c.fill = hdr_fill
@@ -3857,14 +3893,20 @@ def export_master_and_left(out_path: str, policy: PolicyConfig, status_filter: s
         ws_mst.cell(row=r, column=11, value=sch)
         ws_mst.cell(row=r, column=12, value=email_addr)
         ws_mst.cell(row=r, column=13, value=st)
-        for cc in range(1, 14):
+        hr_row = hr_by_nid.get(norm_id(eid), {})
+        for e_off, (_, fk) in enumerate(mst_extra_specs, start=14):
+            val_e = str(hr_row.get(fk) or "")
+            if fk in ("doj", "dob", "internship_end_date", "review_3m_date", "review_6m_date", "confirmation_date", "form_date") and val_e:
+                val_e = fmt_dmy(val_e) or val_e
+            ws_mst.cell(row=r, column=e_off, value=val_e)
+        for cc in range(1, len(mst_headers) + 1):
             ws_mst.cell(row=r, column=cc).border = thin_border
 
     mst_widths = {1: 8, 2: 12, 3: 30, 4: 22, 5: 28, 6: 12, 7: 14, 8: 16, 9: 18, 10: 14, 11: 14, 12: 30, 13: 16}
-    for col_idx, w in mst_widths.items():
-        ws_mst.column_dimensions[get_column_letter(col_idx)].width = w
-    ws_mst.freeze_panes = "A2"
-    ws_mst.auto_filter.ref = f"A1:I{max(1, len(mst_rows) + 1)}"
+    for col_idx in range(1, len(mst_headers) + 1):
+        ws_mst.column_dimensions[get_column_letter(col_idx)].width = mst_widths.get(col_idx, 20)
+    ws_mst.freeze_panes = "D2"
+    ws_mst.auto_filter.ref = f"A1:{get_column_letter(len(mst_headers))}{max(1, len(mst_rows) + 1)}"
 
     if st_f == "ACTIVE":
         wb.save(out_path)
@@ -6107,7 +6149,7 @@ def import_hr_master_workbook(
                     if idx >= len(row_vals):
                         continue
                     v = row_vals[idx]
-                    if fld in ("dob", "doj", "date_of_exit", "review_3m_date", "review_6m_date", "confirmation_date"):
+                    if fld in ("dob", "doj", "date_of_exit", "review_3m_date", "review_6m_date", "confirmation_date", "form_date", "internship_end_date"):
                         row_dict[fld] = _parse_excel_date_str(v)
                     elif fld in ("account_no", "ifsc_code", "new_bank_ac", "new_ifsc", "aadhar_no", "pan_no", "uan_no", "esic_no"):
                         row_dict[fld] = _clean_hr_cell_str(v, strip_na=True)
@@ -6284,7 +6326,7 @@ _HR_EXPORT_HEADERS = [
     "Aadhar No(12 Digits)", "PAN No(10 Digits)", "Blood Group", "Mobile No.\n(Personal)",
     "Mobile No.\n(Official)", "E-Mail(Personal)", "E-Mail(Official)", "Emergency Contact Name",
     "Emergency Contact Relation", "Emergency Contact Number",
-    "Family Details \n(Name-Mobile Number-DOB-Relation)", "PF Applicable", "ESIC Applicable",
+    "Family Details \n(Name|Mobile|DOB|Relation|Aadhar|PAN|Occupation)", "PF Applicable", "ESIC Applicable",
     "UAN No", "ESIC No", "MLWF LIN No", "Highest Qualification", "Educational Submitted Documents",
     "Origional doc submitted and (Return Date)", "3 Months Review", "Conducted",
     "6 Months Review", "Conducted", "Confirmation Date", "Bank Name", "Branch",
