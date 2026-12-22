@@ -9889,7 +9889,7 @@ document.getElementById("btnCopy").addEventListener("click", function(){
                 ))
             self._autofit_tree_columns(d_tree)
 
-        d_tree.bind("<Double-1>", lambda _e: self._download_emp_doc_by_id(
+        d_tree.bind("<Double-1>", lambda _e: self._view_emp_doc_by_id(
             int(d_tree.selection()[0].split("_")[1]), parent=dlg,
         ) if d_tree.selection() else None)
         d_bf = ttk.Frame(t5_docs, style="Card.TFrame")
@@ -9899,7 +9899,11 @@ document.getElementById("btnCopy").addEventListener("click", function(){
             command=lambda: self._open_upload_emp_doc_dialog(preset_emp_id=nid, on_saved=_reload_emp_docs_dlg, parent=dlg),
         ).pack(side="left", padx=(0, 6))
         ttk.Button(
-            d_bf, text="Download / Open...", style="Secondary.TButton",
+            d_bf, text="View / Preview...", style="Secondary.TButton",
+            command=lambda: self._view_emp_doc_by_id(int(d_tree.selection()[0].split("_")[1]), parent=dlg) if d_tree.selection() else None,
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            d_bf, text="Download...", style="Secondary.TButton",
             command=lambda: self._download_emp_doc_by_id(int(d_tree.selection()[0].split("_")[1]), parent=dlg) if d_tree.selection() else None,
         ).pack(side="left", padx=(0, 6))
         ttk.Button(
@@ -12699,12 +12703,14 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         self.emp_docs_tree.grid(row=0, column=0, sticky="nsew")
         sb_y.grid(row=0, column=1, sticky="ns")
         sb_x.grid(row=1, column=0, sticky="ew")
-        self.emp_docs_tree.bind("<Double-1>", lambda _e: self._download_selected_emp_doc())
+        self.emp_docs_tree.bind("<Double-1>", lambda _e: self._view_selected_emp_doc())
 
         bot = ttk.Frame(wrap, style="Card.TFrame")
         bot.pack(fill="x", pady=(8, 0))
-        ttk.Button(bot, text="Download / Open Selected...", style="Primary.TButton", command=self._download_selected_emp_doc).pack(side="left", padx=(0, 6))
+        ttk.Button(bot, text="View / Preview Selected", style="Primary.TButton", command=self._view_selected_emp_doc).pack(side="left", padx=(0, 6))
+        ttk.Button(bot, text="Download Selected...", style="Secondary.TButton", command=self._download_selected_emp_doc).pack(side="left", padx=(0, 6))
         ttk.Button(bot, text="Download All for Employee (.zip)...", style="Secondary.TButton", command=self._download_selected_emp_zip).pack(side="left", padx=(0, 6))
+        ttk.Button(bot, text="Download All Filtered (.zip)...", style="Secondary.TButton", command=self._download_filtered_emp_docs_zip).pack(side="left", padx=(0, 6))
         ttk.Button(bot, text="Delete Selected", style="Danger.TButton", command=self._delete_selected_emp_doc).pack(side="left", padx=(0, 6))
         ttk.Button(bot, text="Refresh", style="Secondary.TButton", command=self._refresh_emp_docs_tree).pack(side="right")
 
@@ -12834,6 +12840,78 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         dh = max(320, dlg.winfo_reqheight() + 20)
         dlg.minsize(dw, dh)
         dlg.geometry(f"{dw}x{dh}")
+
+    def _view_emp_doc_by_id(self, doc_id: int, parent=None) -> None:
+        """Preview an image document in-app (with Download button) or open PDF/DOCX in default viewer."""
+        row = get_hr_employee_document_blob(doc_id)
+        if not row:
+            messagebox.showerror("Not Found", "Document not found in database.", parent=parent or self)
+            return
+        fname = str(row["file_name"] or f"doc_{doc_id}")
+        tmp_dir = Path(tempfile.gettempdir()) / "AttendanceGen_Docs"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        tmp_p = tmp_dir / f"preview_{doc_id}_{fname}"
+        tmp_p.write_bytes(bytes(row["file_blob"]))
+        ext = tmp_p.suffix.lower()
+        if ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"):
+            try:
+                from PIL import Image, ImageTk
+                pv = tk.Toplevel(parent or self)
+                pv.title(f"Preview — {fname}")
+                self._setup_modal_dialog(pv, width=820, height=620, allow_minmax=True)
+                img = Image.open(tmp_p)
+                img.thumbnail((780, 520))
+                tk_img = ImageTk.PhotoImage(img)
+                lbl = ttk.Label(pv, image=tk_img)
+                lbl.image = tk_img  # keep reference
+                lbl.pack(fill="both", expand=True, padx=10, pady=10)
+                bf = ttk.Frame(pv, style="Card.TFrame")
+                bf.pack(fill="x", padx=10, pady=(0, 10))
+                ttk.Button(bf, text="Download / Save As...", style="Primary.TButton", command=lambda: self._download_emp_doc_by_id(doc_id, parent=pv)).pack(side="left", padx=(0, 6))
+                ttk.Button(bf, text="Open in External App", style="Secondary.TButton", command=lambda: os.startfile(str(tmp_p))).pack(side="left")
+                ttk.Button(bf, text="Close", style="Secondary.TButton", command=pv.destroy).pack(side="right")
+                return
+            except Exception:
+                pass
+        os.startfile(str(tmp_p))
+
+    def _view_selected_emp_doc(self) -> None:
+        sel = self.emp_docs_tree.selection()
+        if not sel:
+            messagebox.showwarning("Select Document", "Select a document row first.")
+            return
+        self._view_emp_doc_by_id(int(sel[0].split("_")[1]))
+
+    def _download_filtered_emp_docs_zip(self) -> None:
+        import zipfile
+        items = self.emp_docs_tree.get_children()
+        if not items:
+            messagebox.showinfo("No Documents", "No documents match the current filter.")
+            return
+        out_p = filedialog.asksaveasfilename(
+            title=f"Download {len(items)} Filtered Document(s) (.zip)",
+            defaultextension=".zip",
+            initialfile="Filtered_Employee_Documents.zip",
+            filetypes=[("ZIP archive", "*.zip")],
+        )
+        if not out_p:
+            return
+        added = 0
+        with zipfile.ZipFile(out_p, "w", zipfile.ZIP_DEFLATED) as zf:
+            for iid in items:
+                vals = self.emp_docs_tree.item(iid, "values")
+                did = int(vals[0])
+                blob_row = get_hr_employee_document_blob(did)
+                if not blob_row:
+                    continue
+                eid = re.sub(r"[^A-Za-z0-9_-]", "_", str(vals[1]))
+                enm = re.sub(r"[^A-Za-z0-9_-]", "_", str(vals[2]))[:24]
+                dtp = re.sub(r"[^A-Za-z0-9_-]", "_", str(vals[5]))[:24]
+                fn = f"{eid}_{enm}/{did}_{dtp}_{blob_row['file_name']}"
+                zf.writestr(fn, bytes(blob_row["file_blob"]))
+                added += 1
+        if messagebox.askyesno("ZIP Saved", f"Bundled {added} document(s) into:\n{out_p}\n\nOpen folder?"):
+            self._open_path(out_p, folder_only=True)
 
     def _download_emp_doc_by_id(self, doc_id: int, parent=None) -> None:
         row = get_hr_employee_document_blob(doc_id)
