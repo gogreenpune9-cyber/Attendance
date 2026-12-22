@@ -13099,7 +13099,7 @@ class AttendanceApp(tk.Tk):
 
     def _export_loans_excel(self) -> None:
         import openpyxl
-        from openpyxl.styles import Font as _Font, PatternFill as _PatternFill
+        from openpyxl.styles import Font as _Font, PatternFill as _PatternFill, Alignment as _Align
         from openpyxl.utils import get_column_letter as _gcl
         rows = self._get_filtered_salary_loans()
         if not rows:
@@ -13108,13 +13108,21 @@ class AttendanceApp(tk.Tk):
         f_ym, t_ym = self._parse_month_range(getattr(self, "loan_from_var", None), getattr(self, "loan_to_var", None))
         rng_tag = f"_{f_ym}_to_{t_ym}" if (f_ym or t_ym) else f"_{dt_mod.date.today().isoformat()}"
         out_p = filedialog.asksaveasfilename(
-            title="Export Salary Loan Register (.xlsx)",
+            title="Export Salary Loan Register & Monthwise Statements (.xlsx)",
             initialfile=f"Salary_Loans{rng_tag}.xlsx",
             defaultextension=".xlsx",
             filetypes=[("Excel Workbook", "*.xlsx")],
         )
         if not out_p:
             return
+
+        hdr_font = _Font(bold=True, color="FFFFFF")
+        hdr_fill = _PatternFill("solid", fgColor="1E3A8A")
+        mo_fill = _PatternFill("solid", fgColor="0F766E")
+        sub_fill = _PatternFill("solid", fgColor="E2E8F0")
+        emp_fill = _PatternFill("solid", fgColor="DBEAFE")
+        bold_font = _Font(bold=True)
+
         wb = openpyxl.Workbook()
         ws = wb.active
         ws.title = "Loan Register"
@@ -13126,25 +13134,169 @@ class AttendanceApp(tk.Tk):
         ws.append(headers)
         for ci in range(1, len(headers) + 1):
             c = ws.cell(row=1, column=ci)
-            c.font = _Font(bold=True, color="FFFFFF")
-            c.fill = _PatternFill("solid", fgColor="1E3A8A")
+            c.font = hdr_font
+            c.fill = hdr_fill
+            c.alignment = _Align(horizontal="center", vertical="center")
+
+        # Gather payments per loan for Sheet 2 (Monthwise Matrix) & Sheet 3 (Individual Statements)
+        pays_by_loan: dict[int, list[dict[str, object]]] = {}
+        all_yms: set[str] = set()
         for r in rows:
+            lid = int(r["id"])
+            plist = list_salary_loan_payments(lid)
+            pays_by_loan[lid] = plist
+            for p in plist:
+                ym_p = str(p.get("date_received") or "")[:7]
+                if len(ym_p) == 7 and ym_p[4] == "-":
+                    all_yms.add(ym_p)
             ws.append([
-                r["id"], r.get("emp_id", ""), r.get("employee_name", ""), r.get("company", ""), r.get("branch", ""),
+                lid, r.get("emp_id", ""), r.get("employee_name", ""), r.get("company", ""), r.get("branch", ""),
                 r.get("interest_type", ""), float(r.get("interest_rate") or 0), float(r.get("principal") or 0),
                 int(r.get("tenure_months") or 0), float(r.get("emi_amount") or 0), fmt_dmy(str(r.get("start_date") or "")),
                 float(r.get("total_paid") or 0), float(r.get("total_principal_paid") or 0),
                 float(r.get("total_interest_paid") or 0), float(r.get("remaining_principal") or 0),
                 r.get("status", ""), r.get("remarks", ""),
             ])
+
+        # Sheet 2: Monthwise Matrix (one row per loan, dynamic MMM-YYYY columns)
+        sorted_yms = sorted(all_yms)
+        ym_labels: list[str] = []
+        for ym in sorted_yms:
+            try:
+                ym_labels.append(dt_mod.datetime.strptime(ym, "%Y-%m").strftime("%b-%Y"))
+            except ValueError:
+                ym_labels.append(ym)
+
+        ws_m = wb.create_sheet("Monthwise Matrix")
+        m_base = ["Loan ID", "Emp ID", "Employee Name", "Company", "Branch", "Principal", "EMI", "Start Date", "Total Paid", "Remaining", "Status"]
+        m_hdrs = m_base + ym_labels
+        ws_m.append(m_hdrs)
+        for ci in range(1, len(m_hdrs) + 1):
+            c = ws_m.cell(row=1, column=ci)
+            c.font = hdr_font
+            c.fill = hdr_fill if ci <= len(m_base) else mo_fill
+            c.alignment = _Align(horizontal="center", vertical="center")
+
+        mo_totals = {ym: 0.0 for ym in sorted_yms}
+        tot_pri = tot_paid = tot_rem = 0.0
+        for r in rows:
+            lid = int(r["id"])
+            by_ym: dict[str, float] = {}
+            for p in pays_by_loan.get(lid, []):
+                ym_p = str(p.get("date_received") or "")[:7]
+                if ym_p:
+                    by_ym[ym_p] = round(by_ym.get(ym_p, 0.0) + float(p.get("amount_paid") or 0.0), 2)
+            pri_v = float(r.get("principal") or 0)
+            paid_v = float(r.get("total_paid") or 0)
+            rem_v = float(r.get("remaining_principal") or 0)
+            tot_pri += pri_v
+            tot_paid += paid_v
+            tot_rem += rem_v
+            row_vals: list[object] = [
+                lid, r.get("emp_id", ""), r.get("employee_name", ""), r.get("company", ""), r.get("branch", ""),
+                pri_v, float(r.get("emi_amount") or 0), fmt_dmy(str(r.get("start_date") or "")),
+                paid_v, rem_v, r.get("status", ""),
+            ]
+            for ym in sorted_yms:
+                v_m = round(by_ym.get(ym, 0.0), 2)
+                mo_totals[ym] = round(mo_totals[ym] + v_m, 2)
+                row_vals.append(v_m)
+            ws_m.append(row_vals)
+        ws_m.append([
+            "", "", "TOTAL", "", "", round(tot_pri, 2), "", "", round(tot_paid, 2), round(tot_rem, 2), "",
+            *[round(mo_totals[ym], 2) for ym in sorted_yms],
+        ])
+        for ci in range(1, len(m_hdrs) + 1):
+            c = ws_m.cell(row=ws_m.max_row, column=ci)
+            c.font = bold_font
+            c.fill = sub_fill
+        ws_m.freeze_panes = "D2"
+        for ci in range(1, len(m_hdrs) + 1):
+            ws_m.column_dimensions[_gcl(ci)].width = 24 if ci == 3 else 14
+
+        # Sheet 3: Individual Statements (detailed monthwise deduction statement per employee/loan)
+        ws_i = wb.create_sheet("Individual Statements")
+        i_hdrs = [
+            "Loan ID", "Emp ID", "Employee Name", "Company", "Month #",
+            "Month (MMM-YYYY)", "Date Received", "Amount Paid", "Interest Paid",
+            "Principal Paid", "Remaining Principal", "Remarks", "Recorded By",
+        ]
+        ws_i.append(i_hdrs)
+        for ci in range(1, len(i_hdrs) + 1):
+            c = ws_i.cell(row=1, column=ci)
+            c.font = hdr_font
+            c.fill = hdr_fill
+            c.alignment = _Align(horizontal="center", vertical="center")
+
+        for r in sorted(rows, key=lambda x: (str(x.get("employee_name") or "").lower(), int(x["id"]))):
+            lid = int(r["id"])
+            eid = str(r.get("emp_id") or "")
+            nm = str(r.get("employee_name") or "")
+            comp = str(r.get("company") or "")
+            # Employee / Loan header banner
+            ws_i.append([
+                lid, eid, nm, comp, "",
+                f"Principal: {float(r.get('principal') or 0):,.2f}",
+                f"EMI: {float(r.get('emi_amount') or 0):,.2f}",
+                f"Paid: {float(r.get('total_paid') or 0):,.2f}",
+                "", "",
+                f"Bal: {float(r.get('remaining_principal') or 0):,.2f}",
+                f"Status: {r.get('status', '')}",
+                f"Start: {fmt_dmy(str(r.get('start_date') or ''))}",
+            ])
+            for ci in range(1, len(i_hdrs) + 1):
+                c = ws_i.cell(row=ws_i.max_row, column=ci)
+                c.font = bold_font
+                c.fill = emp_fill
+
+            plist = pays_by_loan.get(lid, [])
+            if not plist:
+                ws_i.append([lid, eid, nm, comp, "-", "-", "-", 0.0, 0.0, 0.0, float(r.get("remaining_principal") or 0), "No deductions recorded yet", ""])
+            else:
+                s_amt = s_int = s_pri = 0.0
+                for p in plist:
+                    dt_r = str(p.get("date_received") or "")
+                    try:
+                        mo_lbl = dt_mod.datetime.strptime(dt_r[:7], "%Y-%m").strftime("%b-%Y")
+                    except ValueError:
+                        mo_lbl = dt_r[:7]
+                    a_p = float(p.get("amount_paid") or 0.0)
+                    i_p = float(p.get("interest_paid") or 0.0)
+                    pr_p = float(p.get("principal_paid") or 0.0)
+                    rem_p = float(p.get("remaining_principal") or 0.0)
+                    s_amt += a_p
+                    s_int += i_p
+                    s_pri += pr_p
+                    ws_i.append([
+                        lid, eid, nm, comp, int(p.get("month_number") or 0),
+                        mo_lbl, fmt_dmy(dt_r), round(a_p, 2), round(i_p, 2), round(pr_p, 2), round(rem_p, 2),
+                        p.get("remarks", ""), p.get("created_by", ""),
+                    ])
+                ws_i.append([
+                    "", "", f"Subtotal ({nm} - Loan #{lid})", "", f"{len(plist)} mo",
+                    "", "", round(s_amt, 2), round(s_int, 2), round(s_pri, 2),
+                    round(float(r.get("remaining_principal") or 0), 2), "", "",
+                ])
+                for ci in range(1, len(i_hdrs) + 1):
+                    c = ws_i.cell(row=ws_i.max_row, column=ci)
+                    c.font = bold_font
+                    c.fill = sub_fill
+        ws_i.freeze_panes = "D2"
+        for ci in range(1, len(i_hdrs) + 1):
+            ws_i.column_dimensions[_gcl(ci)].width = 24 if ci in (3, 12) else 15
+
         attach_employee_dropdown_sheet(
             wb, ws, name_col=3, emp_id_col=2, company_col=4, branch_col=5,
             policy=self.policy, start_row=ws.max_row + 1, end_row=ws.max_row + 100,
         )
+        ws.freeze_panes = "D2"
         for ci in range(1, len(headers) + 1):
-            ws.column_dimensions[_gcl(ci)].width = 16
+            ws.column_dimensions[_gcl(ci)].width = 24 if ci == 3 else 15
         wb.save(out_p)
-        if messagebox.askyesno("Exported", f"Saved {len(rows)} loan record(s) to:\n{out_p}\n\nOpen file now?"):
+        if messagebox.askyesno(
+            "Exported",
+            f"Saved {len(rows)} loan record(s) with 'Loan Register', 'Monthwise Matrix', and 'Individual Statements' to:\n{out_p}\n\nOpen file now?",
+        ):
             self._open_path(out_p)
 
     def _export_loans_pdf_company_wise(self) -> None:
