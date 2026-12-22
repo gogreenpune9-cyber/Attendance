@@ -4836,24 +4836,25 @@ th{{background:#f8fafc;text-align:left}}
 <div class="chkgrid">
 {"".join(f'<label><input type="checkbox" name="chk_doc" value="{d}"> {d}</label>' for d in ("Latest updated CV","Address Proof","Photo identity proof","Birth date certificate","PAN Xerox","Graduation/ Diploma certificate","HSC","SSC","Certificate of any other courses done","Last salary slip from previous employer","Experience & Relieving letter from previous employer","2 color passport size photos"))}
 </div>
-<button type="submit" class="btn">{"Save & Generate JSON Metadata" if offline_mode else "Submit Personal Data Form"}</button>
+<button type="submit" class="btn">{"Save & Send to HR" if offline_mode else "Submit Personal Data Form"}</button>
 </form>
-{"" if not offline_mode else '''<div id="metaBox" style="display:none;margin-top:18px;padding:14px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px">
-  <h3 style="margin:0 0 6px;color:#15803d;font-size:15px">Saved! Share this JSON Metadata with HR</h3>
-  <p style="margin:0 0 8px;font-size:12px;color:#475569">Tap <b>Copy JSON Metadata</b> (or <b>Share via WhatsApp</b> / <b>Download .json</b>) and send it to HR so it syncs into the database.</p>
-  <textarea id="metaOut" readonly style="width:100%;height:130px;font-family:monospace;font-size:11px;padding:8px;border:1px solid #94a3b8;border-radius:6px"></textarea>
-  <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px">
-    <button type="button" id="btnCopy" class="btn" style="margin-top:0;background:#0f766e">Copy JSON Metadata</button>
-    <button type="button" id="btnWa" class="btn" style="margin-top:0;background:#16a34a">Share via WhatsApp</button>
-    <button type="button" id="btnDl" class="btn" style="margin-top:0;background:#475569">Download .json</button>
+{"" if not offline_mode else '''<div id="metaBox" style="display:none;margin-top:18px;padding:16px;background:#f0fdf4;border:1px solid #86efac;border-radius:8px">
+  <h3 style="margin:0 0 6px;color:#15803d;font-size:16px">Form Ready to Send!</h3>
+  <p style="margin:0 0 12px;font-size:13px;color:#334155">Tap <b>Send via WhatsApp</b> or <b>Send via Email</b> below to submit your details to HR.</p>
+  <div style="display:flex;flex-wrap:wrap;gap:10px">
+    <button type="button" id="btnWa" class="btn" style="margin-top:0;background:#16a34a">Send via WhatsApp</button>
+    <button type="button" id="btnMail" class="btn" style="margin-top:0;background:#1d4ed8">Send via Email</button>
+    <button type="button" id="btnCopy" class="btn" style="margin-top:0;background:#475569">Copy Response</button>
   </div>
-  <div id="copyMsg" style="margin-top:6px;font-size:12px;color:#15803d;font-weight:600"></div>
+  <div id="copyMsg" style="margin-top:8px;font-size:12px;color:#15803d;font-weight:600"></div>
 </div>'''}
 </div>
 {"" if not offline_mode else '''<script>
-var _lastJson = "";
-var _lastCompact = "";
-var _lastFname = "Candidate_Form.json";
+var _shareText = "";
+var _candName = "Candidate";
+function _b64Utf8(str){
+  return btoa(unescape(encodeURIComponent(str)));
+}
 document.getElementById("onbForm").addEventListener("submit", function(e){
   e.preventDefault();
   var fd = new FormData(this);
@@ -4862,57 +4863,43 @@ document.getElementById("onbForm").addEventListener("submit", function(e){
     if(k === "chk_doc"){ obj.chk_doc.push(v); }
     else if(v !== "") { obj[k] = v; }
   });
-  _lastJson = JSON.stringify(obj, null, 2);
-  _lastCompact = JSON.stringify(obj);
-  var nm = (obj.emp_name_aadhar || "candidate").replace(/[^A-Za-z0-9_-]+/g, "_");
-  _lastFname = "Candidate_Form_" + nm + ".json";
-  document.getElementById("metaOut").value = _lastJson;
+  _candName = obj.emp_name_aadhar || "Candidate";
+  var enc = _b64Utf8(JSON.stringify(obj));
+  _shareText = "Candidate Onboarding Submission - " + _candName + "\\n[CANDIDATE_DATA]" + enc + "[/CANDIDATE_DATA]";
   document.getElementById("metaBox").style.display = "block";
   document.getElementById("metaBox").scrollIntoView({behavior: "smooth"});
 });
-document.getElementById("btnCopy").addEventListener("click", function(){
-  var ta = document.getElementById("metaOut");
-  ta.select();
-  ta.setSelectionRange(0, 999999);
-  try { document.execCommand("copy"); } catch(_e) {}
-  if(navigator.clipboard && navigator.clipboard.writeText){
-    navigator.clipboard.writeText(ta.value).catch(function(){});
-  }
-  document.getElementById("copyMsg").textContent = "Copied! Paste and send to HR on WhatsApp or Email.";
-});
 document.getElementById("btnWa").addEventListener("click", function(){
-  if(!_lastCompact) return;
+  if(!_shareText) return;
   if(navigator.share){
-    navigator.share({title: _lastFname, text: _lastCompact}).catch(function(){
-      window.location.href = "whatsapp://send?text=" + encodeURIComponent(_lastCompact);
+    navigator.share({title: "Onboarding Form - " + _candName, text: _shareText}).catch(function(){
+      window.location.href = "whatsapp://send?text=" + encodeURIComponent(_shareText);
     });
   } else {
-    window.location.href = "whatsapp://send?text=" + encodeURIComponent(_lastCompact);
+    window.location.href = "whatsapp://send?text=" + encodeURIComponent(_shareText);
   }
 });
-document.getElementById("btnDl").addEventListener("click", function(){
-  if(!_lastJson) return;
-  try {
-    if(navigator.canShare && typeof File !== "undefined"){
-      var f = new File([_lastJson], _lastFname, {type: "application/json"});
-      if(navigator.canShare({files: [f]})){
-        navigator.share({files: [f], title: _lastFname}).catch(function(){});
-        return;
-      }
-    }
-  } catch(_e) {}
-  try {
-    var blob = new Blob([_lastJson], {type: "application/json"});
-    var a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = _lastFname;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    document.getElementById("copyMsg").textContent = "Download triggered. If blocked by Android Web viewer, use 'Copy JSON Metadata' or open in Chrome.";
-  } catch(_e2) {
-    document.getElementById("copyMsg").textContent = "File download is blocked in this viewer. Tap 'Copy JSON Metadata' and paste to HR.";
+document.getElementById("btnMail").addEventListener("click", function(){
+  if(!_shareText) return;
+  var subj = encodeURIComponent("Employee Personal Data Form - " + _candName);
+  var body = encodeURIComponent(_shareText);
+  window.location.href = "mailto:?subject=" + subj + "&body=" + body;
+});
+document.getElementById("btnCopy").addEventListener("click", function(){
+  if(!_shareText) return;
+  var tmp = document.createElement("textarea");
+  tmp.value = _shareText;
+  tmp.style.position = "fixed";
+  tmp.style.opacity = "0";
+  document.body.appendChild(tmp);
+  tmp.select();
+  tmp.setSelectionRange(0, 999999);
+  try { document.execCommand("copy"); } catch(_e) {}
+  document.body.removeChild(tmp);
+  if(navigator.clipboard && navigator.clipboard.writeText){
+    navigator.clipboard.writeText(_shareText).catch(function(){});
   }
+  document.getElementById("copyMsg").textContent = "Copied! Paste and send to HR on WhatsApp or Email.";
 });
 </script>'''}
 </body></html>"""
@@ -5044,6 +5031,59 @@ document.getElementById("btnDl").addEventListener("click", function(){
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         return ip, int(srv.server_address[1])
 
+    def _ensure_cloudflared_tunnel(self, local_port: int) -> str:
+        """Start a free trycloudflare.com HTTPS tunnel so candidates on 5G/home internet can submit directly."""
+        cur_url = str(getattr(self, "_onb_public_url", "") or "").strip()
+        proc = getattr(self, "_onb_cf_proc", None)
+        if cur_url and proc is not None and proc.poll() is None:
+            return cur_url
+
+        cf_bin = shutil.which("cloudflared")
+        if not cf_bin:
+            local_app = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()) / "AttendanceGen"
+            local_app.mkdir(parents=True, exist_ok=True)
+            cf_path = local_app / "cloudflared.exe"
+            if not cf_path.exists() or cf_path.stat().st_size < 1_000_000:
+                dl_url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe"
+                urllib.request.urlretrieve(dl_url, str(cf_path))
+            cf_bin = str(cf_path)
+
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.Popen(
+            [cf_bin, "tunnel", "--url", f"http://127.0.0.1:{local_port}", "--no-autoupdate"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=creation_flags,
+        )
+        self._onb_cf_proc = proc
+        found_url = ""
+        import time as _t_mod
+        deadline = _t_mod.time() + 25.0
+        while _t_mod.time() < deadline and proc.stdout is not None:
+            ln = proc.stdout.readline()
+            if not ln:
+                if proc.poll() is not None:
+                    break
+                continue
+            m = re.search(r"(https://[a-zA-Z0-9.-]+\.trycloudflare\.com)", ln)
+            if m:
+                found_url = m.group(1)
+                break
+        if not found_url:
+            raise RuntimeError("Could not obtain trycloudflare.com tunnel URL. Check internet connection.")
+        self._onb_public_url = found_url
+
+        def _drain() -> None:
+            if proc.stdout is not None:
+                for _ in proc.stdout:
+                    pass
+
+        threading.Thread(target=_drain, daemon=True).start()
+        return found_url
+
     def _open_candidate_onboarding_dialog(self) -> None:
         """Shareable Candidate Onboarding Link generator & HR Review Queue."""
         try:
@@ -5095,30 +5135,46 @@ document.getElementById("btnDl").addEventListener("click", function(){
                     row.get("submitted_at", ""), row.get("emp_id_assigned", ""),
                 ))
 
+        def _base_url() -> str:
+            pub = str(getattr(self, "_onb_public_url", "") or "").strip()
+            return pub if pub else f"http://{host_ip}:{port}"
+
         def _on_tree_select(_e=None) -> None:
             sel = tr.selection()
             if not sel:
                 return
             row = subs_cache.get(int(sel[0]))
             if row and row.get("token"):
-                v_link.set(f"http://{host_ip}:{port}/onboard?token={row['token']}")
+                v_link.set(f"{_base_url()}/onboard?token={row['token']}")
 
         tr.bind("<<TreeviewSelect>>", _on_tree_select)
 
         def _gen_link() -> None:
             try:
                 inv = create_candidate_onboarding_invite(candidate_name=v_cand.get().strip(), created_by=uname)
-                url = f"http://{host_ip}:{port}/onboard?token={inv['token']}"
+                pub_base = str(getattr(self, "_onb_public_url", "") or "").strip()
+                if not pub_base:
+                    try:
+                        self._set_busy(True, "Starting Public HTTPS Tunnel (trycloudflare.com)...")
+                        pub_base = self._ensure_cloudflared_tunnel(port)
+                    except Exception:
+                        pub_base = ""
+                    finally:
+                        self._set_busy(False, "Ready")
+                url = f"{pub_base or f'http://{host_ip}:{port}'}/onboard?token={inv['token']}"
                 v_link.set(url)
                 dlg.clipboard_clear()
                 dlg.clipboard_append(url)
                 dlg.update()
                 _refresh()
+                mode_note = (
+                    "Public HTTPS link (works on 5G / Home / Anywhere while AttendanceGen is open)."
+                    if pub_base else
+                    "Local LAN link (cloudflared tunnel unavailable; works on same Wi-Fi only)."
+                )
                 messagebox.showinfo(
                     "Link Created & Copied",
-                    f"Shareable link copied to clipboard:\n\n{url}\n\n"
-                    f"Note: Works on the same office network/Wi-Fi while AttendanceGen is open.\n"
-                    f"For remote candidates outside the office, use 'Export Offline Form (.html)...'.",
+                    f"Shareable link copied to clipboard:\n\n{url}\n\n{mode_note}",
                     parent=dlg,
                 )
             except Exception as exc:
@@ -5235,15 +5291,20 @@ document.getElementById("btnDl").addEventListener("click", function(){
             txt.pack(fill="both", expand=True)
 
             def _do_paste_import() -> None:
+                import base64 as _b64
                 raw_s = txt.get("1.0", "end").strip()
                 if not raw_s:
                     return
                 try:
+                    m_cd = re.search(r"\[CANDIDATE_DATA\](.*?)\[/CANDIDATE_DATA\]", raw_s, re.DOTALL)
+                    if m_cd:
+                        b64_s = re.sub(r"\s+", "", m_cd.group(1))
+                        raw_s = _b64.b64decode(b64_s).decode("utf-8")
                     data = json.loads(raw_s)
                     pdlg.destroy()
                     _ingest_candidate_json_dict(data)
                 except Exception as exc:
-                    messagebox.showerror("Invalid JSON", str(exc), parent=pdlg)
+                    messagebox.showerror("Invalid Response", str(exc), parent=pdlg)
 
             pbf = ttk.Frame(pf_frm, style="Card.TFrame")
             pbf.pack(fill="x", pady=(8, 0))
@@ -5315,7 +5376,7 @@ document.getElementById("btnDl").addEventListener("click", function(){
         bf.pack(fill="x", pady=(8, 0))
         ttk.Button(bf, text="Review & Save to Employee Master...", style="Primary.TButton", command=_review_selected).pack(side="left", padx=(0, 6))
         ttk.Button(bf, text="Import File (.json)...", style="Secondary.TButton", command=_import_offline_json).pack(side="left", padx=(0, 6))
-        ttk.Button(bf, text="Paste JSON Metadata...", style="Secondary.TButton", command=_paste_offline_json).pack(side="left", padx=(0, 6))
+        ttk.Button(bf, text="Paste Candidate Response...", style="Secondary.TButton", command=_paste_offline_json).pack(side="left", padx=(0, 6))
         ttk.Button(bf, text="Generate PDF...", style="Secondary.TButton", command=_pdf_selected).pack(side="left", padx=(0, 6))
         ttk.Button(bf, text="Refresh", style="Secondary.TButton", command=_refresh).pack(side="left", padx=(0, 6))
         ttk.Button(bf, text="Delete", style="Danger.TButton", command=_del_selected).pack(side="left")
