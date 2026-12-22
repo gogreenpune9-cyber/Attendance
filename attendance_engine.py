@@ -2954,7 +2954,7 @@ def download_bulk_employee_template(out_path: str, policy: PolicyConfig | None =
         "Bank Name", "Branch", "Account No.", "IFSC Code", "New Bank A/C (Mar 26)", "New IFSC (Mar 26)",
         "Permanent Address", "Present Address", "Comm. Address",
         # Tab 4 & 5: Reviews, Category, Docs & Family Details
-        "Employee Category", "Internship End Date (DD-MMM-YYYY)",
+        "Employee Category", "Internship End Date (DD-MMM-YYYY)", "Stipend Amount",
         "3 Months Review (DD-MMM-YYYY)", "3M Conducted", "6 Months Review (DD-MMM-YYYY)", "6M Conducted",
         "Confirmation Date (DD-MMM-YYYY)", "Qualification", "Educational Docs",
         "Original Doc / Return", "File Allocation", "Old Emp ID", "Family Details",
@@ -2978,14 +2978,14 @@ def download_bulk_employee_template(out_path: str, policy: PolicyConfig | None =
         26: 18, 27: 18, 28: 26, 29: 26, 30: 22, 31: 18, 32: 18,
         33: 18, 34: 16, 35: 14, 36: 15, 37: 16, 38: 16, 39: 16,
         40: 22, 41: 18, 42: 20, 43: 16, 44: 22, 45: 16, 46: 32, 47: 32, 48: 32,
-        49: 20, 50: 28, 51: 26, 52: 14, 53: 26, 54: 14, 55: 26, 56: 22, 57: 26, 58: 24, 59: 20, 60: 14, 61: 42,
+        49: 20, 50: 28, 51: 16, 52: 26, 53: 14, 54: 26, 55: 14, 56: 26, 57: 22, 58: 26, 59: 24, 60: 20, 61: 14, 62: 42,
     }
     for col_idx, w in widths.items():
         ws.column_dimensions[get_column_letter(col_idx)].width = w
     ws.freeze_panes = "D2"
 
     # Format ID / phone / account / Aadhar columns as text for rows 2..500
-    text_cols = (2, 26, 27, 32, 33, 37, 38, 42, 44, 60)
+    text_cols = (2, 26, 27, 32, 33, 37, 38, 42, 44, 61)
     for r in range(2, 501):
         for tc in text_cols:
             ws.cell(row=r, column=tc).number_format = "@"
@@ -3004,15 +3004,15 @@ def download_bulk_employee_template(out_path: str, policy: PolicyConfig | None =
     static_dvs = [
         ("A", "ADD,UPDATE,LEFT"),
         ("F", comp_csv),
-        ("G", "ESSL,EFSR,ESSL+EFSR"),
+        ("G", "ESSL,EFSR,ESSL+EFSR,Paid,Unpaid"),
         ("J", "Yes,No"),
         ("S", "Male,Female,Other"),
         ("T", "Single,Married,Widowed,Divorced"),
         ("U", "A+,A-,B+,B-,O+,O-,AB+,AB-"),
         ("AI", "YES,NO"),
         ("AJ", "YES,NO"),
-        ("AZ", "Pending,Yes,No"),
-        ("BB", "Pending,Yes,No"),
+        ("BA", "Pending,Yes,No"),
+        ("BC", "Pending,Yes,No"),
     ]
     for col_ltr, csv_vals in static_dvs:
         dv = DataValidation(type="list", formula1=f'"{csv_vals}"', allow_blank=True)
@@ -3150,6 +3150,7 @@ def process_bulk_employee_file(
         ("comm_address", ("comm. address", "comm address"), False),
         ("employee_category", ("employee category",), False),
         ("internship_end_date", ("internship end date",), True),
+        ("stipend_amount", ("stipend amount", "stipend"), False),
         ("review_3m_date", ("3 months review",), True),
         ("review_3m_conducted", ("3m conducted",), False),
         ("review_6m_date", ("6 months review",), True),
@@ -3211,7 +3212,8 @@ def process_bulk_employee_file(
                 dept = normalize_department(_cell_text(ws_in, r, col_dept).strip())
                 essl_name = (_cell_text(ws_in, r, col_essl).strip() if col_essl else "") or mis_name
                 comp = _cell_text(ws_in, r, col_comp).strip().upper() if col_comp else ""
-                emp_type = (_cell_text(ws_in, r, col_type).strip().upper() if col_type else "") or "ESSL"
+                raw_type = (_cell_text(ws_in, r, col_type).strip() if col_type else "") or "ESSL"
+                emp_type = {"PAID": "Paid", "UNPAID": "Unpaid"}.get(raw_type.upper(), raw_type.upper())
                 emp_region = _cell_text(ws_in, r, col_reg).strip() if col_reg else ""
                 emp_base = _cell_text(ws_in, r, col_base).strip() if col_base else ""
                 emp_co = _norm_co_flag(_cell_text(ws_in, r, col_co)) if col_co else ""

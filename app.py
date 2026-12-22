@@ -3685,6 +3685,7 @@ class AttendanceApp(tk.Tk):
         v_email = tk.StringVar()
         v_comp = tk.StringVar(value=(get_company_codes() or ["KIAM"])[0])
         v_type = tk.StringVar(value="ESSL")
+        v_stipend = tk.StringVar()
         v_co_app = tk.BooleanVar(value=False)
         sheet_path = self.mst_sheet_var.get().strip()
         v_add_sheet = tk.BooleanVar(value=bool(sheet_path))
@@ -3727,12 +3728,15 @@ class AttendanceApp(tk.Tk):
             row=8, column=1, sticky="ew", padx=8, pady=3
         )
         ttk.Label(frm, text="Type:", style="Card.TLabel").grid(row=9, column=0, sticky="w", pady=3)
-        ttk.Combobox(frm, textvariable=v_type, values=["ESSL", "EFSR", "ESSL+EFSR"], state="readonly").grid(
-            row=9, column=1, sticky="ew", padx=8, pady=3
-        )
+        cb_type_add = ttk.Combobox(frm, textvariable=v_type, values=["ESSL", "EFSR", "ESSL+EFSR"], state="readonly")
+        cb_type_add.grid(row=9, column=1, sticky="ew", padx=8, pady=3)
+        lbl_stipend_add = ttk.Label(frm, text="Stipend Amount:", style="Card.TLabel")
+        lbl_stipend_add.grid(row=10, column=0, sticky="w", pady=3)
+        ent_stipend_add = ttk.Entry(frm, textvariable=v_stipend)
+        ent_stipend_add.grid(row=10, column=1, sticky="ew", padx=8, pady=3)
         ttk.Checkbutton(
             frm, text="CO Applicable", variable=v_co_app, style="Card.TCheckbutton",
-        ).grid(row=10, column=0, columnspan=2, sticky="w", pady=3)
+        ).grid(row=11, column=0, columnspan=2, sticky="w", pady=3)
 
         chk = ttk.Checkbutton(
             frm,
@@ -3741,7 +3745,7 @@ class AttendanceApp(tk.Tk):
             style="Card.TCheckbutton",
             state="normal" if sheet_path else "disabled",
         )
-        chk.grid(row=11, column=0, columnspan=2, sticky="w", pady=(6, 4))
+        chk.grid(row=12, column=0, columnspan=2, sticky="w", pady=(6, 4))
 
         hr_vars: dict[str, tk.StringVar] = {}
         _DATE_FLDS = {"doj", "dob", "review_3m_date", "review_6m_date", "confirmation_date", "internship_end_date"}
@@ -3826,6 +3830,9 @@ class AttendanceApp(tk.Tk):
             ("file_allocation", "File Allocation:"), ("old_emp_id", "Old Emp ID:"),
         ])
         self._wire_internship_autocalc(hr_vars)
+        self._wire_intern_type_and_stipend(
+            v_type, cb_type_add, lbl_stipend_add, ent_stipend_add, v_stipend, v_scheme, hr_vars,
+        )
         get_family_str_add, save_family_docs_add = self._build_family_details_tab(nb, "", emp_id="")
 
         def on_save() -> None:
@@ -3870,6 +3877,7 @@ class AttendanceApp(tk.Tk):
                         val_s = parse_dmy_to_iso(val_s)
                     hr_rec[fk] = val_s
                 hr_rec["family_details"] = get_family_str_add()
+                hr_rec["stipend_amount"] = v_stipend.get().strip() if v_type.get().strip() == "Paid" else ""
                 if not hr_rec.get("internship_end_date") and hr_rec.get("doj") and hr_rec.get("employee_category"):
                     hr_rec["internship_end_date"] = calc_internship_end_date(str(hr_rec["doj"]), str(hr_rec["employee_category"]))
                 if em and not hr_rec.get("email_official"):
@@ -6124,6 +6132,56 @@ class AttendanceApp(tk.Tk):
 
         v_doj.trace_add("write", _recalc)
         v_cat.trace_add("write", _recalc)
+
+    def _wire_intern_type_and_stipend(
+        self,
+        v_type: tk.StringVar,
+        cb_type: ttk.Combobox,
+        lbl_stipend: ttk.Label,
+        ent_stipend: ttk.Entry,
+        v_stipend: tk.StringVar,
+        v_scheme: tk.StringVar,
+        hr_vars: dict[str, tk.StringVar],
+    ) -> None:
+        """Switch Type options to Paid/Unpaid when Intern is selected, and toggle Stipend Amount when Paid."""
+        def _is_intern() -> bool:
+            for s in (
+                v_scheme.get(),
+                hr_vars.get("employee_category", tk.StringVar()).get(),
+                hr_vars.get("designation", tk.StringVar()).get(),
+            ):
+                if "intern" in str(s or "").lower():
+                    return True
+            return False
+
+        def _sync(*_a) -> None:
+            intern = _is_intern()
+            cur_tp = v_type.get().strip()
+            if intern:
+                cb_type.configure(values=["Paid", "Unpaid"])
+                if cur_tp not in ("Paid", "Unpaid"):
+                    v_type.set("Paid")
+                    cur_tp = "Paid"
+                if cur_tp == "Paid":
+                    lbl_stipend.grid()
+                    ent_stipend.grid()
+                else:
+                    lbl_stipend.grid_remove()
+                    ent_stipend.grid_remove()
+                    v_stipend.set("")
+            else:
+                cb_type.configure(values=["ESSL", "EFSR", "ESSL+EFSR"])
+                if cur_tp in ("Paid", "Unpaid"):
+                    v_type.set("ESSL")
+                lbl_stipend.grid_remove()
+                ent_stipend.grid_remove()
+
+        v_type.trace_add("write", _sync)
+        v_scheme.trace_add("write", _sync)
+        for fk in ("employee_category", "designation"):
+            if fk in hr_vars:
+                hr_vars[fk].trace_add("write", _sync)
+        _sync()
 
     def _build_family_details_tab(self, nb: ttk.Notebook, raw_family_str: str, emp_id: str = ""):
         """Create 'Family Details (Up to 7)' tab with Aadhar, PAN, Photo/Aadhar/PAN uploads and return (get_family_str, save_family_docs)."""
@@ -8641,6 +8699,7 @@ class AttendanceApp(tk.Tk):
         v_dp = tk.StringVar(value=cur_dp)
         v_cp = tk.StringVar(value=cur_cp if cur_cp != "NONE" else (get_company_codes() or ["IAM"])[0])
         v_tp = tk.StringVar(value=cur_tp)
+        v_stipend = tk.StringVar(value=str(hr_rec.get("stipend_amount") or ""))
         v_rg = tk.StringVar(value=cur_rg)
         v_bl = tk.StringVar(value=cur_bl)
         v_co = tk.StringVar(value=cur_co if cur_co in ("Yes", "No") else "No")
@@ -8676,20 +8735,23 @@ class AttendanceApp(tk.Tk):
             row=7, column=1, sticky="ew", padx=8, pady=3,
         )
         ttk.Label(frm, text="Type:", style="Card.TLabel").grid(row=8, column=0, sticky="w", pady=3)
-        ttk.Combobox(frm, textvariable=v_tp, values=["ESSL", "EFSR", "ESSL+EFSR"], state="readonly").grid(
-            row=8, column=1, sticky="ew", padx=8, pady=3,
-        )
-        ttk.Label(frm, text="Scheme:", style="Card.TLabel").grid(row=9, column=0, sticky="w", pady=3)
+        cb_type_edit = ttk.Combobox(frm, textvariable=v_tp, values=["ESSL", "EFSR", "ESSL+EFSR"], state="readonly")
+        cb_type_edit.grid(row=8, column=1, sticky="ew", padx=8, pady=3)
+        lbl_stipend_edit = ttk.Label(frm, text="Stipend Amount:", style="Card.TLabel")
+        lbl_stipend_edit.grid(row=9, column=0, sticky="w", pady=3)
+        ent_stipend_edit = ttk.Entry(frm, textvariable=v_stipend)
+        ent_stipend_edit.grid(row=9, column=1, sticky="ew", padx=8, pady=3)
+        ttk.Label(frm, text="Scheme:", style="Card.TLabel").grid(row=10, column=0, sticky="w", pady=3)
         self._make_lookup_combo(frm, v_sc, "scheme", extra_defaults=ACTIVE_SCHEMES, allow_add=True).grid(
-            row=9, column=1, sticky="ew", padx=8, pady=3,
-        )
-        ttk.Label(frm, text="CO Applicable:", style="Card.TLabel").grid(row=10, column=0, sticky="w", pady=3)
-        ttk.Combobox(frm, textvariable=v_co, values=["No", "Yes"], state="readonly").grid(
             row=10, column=1, sticky="ew", padx=8, pady=3,
+        )
+        ttk.Label(frm, text="CO Applicable:", style="Card.TLabel").grid(row=11, column=0, sticky="w", pady=3)
+        ttk.Combobox(frm, textvariable=v_co, values=["No", "Yes"], state="readonly").grid(
+            row=11, column=1, sticky="ew", padx=8, pady=3,
         )
 
         left_box = ttk.LabelFrame(frm, text=" Exit / LEFT Status ", padding=6)
-        left_box.grid(row=11, column=0, columnspan=2, sticky="ew", pady=(6, 4))
+        left_box.grid(row=12, column=0, columnspan=2, sticky="ew", pady=(6, 4))
         left_box.columnconfigure(2, weight=1)
         ttk.Checkbutton(left_box, text="Mark as LEFT", variable=v_left, style="Card.TCheckbutton").grid(
             row=0, column=0, sticky="w", padx=(0, 10),
@@ -8788,6 +8850,9 @@ class AttendanceApp(tk.Tk):
             ("validation_flags", "Validation Flags:", False), ("source_sheet", "HR Sheet:", False),
         ])
         self._wire_internship_autocalc(hr_vars)
+        self._wire_intern_type_and_stipend(
+            v_tp, cb_type_edit, lbl_stipend_edit, ent_stipend_edit, v_stipend, v_sc, hr_vars,
+        )
         get_family_str_edit, save_family_docs_edit = self._build_family_details_tab(nb, str(hr_rec.get("family_details") or ""), emp_id=nid)
 
         t5_docs = ttk.Frame(nb, style="Card.TFrame", padding=10)
@@ -8888,6 +8953,7 @@ class AttendanceApp(tk.Tk):
                     val_s = parse_dmy_to_iso(val_s)
                 updated_hr[fk] = val_s
             updated_hr["family_details"] = get_family_str_edit()
+            updated_hr["stipend_amount"] = v_stipend.get().strip() if v_tp.get().strip() == "Paid" else ""
             if not updated_hr.get("internship_end_date") and updated_hr.get("doj") and updated_hr.get("employee_category"):
                 updated_hr["internship_end_date"] = calc_internship_end_date(str(updated_hr["doj"]), str(updated_hr["employee_category"]))
             if em_val and not updated_hr.get("email_official"):

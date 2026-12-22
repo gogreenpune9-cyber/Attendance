@@ -456,6 +456,7 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
             is_left INTEGER NOT NULL DEFAULT 0,
             commitment TEXT NOT NULL DEFAULT '',
             salary_type TEXT NOT NULL DEFAULT '',
+            stipend_amount TEXT NOT NULL DEFAULT '',
             gmc_gpa TEXT NOT NULL DEFAULT '',
             scheme_other_status TEXT NOT NULL DEFAULT '',
             emp_name_aadhar TEXT NOT NULL DEFAULT '',
@@ -710,6 +711,7 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
     for _col_n, _col_def in (
         ("employee_category", "TEXT NOT NULL DEFAULT ''"),
         ("internship_end_date", "TEXT NOT NULL DEFAULT ''"),
+        ("stipend_amount", "TEXT NOT NULL DEFAULT ''"),
     ):
         if _col_n not in _hr_cols_now:
             conn.execute(f"ALTER TABLE hr_master_details ADD COLUMN {_col_n} {_col_def}")
@@ -3600,7 +3602,7 @@ _HR_DETAIL_COLS = (
     "confirmation_date", "bank_name", "branch", "account_no", "ifsc_code",
     "new_bank_ac", "new_ifsc", "permanent_address", "present_address", "comm_address",
     "file_allocation", "old_emp_id", "validation_flags",
-    "employee_category", "internship_end_date",
+    "employee_category", "internship_end_date", "stipend_amount",
     "updated_at", "updated_by",
 )
 
