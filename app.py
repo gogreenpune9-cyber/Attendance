@@ -4543,6 +4543,7 @@ class AttendanceApp(tk.Tk):
             ("CO Applicable", ["co_applicable"]),
             ("Scheme", ["scheme"]),
             ("E-mail", ["email"]),
+            ("HR Details (Job, KYC, Bank, Reviews, Family)", ["hr_details"]),
         ]
         choice = self._ask_excel_update_fields_dialog(
             f"Bulk Upload Options — {Path(bulk_path).name}",

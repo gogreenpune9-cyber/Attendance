@@ -2936,7 +2936,7 @@ def attach_employee_dropdown_sheet(
 
 
 def download_bulk_employee_template(out_path: str, policy: PolicyConfig | None = None) -> str:
-    """Create a formatted Excel bulk Add/Update/Left template with dropdowns and instructions."""
+    """Create a formatted Excel bulk Add/Update/Left template with all Add New Employee fields, dropdowns, and instructions."""
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Bulk_Employees"
@@ -2944,6 +2944,20 @@ def download_bulk_employee_template(out_path: str, policy: PolicyConfig | None =
     headers = [
         "Action", "Emp ID", "MIS Name", "Department", "ESSL Name",
         "Company", "Type", "Region", "Base Location", "CO Applicable", "Scheme", "E-mail", "Exit Date (DD-MMM-YYYY)",
+        # Tab 2: HR Job & Contact
+        "Designation", "Reporting Manager", "Location (HR)", "DOJ (DD-MMM-YYYY)", "DOB (DD-MMM-YYYY)",
+        "Gender", "Marital Status", "Blood Group", "Father/Husband", "Commitment", "Salary Type", "GMC/GPA",
+        "Mobile (Personal)", "Mobile (Official)", "E-mail (Personal)", "E-mail (Official)",
+        "Emergency Name", "Emergency Relation", "Emergency No.",
+        # Tab 3: KYC, Bank & Address
+        "Aadhar (12 Digits)", "PAN (10 Chars)", "PF Applicable", "ESIC Applicable", "UAN No", "ESIC No", "MLWF LIN No",
+        "Bank Name", "Branch", "Account No.", "IFSC Code", "New Bank A/C (Mar 26)", "New IFSC (Mar 26)",
+        "Permanent Address", "Present Address", "Comm. Address",
+        # Tab 4 & 5: Reviews, Category, Docs & Family Details
+        "Employee Category", "Internship End Date (DD-MMM-YYYY)",
+        "3 Months Review (DD-MMM-YYYY)", "3M Conducted", "6 Months Review (DD-MMM-YYYY)", "6M Conducted",
+        "Confirmation Date (DD-MMM-YYYY)", "Qualification", "Educational Docs",
+        "Original Doc / Return", "File Allocation", "Old Emp ID", "Family Details",
     ]
     hdr_fill = PatternFill(start_color="1F4E79", end_color="1F4E79", fill_type="solid")
     hdr_font = Font(bold=True, color="FFFFFF")
@@ -2958,14 +2972,23 @@ def download_bulk_employee_template(out_path: str, policy: PolicyConfig | None =
         cel.alignment = center
         cel.border = thin_border
 
-    widths = {1: 12, 2: 14, 3: 28, 4: 22, 5: 28, 6: 12, 7: 14, 8: 16, 9: 18, 10: 15, 11: 14, 12: 30, 13: 22}
+    widths = {
+        1: 12, 2: 14, 3: 26, 4: 22, 5: 26, 6: 12, 7: 14, 8: 14, 9: 18, 10: 14, 11: 16, 12: 28, 13: 22,
+        14: 24, 15: 24, 16: 18, 17: 18, 18: 18, 19: 12, 20: 14, 21: 12, 22: 24, 23: 18, 24: 16, 25: 16,
+        26: 18, 27: 18, 28: 26, 29: 26, 30: 22, 31: 18, 32: 18,
+        33: 18, 34: 16, 35: 14, 36: 15, 37: 16, 38: 16, 39: 16,
+        40: 22, 41: 18, 42: 20, 43: 16, 44: 22, 45: 16, 46: 32, 47: 32, 48: 32,
+        49: 20, 50: 28, 51: 26, 52: 14, 53: 26, 54: 14, 55: 26, 56: 22, 57: 26, 58: 24, 59: 20, 60: 14, 61: 42,
+    }
     for col_idx, w in widths.items():
         ws.column_dimensions[get_column_letter(col_idx)].width = w
-    ws.freeze_panes = "A2"
+    ws.freeze_panes = "D2"
 
-    # Format Emp ID column as text for rows 2..500
+    # Format ID / phone / account / Aadhar columns as text for rows 2..500
+    text_cols = (2, 26, 27, 32, 33, 37, 38, 42, 44, 60)
     for r in range(2, 501):
-        ws.cell(row=r, column=2).number_format = "@"
+        for tc in text_cols:
+            ws.cell(row=r, column=tc).number_format = "@"
 
     attach_employee_dropdown_sheet(
         wb, ws, name_col=3, emp_id_col=2, company_col=6, branch_col=9,
@@ -2976,48 +2999,91 @@ def download_bulk_employee_template(out_path: str, policy: PolicyConfig | None =
         comp_csv = ",".join(get_company_codes(include_none=True) or ["IESG", "IAM", "KIAM"])
     except Exception:
         comp_csv = "IESG,IAM,KIAM,NONE"
-    dv_action = DataValidation(type="list", formula1='"ADD,UPDATE,LEFT"', allow_blank=True)
-    dv_comp = DataValidation(type="list", formula1=f'"{comp_csv}"', allow_blank=True)
-    dv_type = DataValidation(type="list", formula1='"ESSL,EFSR,ESSL+EFSR"', allow_blank=True)
-    dv_co = DataValidation(type="list", formula1='"Yes,No"', allow_blank=True)
-    dv_scheme = DataValidation(type="list", formula1='"CMYKPY"', allow_blank=True)
-    ws.add_data_validation(dv_action)
-    ws.add_data_validation(dv_comp)
-    ws.add_data_validation(dv_type)
-    ws.add_data_validation(dv_co)
-    ws.add_data_validation(dv_scheme)
-    dv_action.add("A2:A500")
-    dv_comp.add("F2:F500")
-    dv_type.add("G2:G500")
-    dv_co.add("J2:J500")
-    dv_scheme.add("K2:K500")
+
+    # Inline dropdowns for short static lists
+    static_dvs = [
+        ("A", "ADD,UPDATE,LEFT"),
+        ("F", comp_csv),
+        ("G", "ESSL,EFSR,ESSL+EFSR"),
+        ("J", "Yes,No"),
+        ("S", "Male,Female,Other"),
+        ("T", "Single,Married,Widowed,Divorced"),
+        ("U", "A+,A-,B+,B-,O+,O-,AB+,AB-"),
+        ("AI", "YES,NO"),
+        ("AJ", "YES,NO"),
+        ("AZ", "Pending,Yes,No"),
+        ("BB", "Pending,Yes,No"),
+    ]
+    for col_ltr, csv_vals in static_dvs:
+        dv = DataValidation(type="list", formula1=f'"{csv_vals}"', allow_blank=True)
+        ws.add_data_validation(dv)
+        dv.add(f"{col_ltr}2:{col_ltr}500")
+
+    # Hidden _Lookups sheet for dynamic HR lookup lists (avoids 255-char Excel formula limit)
+    try:
+        from attendance_db import get_hr_lookup_options
+        ws_lk = wb.create_sheet("_Lookups")
+        ws_lk.sheet_state = "hidden"
+        lookup_cols = [
+            (4, "department", None),
+            (8, "region", None),
+            (9, "base_location", None),
+            (11, "scheme", list(ACTIVE_SCHEMES)),
+            (14, "designation", None),
+            (15, "reporting_manager", None),
+            (16, "location", None),
+            (23, "commitment", None),
+            (24, "salary_type", None),
+            (31, "relation", None),
+            (49, "employee_category", None),
+        ]
+        for lk_idx, (target_col_idx, cat, extra_def) in enumerate(lookup_cols, start=1):
+            opts = [str(x).strip() for x in (get_hr_lookup_options(cat, extra_defaults=extra_def) or []) if str(x).strip()]
+            if not opts:
+                continue
+            ws_lk.cell(row=1, column=lk_idx, value=cat)
+            for row_i, opt_val in enumerate(opts, start=2):
+                ws_lk.cell(row=row_i, column=lk_idx, value=opt_val)
+            lk_col_ltr = get_column_letter(lk_idx)
+            tgt_col_ltr = get_column_letter(target_col_idx)
+            dv_lk = DataValidation(
+                type="list",
+                formula1=f"=_Lookups!${lk_col_ltr}$2:${lk_col_ltr}${len(opts) + 1}",
+                allow_blank=True,
+            )
+            ws.add_data_validation(dv_lk)
+            dv_lk.add(f"{tgt_col_ltr}2:{tgt_col_ltr}500")
+    except Exception:
+        pass
 
     # Instructions & Examples sheet
     inst = wb.create_sheet("Instructions")
-    inst["A1"] = "Bulk Employee Upload Instructions"
+    inst["A1"] = "Bulk Employee Upload Instructions (All Add New Employee Fields)"
     inst["A1"].font = Font(bold=True, size=13, color="1F4E79")
     notes = [
         "1. Fill rows in the 'Bulk_Employees' sheet starting from Row 2.",
         "2. Action must be ADD, UPDATE, or LEFT.",
         "3. For ADD / UPDATE: Action, Emp ID, and MIS Name are required (ESSL Name defaults to MIS Name if blank).",
-        "4. For LEFT: Only Action = LEFT and Emp ID are required (MIS Name is optional).",
-        "5. CO Applicable: Enter 'Yes' to mark CO Applicable checkbox (or 'No').",
-        "6. If an Attendance Sheet is selected in Tab 5, ADD appends rows, UPDATE edits rows, and LEFT removes rows.",
+        "4. For LEFT: Only Action = LEFT and Emp ID are required (Exit Date optional, DD-MMM-YYYY).",
+        "5. All fields from 'Add New Employee' (Tabs 1-4 & Family Details) are included and saved to HR Master DB.",
+        "6. Dates should be in DD-MMM-YYYY format (e.g., 15-Jan-2026). Internship End / Review / Confirmation dates auto-calculate from DOJ if left blank on ADD.",
+        "7. Family Details format: Name | Mobile | DD-MMM-YYYY | Relation | Aadhar | PAN ; ... (up to 7 members separated by ';').",
+        "8. If an Attendance Sheet is selected in Tab 5, ADD appends rows, UPDATE edits rows, and LEFT removes rows.",
         "",
         "Example Rows (do NOT copy into Bulk_Employees unless needed):",
     ]
     for idx, line in enumerate(notes, start=3):
         inst.cell(row=idx, column=1, value=line)
 
-    ex_row = 12
+    ex_row = 14
     for idx, title in enumerate(headers, start=1):
         c = inst.cell(row=ex_row, column=idx, value=title)
         c.fill = hdr_fill
         c.font = hdr_font
     examples = [
-        ["ADD", "20050", "Rahul Sharma", "Service & Support", "Rahul Sharma", "KIAM", "ESSL", "West", "Pune", "Yes", "CMYKPY", "rahul.sharma@company.com"],
-        ["UPDATE", "1062", "Akash Mohan Kumbhar", "R & D", "Akash Kumbhar", "IAM", "ESSL", "West", "Pune", "No", "", "akash.kumbhar@company.com"],
-        ["LEFT", "1858", "Mahindra Kumar", "", "", "", "", "", "", "", "", ""],
+        ["ADD", "20050", "Rahul Sharma", "Service & Support", "Rahul Sharma", "KIAM", "ESSL", "West", "Pune", "Yes", "CMYKPY", "rahul.sharma@company.com", ""],
+        ["UPDATE", "1062", "Akash Mohan Kumbhar", "R & D", "Akash Kumbhar", "IAM", "ESSL", "West", "Pune", "No", "", "akash.kumbhar@company.com", ""],
+        ["LEFT", "1858", "Mahindra Kumar", "", "", "", "", "", "", "", "", "", "31-Dec-2026"],
     ]
     for offset, row_vals in enumerate(examples, start=1):
         for col_idx, val in enumerate(row_vals, start=1):
@@ -3045,18 +3111,69 @@ def process_bulk_employee_file(
 
     wb_in = openpyxl.load_workbook(bulk_path, data_only=True, read_only=True)
     master_existing = merged_master(policy)
-    ops: list[tuple[int, str, str, str, str, str, str, str, str, str, str, str, str, str]] = []
+    ops: list[tuple[int, str, str, str, str, str, str, str, str, str, str, str, str, str, dict[str, str]]] = []
+    _HR_BULK_COL_SPEC: list[tuple[str, tuple[str, ...], bool]] = [
+        ("designation", ("designation",), False),
+        ("reporting_manager", ("reporting manager",), False),
+        ("location", ("location (hr)", "location"), False),
+        ("doj", ("doj",), True),
+        ("dob", ("dob",), True),
+        ("gender", ("gender",), False),
+        ("marital_status", ("marital status",), False),
+        ("blood_group", ("blood group",), False),
+        ("father_husband_name", ("father/husband", "father"), False),
+        ("commitment", ("commitment",), False),
+        ("salary_type", ("salary type",), False),
+        ("gmc_gpa", ("gmc/gpa", "gmc"), False),
+        ("mobile_personal", ("mobile (personal)",), False),
+        ("mobile_official", ("mobile (official)",), False),
+        ("email_personal", ("e-mail (personal)", "email (personal)"), False),
+        ("email_official", ("e-mail (official)", "email (official)"), False),
+        ("emergency_contact_name", ("emergency name",), False),
+        ("emergency_contact_relation", ("emergency relation",), False),
+        ("emergency_contact_number", ("emergency no",), False),
+        ("aadhar_no", ("aadhar",), False),
+        ("pan_no", ("pan (", "pan no"), False),
+        ("pf_applicable", ("pf applicable",), False),
+        ("esic_applicable", ("esic applicable",), False),
+        ("uan_no", ("uan no", "uan"), False),
+        ("esic_no", ("esic no",), False),
+        ("mlwf_lin_no", ("mlwf",), False),
+        ("bank_name", ("bank name",), False),
+        ("branch", ("branch",), False),
+        ("account_no", ("account no",), False),
+        ("ifsc_code", ("ifsc code",), False),
+        ("new_bank_ac", ("new bank a/c", "new bank"), False),
+        ("new_ifsc", ("new ifsc",), False),
+        ("permanent_address", ("permanent address",), False),
+        ("present_address", ("present address",), False),
+        ("comm_address", ("comm. address", "comm address"), False),
+        ("employee_category", ("employee category",), False),
+        ("internship_end_date", ("internship end date",), True),
+        ("review_3m_date", ("3 months review",), True),
+        ("review_3m_conducted", ("3m conducted",), False),
+        ("review_6m_date", ("6 months review",), True),
+        ("review_6m_conducted", ("6m conducted",), False),
+        ("confirmation_date", ("confirmation date",), True),
+        ("highest_qualification", ("qualification",), False),
+        ("educational_docs", ("educational docs",), False),
+        ("original_doc_submitted", ("original doc",), False),
+        ("file_allocation", ("file allocation",), False),
+        ("old_emp_id", ("old emp id",), False),
+        ("family_details", ("family details",), False),
+    ]
     try:
         if "Bulk_Employees" in wb_in.sheetnames:
             target_sheets = [wb_in["Bulk_Employees"]]
         else:
             target_sheets = [
                 ws for ws in wb_in.worksheets
-                if ws.title.strip().lower() not in {"instructions", "summary", "emp count"}
+                if ws.title.strip().lower() not in {"instructions", "summary", "emp count", "_lookups"}
             ] or [wb_in.worksheets[0]]
 
         for ws_in in target_sheets:
-            hdrs_in = [_cell_text(ws_in, 1, cc).strip().lower() for cc in range(1, 25)]
+            max_hc = max(25, min(int(ws_in.max_column or 65), 80))
+            hdrs_in = [_cell_text(ws_in, 1, cc).strip().lower() for cc in range(1, max_hc + 1)]
             col_act = next((i + 1 for i, h in enumerate(hdrs_in) if h == "action" or h.startswith("action")), 0)
             col_id = next((i + 1 for i, h in enumerate(hdrs_in) if "emp id" in h or "employee id" in h), 2)
             col_mis = next((i + 1 for i, h in enumerate(hdrs_in) if "mis name" in h or h == "name" or "employee name" in h), 3)
@@ -3066,10 +3183,21 @@ def process_bulk_employee_file(
             col_type = next((i + 1 for i, h in enumerate(hdrs_in) if h == "type" or "emp type" in h), 7)
             col_reg = next((i + 1 for i, h in enumerate(hdrs_in) if "region" in h), 0)
             col_base = next((i + 1 for i, h in enumerate(hdrs_in) if "base" in h), 0)
-            col_co = next((i + 1 for i, h in enumerate(hdrs_in) if "co" in h and "comp" not in h), 0)
+            col_co = next((i + 1 for i, h in enumerate(hdrs_in) if "co" in h and "comp" not in h and "conducted" not in h), 0)
             col_scheme = next((i + 1 for i, h in enumerate(hdrs_in) if "scheme" in h), 0)
-            col_mail = next((i + 1 for i, h in enumerate(hdrs_in) if "mail" in h), 0)
+            col_mail = next((i + 1 for i, h in enumerate(hdrs_in) if h in ("e-mail", "email", "e-mail (optional)")), 0)
             col_exit = next((i + 1 for i, h in enumerate(hdrs_in) if "exit" in h), 0)
+            hr_col_map: list[tuple[str, int, bool]] = []
+            for fld_k, pats, is_dt in _HR_BULK_COL_SPEC:
+                c_idx = next(
+                    (
+                        i + 1 for i, h in enumerate(hdrs_in)
+                        if any((h == p or h.startswith(p)) for p in pats) and "old emp id" not in ("" if fld_k == "old_emp_id" else h)
+                    ),
+                    0,
+                )
+                if c_idx:
+                    hr_col_map.append((fld_k, c_idx, is_dt))
             is_left_sheet = "left" in ws_in.title.strip().lower()
 
             for r in range(2, ws_in.max_row + 1):
@@ -3090,6 +3218,18 @@ def process_bulk_employee_file(
                 emp_scheme = _cell_text(ws_in, r, col_scheme).strip() if col_scheme else ""
                 emp_email = _cell_text(ws_in, r, col_mail).strip() if col_mail else ""
                 exit_dt = parse_dmy_to_iso(_cell_text(ws_in, r, col_exit).strip()) if col_exit else ""
+                hr_vals: dict[str, str] = {}
+                for fld_k, c_idx, is_dt in hr_col_map:
+                    raw_v = _cell_text(ws_in, r, c_idx).strip()
+                    if not raw_v:
+                        continue
+                    if is_dt:
+                        raw_v = parse_dmy_to_iso(raw_v) or raw_v
+                    elif fld_k == "pan_no":
+                        raw_v = raw_v.upper()
+                    hr_vals[fld_k] = raw_v
+                if not emp_email:
+                    emp_email = hr_vals.get("email_official") or hr_vals.get("email_personal") or ""
 
                 if raw_act:
                     action = "LEFT" if raw_act in ("LEFT", "EXIT") else raw_act
@@ -3098,7 +3238,7 @@ def process_bulk_employee_file(
                 else:
                     action = "UPDATE" if norm_id(emp_id) in master_existing else "ADD"
 
-                ops.append((r, action, emp_id, mis_name, dept, essl_name, comp, emp_type, emp_region, emp_base, emp_co, emp_scheme, emp_email, exit_dt))
+                ops.append((r, action, emp_id, mis_name, dept, essl_name, comp, emp_type, emp_region, emp_base, emp_co, emp_scheme, emp_email, exit_dt, hr_vals))
     finally:
         wb_in.close()
 
@@ -3153,7 +3293,21 @@ def process_bulk_employee_file(
         return att_sheets[0][0], att_sheets[0][2]
 
     left_db_sync: list[tuple[str, str]] = []
-    for r_num, action, emp_id, mis_name, dept, essl_name, comp, emp_type, emp_region, emp_base, emp_co, emp_scheme, emp_email, exit_dt in ops:
+    hr_upsert_rows: list[dict[str, object]] = []
+    existing_hr_map: dict[str, dict[str, object]] = {}
+    try:
+        for _hr in list_hr_master_details():
+            _k = norm_id(str(_hr.get("emp_id") or ""))
+            if _k:
+                existing_hr_map[_k] = _hr
+    except Exception:
+        pass
+    try:
+        from attendance_db import calc_internship_end_date
+    except Exception:
+        calc_internship_end_date = None  # type: ignore[assignment]
+
+    for r_num, action, emp_id, mis_name, dept, essl_name, comp, emp_type, emp_region, emp_base, emp_co, emp_scheme, emp_email, exit_dt, hr_vals in ops:
         nid = norm_id(emp_id)
         eid_key = key_id(emp_id)
         if not nid:
@@ -3170,6 +3324,34 @@ def process_bulk_employee_file(
             policy.custom_master[nid] = (mis_name, dept, essl_name, emp_id, emp_type, comp, emp_region, emp_base, emp_co, emp_scheme)
             if emp_email:
                 policy.emp_emails[nid] = emp_email
+            if hr_vals or emp_email:
+                hr_rec: dict[str, object] = {
+                    "emp_id": nid,
+                    "raw_emp_id": emp_id,
+                    "company": comp,
+                    "is_left": 0,
+                    "emp_name_aadhar": mis_name,
+                    "department": dept,
+                    "region": emp_region,
+                    "scheme_other_status": emp_scheme,
+                }
+                hr_rec.update(hr_vals)
+                if emp_email and not hr_rec.get("email_official"):
+                    hr_rec["email_official"] = emp_email
+                if calc_internship_end_date and not hr_rec.get("internship_end_date") and hr_rec.get("doj") and hr_rec.get("employee_category"):
+                    hr_rec["internship_end_date"] = calc_internship_end_date(str(hr_rec["doj"]), str(hr_rec["employee_category"]))
+                if hr_rec.get("doj"):
+                    try:
+                        doj_dt = dt_mod.date.fromisoformat(str(hr_rec["doj"]))
+                        if not hr_rec.get("review_3m_date"):
+                            hr_rec["review_3m_date"] = _add_months_date(doj_dt, 3).isoformat()
+                        if not hr_rec.get("review_6m_date"):
+                            hr_rec["review_6m_date"] = _add_months_date(doj_dt, 6).isoformat()
+                        if not hr_rec.get("confirmation_date"):
+                            hr_rec["confirmation_date"] = (_add_months_date(doj_dt, 6) - dt_mod.timedelta(days=1)).isoformat()
+                    except ValueError:
+                        pass
+                hr_upsert_rows.append(hr_rec)
             added += 1
             if att_sheets and wb_sheet is not None:
                 if find_sheet_rows(eid_key):
@@ -3248,6 +3430,27 @@ def process_bulk_employee_file(
             invalidate_master_cache()
             if emp_email:
                 policy.emp_emails[nid] = emp_email
+            if hr_vals and (update_fields is None or "hr_details" in update_fields):
+                ex_hr = existing_hr_map.get(nid, {})
+                hr_rec_u: dict[str, object] = {
+                    "emp_id": nid,
+                    "raw_emp_id": emp_id,
+                    "company": comp,
+                    "emp_name_aadhar": mis_name,
+                    "department": dept,
+                    "region": emp_region,
+                    "scheme_other_status": emp_scheme,
+                }
+                for fk, fv in hr_vals.items():
+                    if only_fill_blanks and str(ex_hr.get(fk) or "").strip():
+                        continue
+                    hr_rec_u[fk] = fv
+                if calc_internship_end_date and not hr_rec_u.get("internship_end_date") and not str(ex_hr.get("internship_end_date") or "").strip():
+                    _doj_u = str(hr_rec_u.get("doj") or ex_hr.get("doj") or "")
+                    _cat_u = str(hr_rec_u.get("employee_category") or ex_hr.get("employee_category") or "")
+                    if _doj_u and _cat_u:
+                        hr_rec_u["internship_end_date"] = calc_internship_end_date(_doj_u, _cat_u)
+                hr_upsert_rows.append(hr_rec_u)
             updated += 1
             if att_sheets and wb_sheet is not None:
                 hits = find_sheet_rows(eid_key)
@@ -3284,6 +3487,8 @@ def process_bulk_employee_file(
     invalidate_master_cache()
     try:
         sync_master_to_db(policy)
+        if hr_upsert_rows:
+            upsert_hr_master_details(hr_upsert_rows, updated_by="bulk_upload")
         from attendance_db import mark_employee_left_db
         for l_nid, l_exit in left_db_sync:
             mark_employee_left_db(l_nid, exit_date=l_exit)
