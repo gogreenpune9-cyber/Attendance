@@ -44,6 +44,7 @@ from attendance_db import (
     delete_deviations,
     delete_hr_employee_document,
     delete_hr_review_form,
+    delete_master_employees_db,
     delete_salary_loan,
     detect_nextcloud_db_conflicts,
     export_db_bundle,
@@ -3594,6 +3595,7 @@ class AttendanceApp(tk.Tk):
         bot_acts = ttk.Frame(bot, style="Card.TFrame")
         bot_acts.grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 0))
         ttk.Button(bot_acts, text="Mark Selected LEFT", style="Danger.TButton", command=self._run_mark_left).pack(side="left", padx=(0, 6))
+        ttk.Button(bot_acts, text="Delete Selected", style="Danger.TButton", command=self._run_delete_master_employees).pack(side="left", padx=(0, 6))
         ttk.Button(bot_acts, text="Undo Custom LEFT", style="Secondary.TButton", command=self._run_undo_left).pack(side="left", padx=(0, 6))
         ttk.Button(
             bot_acts, text="Rollback Sheet", style="Secondary.TButton",
@@ -4522,6 +4524,49 @@ class AttendanceApp(tk.Tk):
         self._refresh_master_tree()
         self.stats_lbl.configure(text=self._stats_text())
         self._log(f"Removed {removed} custom LEFT entry(s).")
+
+    def _run_delete_master_employees(self) -> None:
+        """Permanently delete checked/selected employee(s) from Employee Master and DB."""
+        items = self._get_mst_target_items()
+        if not items:
+            messagebox.showwarning("No Selection", "Check or select one or more employees to delete.")
+            return
+        preview = "\n".join(f"  - {eid} ({nm})" for eid, nm in items[:8])
+        if len(items) > 8:
+            preview += f"\n  ... and {len(items) - 8} more"
+        if not messagebox.askyesno(
+            "Confirm Permanent Delete",
+            f"Permanently delete {len(items)} employee record(s) from Employee Master & Database?\n\n{preview}\n\n"
+            "This cannot be undone.",
+        ):
+            return
+        try:
+            from master_data import MASTER_DATA
+            nids: list[str] = []
+            for eid, _nm in items:
+                nid = norm_id(eid)
+                if not nid:
+                    continue
+                nids.append(nid)
+                self.policy.custom_master.pop(nid, None)
+                self.policy.custom_left_ids.pop(nid, None)
+                self.policy.emp_emails.pop(nid, None)
+                self.policy.reactivated_ids.discard(nid)
+                if nid in MASTER_DATA:
+                    self.policy.exclude_ids.add(nid)
+            invalidate_master_cache()
+            del_cnt = delete_master_employees_db(nids)
+            save_config(self.policy)
+            sync_master_to_db(self.policy)
+            self._audit("DELETED", "Employee Master", f"{len(nids)} emp(s)", ", ".join(nids[:10]))
+            self.mst_checked_ids.clear()
+            self._refresh_master_tree()
+            self._refresh_kpi_cards()
+            self.stats_lbl.configure(text=self._stats_text())
+            messagebox.showinfo("Deleted", f"Deleted {len(nids)} employee(s) from Employee Master & DB ({del_cnt} DB row(s)).")
+        except Exception as exc:
+            self._log(f"ERROR: {exc}")
+            messagebox.showerror("Delete Error", self._friendly_error(exc))
 
     def _download_bulk_template(self) -> None:
         path = filedialog.asksaveasfilename(

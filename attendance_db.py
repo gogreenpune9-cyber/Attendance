@@ -6530,3 +6530,19 @@ def delete_candidate_onboarding_submission(sub_id: int, db_file: Path | None = N
         conn.commit()
     finally:
         conn.close()
+
+
+def delete_master_employees_db(emp_ids: list[str], db_file: Path | None = None) -> int:
+    """Permanently delete employee record(s) from master_employees and hr_master_details."""
+    eids = [str(e).strip() for e in (emp_ids or []) if str(e).strip()]
+    if not eids:
+        return 0
+    conn = get_connection(db_file)
+    try:
+        ph = ",".join("?" for _ in eids)
+        c1 = conn.execute(f"DELETE FROM master_employees WHERE emp_id IN ({ph})", eids).rowcount
+        c2 = conn.execute(f"DELETE FROM hr_master_details WHERE emp_id IN ({ph})", eids).rowcount
+        conn.commit()
+        return max(int(c1 or 0), int(c2 or 0))
+    finally:
+        conn.close()
