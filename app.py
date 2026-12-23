@@ -1437,7 +1437,14 @@ class AttendanceApp(tk.Tk):
         lk = is_month_locked(yr, mo)
         att_rows = query_final_attendance_summary(yr, mo, company="ALL")
         devs = list_deviations(yr, mo, completion_filter="Pending", company_filter="ALL")
-        co_sum = get_comp_off_summary()
+        try:
+            co_sum = get_comp_off_summary()
+            if isinstance(co_sum, dict):
+                co_pending_days = float(co_sum.get("pending_days") or 0)
+            else:
+                co_pending_days = sum(float(s.get("pending") or 0) for s in (co_sum or []))
+        except Exception:
+            co_pending_days = 0.0
 
         self._dash_cards["active"][0].set(f"{act_cnt}")
         self._dash_cards["active"][1].set(f"{efsr_cnt} EFSR / Hybrid")
@@ -1497,7 +1504,7 @@ class AttendanceApp(tk.Tk):
             y_a += 25
         c2.create_text(
             8, 168,
-            text=f"Active Comp-OFFs: {co_sum.get('pending_days', 0):g}d  |  Pending Deviations: {len(devs)}",
+            text=f"Active Comp-OFFs: {co_pending_days:g}d  |  Pending Deviations: {len(devs)}",
             anchor="w", font=("Segoe UI", 8, "bold"), fill="#0F172A",
         )
 
@@ -1549,11 +1556,14 @@ class AttendanceApp(tk.Tk):
                 cs.get("company", ""),
             ))
         for lg in list_admin_audit_logs(limit=12):
+            rec_tp = lg.get("entity_type") or lg.get("record_type") or ""
+            det_s = lg.get("details") or lg.get("change_details") or ""
+            ts_s = lg.get("logged_at") or lg.get("timestamp") or ""
             self.dash_act_tree.insert("", "end", values=(
                 f"{lg.get('action', '')}",
-                f"{lg.get('record_type', '')}: {lg.get('target_record', '')}",
-                str(lg.get("change_details") or "")[:45],
-                str(lg.get("timestamp") or "").replace("T", " ")[:16],
+                f"{rec_tp}: {lg.get('target_record', '')}" if rec_tp else str(lg.get("target_record", "")),
+                str(det_s)[:45],
+                str(ts_s).replace("T", " ")[:16],
             ))
         self._apply_tree_grid_stripes(self.dash_act_tree)
         self.dash_updated_var.set(f"Updated: {dt_mod.datetime.now().strftime('%d-%b-%Y %H:%M:%S')}")
