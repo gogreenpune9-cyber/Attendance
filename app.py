@@ -122,7 +122,9 @@ from attendance_db import (
     set_app_user_active,
     set_db_dir_setting,
     set_hr_mail_action_state,
+    list_region_managers,
     set_mirror_db_setting,
+    set_region_manager,
     set_salary_loan_emi_override,
     topup_or_reschedule_salary_loan,
     update_salary_loan,
@@ -3869,6 +3871,10 @@ class AttendanceApp(tk.Tk):
         ttk.Button(
             bot_acts2, text="Custom Report (.xlsx)...", style="Secondary.TButton",
             command=self._open_custom_emp_report_dialog,
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            bot_acts2, text="Manpower by Region / Loc...", style="Primary.TButton",
+            command=self._open_region_location_manpower_dialog,
         ).pack(side="left")
 
         cols = (
@@ -12726,6 +12732,371 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         _reload_all()
         if 0 <= initial_tab < 4:
             nb.select(initial_tab)
+
+    def _open_region_location_manpower_dialog(self) -> None:
+        """Region-wise & Location-wise Manpower viewer with Regional Manager mapping and 3-sheet Excel export."""
+        dlg = tk.Toplevel(self)
+        dlg.title("Region-wise & Location-wise Manpower with Regional Manager")
+        self._setup_modal_dialog(dlg, width=1120, height=620, allow_minmax=True)
+        frm = ttk.Frame(dlg, style="Card.TFrame", padding=12)
+        frm.pack(fill="both", expand=True)
+        uname = str((self.current_user or {}).get("username") or "User")
+
+        mst_map = merged_master(self.policy)
+        hr_map = {norm_id(str(r.get("emp_id") or "")): r for r in list_hr_master_details(include_left=True)}
+        db_left = get_db_left_ids()
+
+        all_regions = sorted({
+            *{str((hr_map.get(nid) or {}).get("region") or rec[6] or "").strip().upper()
+              for nid, rec in mst_map.items()
+              if str((hr_map.get(nid) or {}).get("region") or rec[6] or "").strip()},
+        })
+        all_locs = sorted({
+            *{str((hr_map.get(nid) or {}).get("location") or (rec[7] if len(rec) > 7 else "") or "").strip()
+              for nid, rec in mst_map.items()
+              if str((hr_map.get(nid) or {}).get("location") or (rec[7] if len(rec) > 7 else "") or "").strip()},
+        }, key=lambda s: s.lower())
+        all_mgr_choices = sorted({
+            *{str((hr_map.get(nid) or {}).get("reporting_manager") or "").strip()
+              for nid in mst_map
+              if str((hr_map.get(nid) or {}).get("reporting_manager") or "").strip()},
+            *get_hr_lookup_options("reporting_manager"),
+        }, key=lambda s: s.lower())
+
+        top = ttk.Frame(frm, style="Card.TFrame")
+        top.pack(fill="x", pady=(0, 6))
+        v_comp = tk.StringVar(value="ALL")
+        v_reg = tk.StringVar(value="ALL")
+        v_loc = tk.StringVar(value="ALL")
+        v_stat = tk.StringVar(value="Active Only")
+        v_search = tk.StringVar()
+
+        ttk.Label(top, text="Company:", style="Card.TLabel").pack(side="left")
+        cb_cp = ttk.Combobox(top, textvariable=v_comp, values=get_company_codes(include_all=True, include_none=False), state="readonly", width=8)
+        cb_cp.pack(side="left", padx=(4, 8))
+        ttk.Label(top, text="Region:", style="Card.TLabel").pack(side="left")
+        cb_rg = ttk.Combobox(top, textvariable=v_reg, values=["ALL", *all_regions, "(Unassigned)"], state="readonly", width=11)
+        cb_rg.pack(side="left", padx=(4, 8))
+        ttk.Label(top, text="Location:", style="Card.TLabel").pack(side="left")
+        cb_lc = ttk.Combobox(top, textvariable=v_loc, values=["ALL", *all_locs, "(Unassigned)"], state="readonly", width=14)
+        cb_lc.pack(side="left", padx=(4, 8))
+        ttk.Label(top, text="Status:", style="Card.TLabel").pack(side="left")
+        cb_st = ttk.Combobox(top, textvariable=v_stat, values=["Active Only", "All (Active + LEFT)", "LEFT Only"], state="readonly", width=16)
+        cb_st.pack(side="left", padx=(4, 8))
+        ttk.Label(top, text="Search:", style="Card.TLabel").pack(side="left")
+        ttk.Entry(top, textvariable=v_search, width=18).pack(side="left", padx=(4, 6))
+
+        sum_lbl = ttk.Label(frm, text="", style="Card.TLabel", font=("Segoe UI", 9, "bold"))
+        sum_lbl.pack(anchor="w", pady=(0, 6))
+
+        nb_mp = ttk.Notebook(frm)
+        nb_mp.pack(fill="both", expand=True)
+
+        t_reg = ttk.Frame(nb_mp, style="Card.TFrame", padding=4)
+        t_loc = ttk.Frame(nb_mp, style="Card.TFrame", padding=4)
+        t_emp = ttk.Frame(nb_mp, style="Card.TFrame", padding=4)
+        nb_mp.add(t_reg, text="Region-wise Summary")
+        nb_mp.add(t_loc, text="Location-wise Summary")
+        nb_mp.add(t_emp, text="Employee-wise Detail")
+
+        def _make_tree(parent: ttk.Frame, col_defs: list[tuple[str, str, int, str]]) -> ttk.Treeview:
+            parent.rowconfigure(0, weight=1)
+            parent.columnconfigure(0, weight=1)
+            tr = ttk.Treeview(parent, columns=[c[0] for c in col_defs], show="headings", style="Modern.Treeview")
+            for cid, ctitle, cw, canc in col_defs:
+                tr.heading(cid, text=ctitle)
+                tr.column(cid, width=cw, anchor=canc)
+            vy = ttk.Scrollbar(parent, orient="vertical", command=tr.yview)
+            vx = ttk.Scrollbar(parent, orient="horizontal", command=tr.xview)
+            tr.configure(yscrollcommand=vy.set, xscrollcommand=vx.set)
+            tr.grid(row=0, column=0, sticky="nsew")
+            vy.grid(row=0, column=1, sticky="ns")
+            vx.grid(row=1, column=0, sticky="ew")
+            return tr
+
+        tr_reg = _make_tree(t_reg, [
+            ("region", "Region", 110, "center"),
+            ("rmgr", "Regional Manager", 210, "w"),
+            ("active", "Active", 80, "e"),
+            ("efsr", "EFSR / Hybrid", 100, "e"),
+            ("office", "Office / ESSL", 100, "e"),
+            ("left", "LEFT", 80, "e"),
+            ("total", "Total", 85, "e"),
+        ])
+        tr_loc = _make_tree(t_loc, [
+            ("region", "Region", 95, "center"),
+            ("loc", "Base Location", 160, "w"),
+            ("rmgr", "Regional Manager", 190, "w"),
+            ("active", "Active", 75, "e"),
+            ("efsr", "EFSR / Hybrid", 95, "e"),
+            ("office", "Office / ESSL", 95, "e"),
+            ("left", "LEFT", 75, "e"),
+            ("total", "Total", 80, "e"),
+        ])
+        tr_emp = _make_tree(t_emp, [
+            ("eid", "Emp ID", 72, "center"),
+            ("name", "Employee Name", 180, "w"),
+            ("comp", "Company", 72, "center"),
+            ("dept", "Department", 120, "w"),
+            ("desig", "Designation", 130, "w"),
+            ("etype", "Type", 82, "center"),
+            ("region", "Region", 82, "center"),
+            ("loc", "Base Location", 125, "w"),
+            ("rmgr", "Regional Manager", 150, "w"),
+            ("mgr", "Reporting Manager", 150, "w"),
+            ("status", "Status", 72, "center"),
+        ])
+
+        cache: dict[str, list] = {"reg": [], "loc": [], "emp": []}
+
+        def _load(*_a) -> None:
+            reg_mgrs = list_region_managers()
+            cf = v_comp.get().strip() or "ALL"
+            rf = v_reg.get().strip() or "ALL"
+            lf = v_loc.get().strip() or "ALL"
+            sf = v_stat.get().strip()
+            q_words = v_search.get().strip().lower().split()
+
+            reg_agg: dict[str, list[int]] = {}
+            loc_agg: dict[tuple[str, str], list[int]] = {}
+            emp_rows: list[tuple[str, ...]] = []
+            tot_act = tot_ef = tot_off = tot_left = 0
+
+            for nid, rec in mst_map.items():
+                hr = hr_map.get(nid) or {}
+                is_l = (nid in db_left) or is_left_id(nid, self.policy)
+                if sf == "Active Only" and is_l:
+                    continue
+                if sf == "LEFT Only" and not is_l:
+                    continue
+                comp_v = str(rec[5] or "").strip()
+                if cf != "ALL" and comp_v.upper() != cf.upper():
+                    continue
+                reg_v = str(hr.get("region") or rec[6] or "").strip().upper() or "(Unassigned)"
+                if rf != "ALL" and reg_v != rf.upper() and not (rf == "(Unassigned)" and reg_v == "(Unassigned)"):
+                    continue
+                loc_v = str(hr.get("location") or (rec[7] if len(rec) > 7 else "") or "").strip() or "(Unassigned)"
+                if lf != "ALL" and loc_v != lf:
+                    continue
+                rmgr_v = reg_mgrs.get(reg_v, "") if reg_v != "(Unassigned)" else ""
+                rep_mgr_v = str(hr.get("reporting_manager") or "").strip()
+                raw_eid = str(rec[3] or nid).strip()
+                name_v = str(rec[0] or "").strip()
+                dept_v = str(rec[1] or "").strip()
+                desig_v = str(hr.get("designation") or "").strip()
+                etype_v = str(rec[4] or "").strip()
+                st_lbl = "LEFT" if is_l else "Active"
+
+                if q_words:
+                    hay = f"{raw_eid} {name_v} {comp_v} {dept_v} {reg_v} {loc_v} {rmgr_v} {rep_mgr_v}".lower()
+                    if not all(w in hay for w in q_words):
+                        continue
+
+                is_ef = "EFSR" in etype_v.upper()
+                ra = reg_agg.setdefault(reg_v, [0, 0, 0, 0])
+                la = loc_agg.setdefault((reg_v, loc_v), [0, 0, 0, 0])
+                if is_l:
+                    ra[3] += 1
+                    la[3] += 1
+                    tot_left += 1
+                else:
+                    ra[0] += 1
+                    la[0] += 1
+                    tot_act += 1
+                    if is_ef:
+                        ra[1] += 1
+                        la[1] += 1
+                        tot_ef += 1
+                    else:
+                        ra[2] += 1
+                        la[2] += 1
+                        tot_off += 1
+
+                emp_rows.append((
+                    raw_eid, name_v, comp_v, dept_v, desig_v, etype_v,
+                    reg_v, loc_v, rmgr_v or "-", rep_mgr_v or "-", st_lbl,
+                ))
+
+            for tr_x in (tr_reg, tr_loc, tr_emp):
+                for iid in tr_x.get_children():
+                    tr_x.delete(iid)
+
+            cache["reg"] = []
+            for rg_k, (a_c, ef_c, of_c, l_c) in sorted(reg_agg.items(), key=lambda x: (-x[1][0], x[0])):
+                rm_s = reg_mgrs.get(rg_k, "") if rg_k != "(Unassigned)" else ""
+                row_t = (rg_k, rm_s or "(Not Assigned)", a_c, ef_c, of_c, l_c, a_c + l_c)
+                cache["reg"].append(row_t)
+                tr_reg.insert("", "end", values=row_t)
+
+            cache["loc"] = []
+            for (rg_k, lc_k), (a_c, ef_c, of_c, l_c) in sorted(loc_agg.items(), key=lambda x: (x[0][0], -x[1][0], x[0][1])):
+                rm_s = reg_mgrs.get(rg_k, "") if rg_k != "(Unassigned)" else ""
+                row_t = (rg_k, lc_k, rm_s or "(Not Assigned)", a_c, ef_c, of_c, l_c, a_c + l_c)
+                cache["loc"].append(row_t)
+                tr_loc.insert("", "end", values=row_t)
+
+            cache["emp"] = sorted(emp_rows, key=lambda x: (x[6], x[7], x[1]))
+            for row_t in cache["emp"]:
+                tr_emp.insert("", "end", values=row_t)
+
+            for tr_x in (tr_reg, tr_loc, tr_emp):
+                self._apply_tree_grid_stripes(tr_x)
+
+            sum_lbl.configure(
+                text=f"Regions: {len(reg_agg)}   |   Locations: {len(loc_agg)}   |   "
+                     f"Active: {tot_act}  (EFSR: {tot_ef} | Office: {tot_off})   |   LEFT: {tot_left}"
+            )
+
+        def _edit_region_manager_one(region_code: str) -> None:
+            if not region_code or region_code == "(Unassigned)":
+                return
+            reg_mgrs = list_region_managers()
+            sub = tk.Toplevel(dlg)
+            sub.title(f"Assign Regional Manager — {region_code}")
+            self._setup_modal_dialog(sub, width=420, height=170)
+            sfrm = ttk.Frame(sub, style="Card.TFrame", padding=14)
+            sfrm.pack(fill="both", expand=True)
+            ttk.Label(sfrm, text=f"Region: {region_code}", style="Card.TLabel", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(0, 8))
+            v_rm = tk.StringVar(value=reg_mgrs.get(region_code, ""))
+            cb = ttk.Combobox(sfrm, textvariable=v_rm, values=all_mgr_choices, width=38)
+            cb.pack(fill="x", pady=(0, 12))
+            cb.focus_set()
+
+            def _save_one() -> None:
+                set_region_manager(region_code, v_rm.get().strip(), updated_by=uname)
+                sub.destroy()
+                _load()
+
+            bf_s = ttk.Frame(sfrm, style="Card.TFrame")
+            bf_s.pack(fill="x")
+            ttk.Button(bf_s, text="Save", style="Primary.TButton", command=_save_one).pack(side="right")
+            ttk.Button(bf_s, text="Cancel", style="Secondary.TButton", command=sub.destroy).pack(side="right", padx=(0, 6))
+
+        def _open_assign_all_dialog() -> None:
+            reg_mgrs = list_region_managers()
+            sub = tk.Toplevel(dlg)
+            sub.title("Assign Regional Managers (All Regions)")
+            self._setup_modal_dialog(sub, width=540, height=480, allow_minmax=True)
+            sfrm = ttk.Frame(sub, style="Card.TFrame", padding=12)
+            sfrm.pack(fill="both", expand=True)
+            ttk.Label(
+                sfrm,
+                text="Map each Region to its Regional Manager (saved in shared DB for all reports):",
+                style="Card.TLabel", font=("Segoe UI", 9, "bold"),
+            ).pack(anchor="w", pady=(0, 8))
+
+            cv_s = tk.Canvas(sfrm, bg="#FFFFFF", highlightthickness=1, highlightbackground="#CBD5E1")
+            vs_s = ttk.Scrollbar(sfrm, orient="vertical", command=cv_s.yview)
+            cv_s.configure(yscrollcommand=vs_s.set)
+            vs_s.pack(side="right", fill="y")
+            cv_s.pack(side="left", fill="both", expand=True)
+            in_s = ttk.Frame(cv_s, style="Card.TFrame", padding=8)
+            cv_s.create_window((0, 0), window=in_s, anchor="nw")
+            in_s.bind("<Configure>", lambda _e: cv_s.configure(scrollregion=(0, 0, max(1, cv_s.winfo_width()), max(1, in_s.winfo_reqheight()))))
+
+            reg_vars: dict[str, tk.StringVar] = {}
+            regs_all = sorted({*all_regions, *reg_mgrs.keys()})
+            for ri, rg in enumerate(regs_all):
+                ttk.Label(in_s, text=rg, style="Card.TLabel", font=("Segoe UI", 9, "bold"), width=14).grid(row=ri, column=0, sticky="w", pady=4, padx=(0, 8))
+                vr = tk.StringVar(value=reg_mgrs.get(rg, ""))
+                reg_vars[rg] = vr
+                ttk.Combobox(in_s, textvariable=vr, values=all_mgr_choices, width=36).grid(row=ri, column=1, sticky="ew", pady=4)
+
+            bf_a = ttk.Frame(sfrm, style="Card.TFrame")
+            bf_a.pack(fill="x", pady=(10, 0))
+
+            def _save_all() -> None:
+                for rg, vr in reg_vars.items():
+                    set_region_manager(rg, vr.get().strip(), updated_by=uname)
+                sub.destroy()
+                _load()
+                messagebox.showinfo("Saved", "Regional Manager mappings updated.", parent=dlg)
+
+            ttk.Button(bf_a, text="Save All", style="Primary.TButton", command=_save_all).pack(side="right")
+            ttk.Button(bf_a, text="Cancel", style="Secondary.TButton", command=sub.destroy).pack(side="right", padx=(0, 6))
+
+        def _export_xlsx() -> None:
+            if not cache["emp"]:
+                messagebox.showinfo("No Data", "No employees match the current filters.", parent=dlg)
+                return
+            cf = v_comp.get().strip() or "ALL"
+            out_p = filedialog.asksaveasfilename(
+                parent=dlg,
+                title="Export Region & Location Manpower (.xlsx)",
+                initialfile=f"Manpower_Region_Location_{cf}_{dt_mod.date.today().strftime('%Y%m%d')}.xlsx",
+                defaultextension=".xlsx",
+                filetypes=[("Excel Workbook", "*.xlsx")],
+            )
+            if not out_p:
+                return
+            import openpyxl
+            from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+            from openpyxl.utils import get_column_letter
+            wb = openpyxl.Workbook()
+            fill_h = PatternFill("solid", fgColor="1E3A8A")
+            font_h = Font(bold=True, color="FFFFFF")
+            thin = Side(style="thin", color="CBD5E1")
+            bdr = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+            def _write_sheet(ws, title_s: str, hdrs: list[str], data_rows: list[tuple], sum_cols: list[int], widths: list[int]) -> None:
+                ws.title = title_s
+                for ci, ht in enumerate(hdrs, start=1):
+                    c = ws.cell(1, ci, ht)
+                    c.fill = fill_h
+                    c.font = font_h
+                    c.alignment = Alignment(horizontal="center", vertical="center")
+                    c.border = bdr
+                for ri, r in enumerate(data_rows, start=2):
+                    for ci, v in enumerate(r, start=1):
+                        c = ws.cell(ri, ci, v)
+                        c.border = bdr
+                        if ci in sum_cols:
+                            c.alignment = Alignment(horizontal="right")
+                if sum_cols and data_rows:
+                    tr_r = len(data_rows) + 2
+                    ws.cell(tr_r, 1, "TOTAL").font = Font(bold=True)
+                    for ci in sum_cols:
+                        cl = get_column_letter(ci)
+                        c = ws.cell(tr_r, ci, f"=SUM({cl}2:{cl}{tr_r - 1})")
+                        c.font = Font(bold=True)
+                        c.border = bdr
+                for ci, w in enumerate(widths, start=1):
+                    ws.column_dimensions[get_column_letter(ci)].width = w
+                ws.freeze_panes = "A2"
+
+            _write_sheet(
+                wb.active, "Region_Summary",
+                ["Region", "Regional Manager", "Active", "EFSR / Hybrid", "Office / ESSL", "LEFT", "Total"],
+                cache["reg"], [3, 4, 5, 6, 7], [16, 26, 12, 14, 14, 12, 12],
+            )
+            _write_sheet(
+                wb.create_sheet(), "Location_Summary",
+                ["Region", "Base Location", "Regional Manager", "Active", "EFSR / Hybrid", "Office / ESSL", "LEFT", "Total"],
+                cache["loc"], [4, 5, 6, 7, 8], [14, 22, 26, 12, 14, 14, 12, 12],
+            )
+            _write_sheet(
+                wb.create_sheet(), "Employee_Detail",
+                ["Emp ID", "Employee Name", "Company", "Department", "Designation", "Type", "Region", "Base Location", "Regional Manager", "Reporting Manager", "Status"],
+                cache["emp"], [], [12, 26, 12, 18, 20, 12, 12, 18, 24, 24, 10],
+            )
+            wb.save(out_p)
+            if messagebox.askyesno("Exported", f"Saved Manpower Report to:\n{out_p}\n\nOpen now?", parent=dlg):
+                self._open_path(out_p, folder_only=False)
+
+        cb_cp.bind("<<ComboboxSelected>>", _load)
+        cb_rg.bind("<<ComboboxSelected>>", _load)
+        cb_lc.bind("<<ComboboxSelected>>", _load)
+        cb_st.bind("<<ComboboxSelected>>", _load)
+        v_search.trace_add("write", _load)
+        tr_reg.bind("<Double-1>", lambda _e: _edit_region_manager_one(str(tr_reg.item(tr_reg.selection()[0], "values")[0])) if tr_reg.selection() else None)
+
+        bf = ttk.Frame(frm, style="Card.TFrame")
+        bf.pack(fill="x", pady=(8, 0))
+        ttk.Button(bf, text="Assign Regional Managers...", style="Secondary.TButton", command=_open_assign_all_dialog).pack(side="left", padx=(0, 8))
+        ttk.Button(bf, text="Export Manpower (.xlsx)...", style="Primary.TButton", command=_export_xlsx).pack(side="left")
+        ttk.Label(bf, text="Tip: Double-click any Region row to quickly set its Regional Manager.", style="Muted.TLabel").pack(side="left", padx=(12, 0))
+        ttk.Button(bf, text="Close", style="Secondary.TButton", command=dlg.destroy).pack(side="right")
+        _load()
 
     def _open_custom_emp_report_dialog(self) -> None:
         """Export Employee Master report filtered by Company, Region, Reporting Manager, and selected fields."""

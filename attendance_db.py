@@ -606,6 +606,16 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
     )
     conn.execute(
         """
+        CREATE TABLE IF NOT EXISTS region_managers (
+            region TEXT PRIMARY KEY,
+            regional_manager TEXT NOT NULL DEFAULT '',
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        )
+        """
+    )
+    conn.execute(
+        """
         CREATE TABLE IF NOT EXISTS salary_loans (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             emp_id TEXT NOT NULL DEFAULT '',
@@ -970,6 +980,50 @@ def get_hr_lookup_options(
     finally:
         conn.close()
     return sorted(vals, key=lambda s: s.lower())
+
+
+def list_region_managers(db_file: Path | None = None) -> dict[str, str]:
+    """Return {REGION_UPPER: regional_manager} mapping from region_managers."""
+    conn = get_connection(db_file)
+    try:
+        rows = conn.execute("SELECT region, regional_manager FROM region_managers").fetchall()
+        out: dict[str, str] = {}
+        for reg, mgr in rows:
+            rk = str(reg or "").strip().upper()
+            mv = str(mgr or "").strip()
+            if rk and mv:
+                out[rk] = mv
+        return out
+    finally:
+        conn.close()
+
+
+def set_region_manager(region: str, regional_manager: str, updated_by: str = "", db_file: Path | None = None) -> None:
+    """Assign or clear the Regional Manager for a given Region."""
+    rk = str(region or "").strip().upper()
+    if not rk:
+        return
+    mv = str(regional_manager or "").strip()
+    now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_connection(db_file)
+    try:
+        if not mv:
+            conn.execute("DELETE FROM region_managers WHERE upper(region) = ?", (rk,))
+        else:
+            conn.execute(
+                """
+                INSERT INTO region_managers (region, regional_manager, updated_by, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(region) DO UPDATE SET
+                    regional_manager = excluded.regional_manager,
+                    updated_by = excluded.updated_by,
+                    updated_at = excluded.updated_at
+                """,
+                (rk, mv, updated_by, now_s),
+            )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def restore_comp_off_state(rows: list[dict], db_file: Path | None = None) -> int:
@@ -2099,6 +2153,50 @@ def get_hr_lookup_options(
     return sorted(vals, key=lambda s: s.lower())
 
 
+def list_region_managers(db_file: Path | None = None) -> dict[str, str]:
+    """Return {REGION_UPPER: regional_manager} mapping from region_managers."""
+    conn = get_connection(db_file)
+    try:
+        rows = conn.execute("SELECT region, regional_manager FROM region_managers").fetchall()
+        out: dict[str, str] = {}
+        for reg, mgr in rows:
+            rk = str(reg or "").strip().upper()
+            mv = str(mgr or "").strip()
+            if rk and mv:
+                out[rk] = mv
+        return out
+    finally:
+        conn.close()
+
+
+def set_region_manager(region: str, regional_manager: str, updated_by: str = "", db_file: Path | None = None) -> None:
+    """Assign or clear the Regional Manager for a given Region."""
+    rk = str(region or "").strip().upper()
+    if not rk:
+        return
+    mv = str(regional_manager or "").strip()
+    now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_connection(db_file)
+    try:
+        if not mv:
+            conn.execute("DELETE FROM region_managers WHERE upper(region) = ?", (rk,))
+        else:
+            conn.execute(
+                """
+                INSERT INTO region_managers (region, regional_manager, updated_by, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(region) DO UPDATE SET
+                    regional_manager = excluded.regional_manager,
+                    updated_by = excluded.updated_by,
+                    updated_at = excluded.updated_at
+                """,
+                (rk, mv, updated_by, now_s),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def log_sent_email(
     year: int,
     month: int,
@@ -2366,6 +2464,50 @@ def get_hr_lookup_options(
     finally:
         conn.close()
     return sorted(vals, key=lambda s: s.lower())
+
+
+def list_region_managers(db_file: Path | None = None) -> dict[str, str]:
+    """Return {REGION_UPPER: regional_manager} mapping from region_managers."""
+    conn = get_connection(db_file)
+    try:
+        rows = conn.execute("SELECT region, regional_manager FROM region_managers").fetchall()
+        out: dict[str, str] = {}
+        for reg, mgr in rows:
+            rk = str(reg or "").strip().upper()
+            mv = str(mgr or "").strip()
+            if rk and mv:
+                out[rk] = mv
+        return out
+    finally:
+        conn.close()
+
+
+def set_region_manager(region: str, regional_manager: str, updated_by: str = "", db_file: Path | None = None) -> None:
+    """Assign or clear the Regional Manager for a given Region."""
+    rk = str(region or "").strip().upper()
+    if not rk:
+        return
+    mv = str(regional_manager or "").strip()
+    now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_connection(db_file)
+    try:
+        if not mv:
+            conn.execute("DELETE FROM region_managers WHERE upper(region) = ?", (rk,))
+        else:
+            conn.execute(
+                """
+                INSERT INTO region_managers (region, regional_manager, updated_by, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(region) DO UPDATE SET
+                    regional_manager = excluded.regional_manager,
+                    updated_by = excluded.updated_by,
+                    updated_at = excluded.updated_at
+                """,
+                (rk, mv, updated_by, now_s),
+            )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def auto_close_matching_deviations(
@@ -2982,6 +3124,50 @@ def get_hr_lookup_options(
     finally:
         conn.close()
     return sorted(vals, key=lambda s: s.lower())
+
+
+def list_region_managers(db_file: Path | None = None) -> dict[str, str]:
+    """Return {REGION_UPPER: regional_manager} mapping from region_managers."""
+    conn = get_connection(db_file)
+    try:
+        rows = conn.execute("SELECT region, regional_manager FROM region_managers").fetchall()
+        out: dict[str, str] = {}
+        for reg, mgr in rows:
+            rk = str(reg or "").strip().upper()
+            mv = str(mgr or "").strip()
+            if rk and mv:
+                out[rk] = mv
+        return out
+    finally:
+        conn.close()
+
+
+def set_region_manager(region: str, regional_manager: str, updated_by: str = "", db_file: Path | None = None) -> None:
+    """Assign or clear the Regional Manager for a given Region."""
+    rk = str(region or "").strip().upper()
+    if not rk:
+        return
+    mv = str(regional_manager or "").strip()
+    now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_connection(db_file)
+    try:
+        if not mv:
+            conn.execute("DELETE FROM region_managers WHERE upper(region) = ?", (rk,))
+        else:
+            conn.execute(
+                """
+                INSERT INTO region_managers (region, regional_manager, updated_by, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(region) DO UPDATE SET
+                    regional_manager = excluded.regional_manager,
+                    updated_by = excluded.updated_by,
+                    updated_at = excluded.updated_at
+                """,
+                (rk, mv, updated_by, now_s),
+            )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def version_tuple(ver_str: str) -> tuple[int, ...]:
@@ -4004,6 +4190,50 @@ def get_hr_lookup_options(
     return sorted(vals, key=lambda s: s.lower())
 
 
+def list_region_managers(db_file: Path | None = None) -> dict[str, str]:
+    """Return {REGION_UPPER: regional_manager} mapping from region_managers."""
+    conn = get_connection(db_file)
+    try:
+        rows = conn.execute("SELECT region, regional_manager FROM region_managers").fetchall()
+        out: dict[str, str] = {}
+        for reg, mgr in rows:
+            rk = str(reg or "").strip().upper()
+            mv = str(mgr or "").strip()
+            if rk and mv:
+                out[rk] = mv
+        return out
+    finally:
+        conn.close()
+
+
+def set_region_manager(region: str, regional_manager: str, updated_by: str = "", db_file: Path | None = None) -> None:
+    """Assign or clear the Regional Manager for a given Region."""
+    rk = str(region or "").strip().upper()
+    if not rk:
+        return
+    mv = str(regional_manager or "").strip()
+    now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_connection(db_file)
+    try:
+        if not mv:
+            conn.execute("DELETE FROM region_managers WHERE upper(region) = ?", (rk,))
+        else:
+            conn.execute(
+                """
+                INSERT INTO region_managers (region, regional_manager, updated_by, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(region) DO UPDATE SET
+                    regional_manager = excluded.regional_manager,
+                    updated_by = excluded.updated_by,
+                    updated_at = excluded.updated_at
+                """,
+                (rk, mv, updated_by, now_s),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def get_hr_master_detail(emp_id: str, db_file: Path | None = None) -> dict | None:
     """Return a single employee's hr_master_details row."""
     eid = str(emp_id or "").strip()
@@ -4663,6 +4893,50 @@ def get_hr_lookup_options(
     return sorted(vals, key=lambda s: s.lower())
 
 
+def list_region_managers(db_file: Path | None = None) -> dict[str, str]:
+    """Return {REGION_UPPER: regional_manager} mapping from region_managers."""
+    conn = get_connection(db_file)
+    try:
+        rows = conn.execute("SELECT region, regional_manager FROM region_managers").fetchall()
+        out: dict[str, str] = {}
+        for reg, mgr in rows:
+            rk = str(reg or "").strip().upper()
+            mv = str(mgr or "").strip()
+            if rk and mv:
+                out[rk] = mv
+        return out
+    finally:
+        conn.close()
+
+
+def set_region_manager(region: str, regional_manager: str, updated_by: str = "", db_file: Path | None = None) -> None:
+    """Assign or clear the Regional Manager for a given Region."""
+    rk = str(region or "").strip().upper()
+    if not rk:
+        return
+    mv = str(regional_manager or "").strip()
+    now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_connection(db_file)
+    try:
+        if not mv:
+            conn.execute("DELETE FROM region_managers WHERE upper(region) = ?", (rk,))
+        else:
+            conn.execute(
+                """
+                INSERT INTO region_managers (region, regional_manager, updated_by, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(region) DO UPDATE SET
+                    regional_manager = excluded.regional_manager,
+                    updated_by = excluded.updated_by,
+                    updated_at = excluded.updated_at
+                """,
+                (rk, mv, updated_by, now_s),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def get_hr_review_form_blob(form_id: int, db_file: Path | None = None) -> dict | None:
     """Return full hr_review_forms row including file_blob for opening or saving."""
     conn = get_connection(db_file)
@@ -5002,6 +5276,50 @@ def get_hr_lookup_options(
     finally:
         conn.close()
     return sorted(vals, key=lambda s: s.lower())
+
+
+def list_region_managers(db_file: Path | None = None) -> dict[str, str]:
+    """Return {REGION_UPPER: regional_manager} mapping from region_managers."""
+    conn = get_connection(db_file)
+    try:
+        rows = conn.execute("SELECT region, regional_manager FROM region_managers").fetchall()
+        out: dict[str, str] = {}
+        for reg, mgr in rows:
+            rk = str(reg or "").strip().upper()
+            mv = str(mgr or "").strip()
+            if rk and mv:
+                out[rk] = mv
+        return out
+    finally:
+        conn.close()
+
+
+def set_region_manager(region: str, regional_manager: str, updated_by: str = "", db_file: Path | None = None) -> None:
+    """Assign or clear the Regional Manager for a given Region."""
+    rk = str(region or "").strip().upper()
+    if not rk:
+        return
+    mv = str(regional_manager or "").strip()
+    now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_connection(db_file)
+    try:
+        if not mv:
+            conn.execute("DELETE FROM region_managers WHERE upper(region) = ?", (rk,))
+        else:
+            conn.execute(
+                """
+                INSERT INTO region_managers (region, regional_manager, updated_by, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(region) DO UPDATE SET
+                    regional_manager = excluded.regional_manager,
+                    updated_by = excluded.updated_by,
+                    updated_at = excluded.updated_at
+                """,
+                (rk, mv, updated_by, now_s),
+            )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 
