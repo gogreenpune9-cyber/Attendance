@@ -13794,22 +13794,24 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         ttk.Button(bf, text="Post Deductions Now", style="Primary.TButton", command=_confirm_post).pack(side="right")
 
     def _open_monthwise_loan_outstanding_dialog(self) -> None:
-        """Select any Month/Year to view all employees with outstanding loans & EMI due, edit EMI, post deductions, and export Excel."""
+        """Select any Month/Year to view pending/outstanding loans & EMI due with inline Push button, edit EMI, and export Excel."""
+        import calendar as _cal
         dlg = tk.Toplevel(self)
-        dlg.title("Month-wise Salary Loan Outstanding & EMI Due")
-        self._setup_modal_dialog(dlg, width=1060, height=580, allow_minmax=True)
+        dlg.title("Month-wise Salary Loan Outstanding & Pending Deductions")
+        self._setup_modal_dialog(dlg, width=1140, height=600, allow_minmax=True)
         frm = ttk.Frame(dlg, style="Card.TFrame", padding=12)
         frm.pack(fill="both", expand=True)
         uname = str((self.current_user or {}).get("username") or "User")
         today = dt_mod.date.today()
+        def_dt = (today.replace(day=1) - dt_mod.timedelta(days=1)) if today.day <= 15 else today
 
         top = ttk.Frame(frm, style="Card.TFrame")
         top.pack(fill="x", pady=(0, 6))
-        v_mo = tk.StringVar(value=f"{today.month:02d}")
-        v_yr = tk.StringVar(value=str(today.year))
+        v_mo = tk.StringVar(value=f"{def_dt.month:02d}")
+        v_yr = tk.StringVar(value=str(def_dt.year))
         v_comp = tk.StringVar(value=self.loan_comp_var.get().strip() or "ALL")
         v_search = tk.StringVar()
-        v_only_due = tk.BooleanVar(value=False)
+        v_only_due = tk.BooleanVar(value=True)
 
         ttk.Label(top, text="Month:", style="Card.TLabel").pack(side="left")
         cb_mo = ttk.Combobox(top, textvariable=v_mo, values=[f"{m:02d}" for m in range(1, 13)], state="readonly", width=4)
@@ -13822,45 +13824,113 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         cb_cp.pack(side="left", padx=(4, 8))
         ttk.Label(top, text="Search (ID / Name):", style="Card.TLabel").pack(side="left")
         ttk.Entry(top, textvariable=v_search, width=20).pack(side="left", padx=(4, 8))
-        ttk.Checkbutton(top, text="Only Due (Unpaid in Month)", variable=v_only_due, command=lambda: _load()).pack(side="left", padx=(0, 8))
+        ttk.Checkbutton(top, text="Only Pending (Unpaid in Month)", variable=v_only_due, command=lambda: _load()).pack(side="left", padx=(0, 8))
         ttk.Button(top, text="Load", style="Primary.TButton", command=lambda: _load()).pack(side="left")
 
         sum_lbl = ttk.Label(frm, text="", style="Card.TLabel", font=("Segoe UI", 9, "bold"))
         sum_lbl.pack(anchor="w", pady=(0, 6))
 
-        cols = ("id", "emp_id", "name", "comp", "branch", "sdate", "pri", "paid", "rem", "emi", "mstat", "note")
         tf = ttk.Frame(frm, style="Card.TFrame")
         tf.pack(fill="both", expand=True)
         tf.rowconfigure(0, weight=1)
         tf.columnconfigure(0, weight=1)
-        tr = ttk.Treeview(tf, columns=cols, show="headings", style="Modern.Treeview", selectmode="extended")
-        for c, h, w in (
-            ("id", "Loan ID", 58), ("emp_id", "Emp ID", 68), ("name", "Employee Name", 185),
-            ("comp", "Company", 68), ("branch", "Branch", 92), ("sdate", "Start Date", 90),
-            ("pri", "Principal", 90), ("paid", "Total Paid", 90), ("rem", "Outstanding", 98),
-            ("emi", "EMI Due", 92), ("mstat", "Month Status", 95), ("note", "Schedule / Note", 170),
-        ):
-            tr.heading(c, text=h)
-            tr.column(c, width=w, anchor="e" if c in ("pri", "paid", "rem", "emi") else ("center" if c in ("id", "emp_id", "comp", "sdate", "mstat") else "w"))
-        sb_y = ttk.Scrollbar(tf, orient="vertical", command=tr.yview)
-        sb_x = ttk.Scrollbar(tf, orient="horizontal", command=tr.xview)
-        tr.configure(yscrollcommand=sb_y.set, xscrollcommand=sb_x.set)
-        tr.grid(row=0, column=0, sticky="nsew")
+
+        canvas = tk.Canvas(tf, bg="#FFFFFF", highlightthickness=1, highlightbackground="#CBD5E1")
+        sb_y = ttk.Scrollbar(tf, orient="vertical", command=canvas.yview)
+        sb_x = ttk.Scrollbar(tf, orient="horizontal", command=canvas.xview)
+        canvas.configure(yscrollcommand=sb_y.set, xscrollcommand=sb_x.set)
+        canvas.grid(row=0, column=0, sticky="nsew")
         sb_y.grid(row=0, column=1, sticky="ns")
         sb_x.grid(row=1, column=0, sticky="ew")
 
+        grid_frm = tk.Frame(canvas, bg="#E2E8F0")
+        win_id = canvas.create_window((0, 0), window=grid_frm, anchor="nw")
+        grid_frm.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=max(e.width, grid_frm.winfo_reqwidth())))
+
+        def _on_mw(ev) -> None:
+            if canvas.winfo_exists():
+                canvas.yview_scroll(int(-1 * (ev.delta / 120)), "units")
+        canvas.bind("<Enter>", lambda _e: canvas.bind_all("<MouseWheel>", _on_mw))
+        canvas.bind("<Leave>", lambda _e: canvas.unbind_all("<MouseWheel>"))
+        dlg.bind("<Destroy>", lambda _e: canvas.unbind_all("<MouseWheel>"), add="+")
+
+        col_specs = [
+            ("Push", 7, "center"),
+            ("Loan ID", 7, "center"),
+            ("Emp ID", 8, "center"),
+            ("Employee Name", 24, "w"),
+            ("Company", 8, "center"),
+            ("Branch", 12, "w"),
+            ("Start Date", 11, "center"),
+            ("Principal", 11, "e"),
+            ("Total Paid", 11, "e"),
+            ("Outstanding", 12, "e"),
+            ("EMI Due", 11, "e"),
+            ("Status", 9, "center"),
+            ("Schedule / Note", 18, "w"),
+        ]
+
         rows_cache: list[dict[str, object]] = []
+        selected_lid: list[int | None] = [None]
+        row_frames: dict[int, list[tk.Widget]] = {}
+
+        status_lbl = ttk.Label(frm, text="Tip: Click 'Push' in front of any employee to record that month's EMI deduction. Use 'Record Payment' in Tab 12 for manual amounts.", style="Muted.TLabel")
+        status_lbl.pack(anchor="w", pady=(6, 0))
 
         def _selected_ym() -> str:
-            return f"{v_yr.get().strip()}-{int(v_mo.get() or today.month):02d}"
+            return f"{v_yr.get().strip()}-{int(v_mo.get() or def_dt.month):02d}"
+
+        def _select_row(lid: int) -> None:
+            selected_lid[0] = lid
+            for r_id, wlist in row_frames.items():
+                is_sel = (r_id == lid)
+                bg_c = "#DBEAFE" if is_sel else ("#F8FAFC" if (wlist and getattr(wlist[0], "_is_alt", False)) else "#FFFFFF")
+                for w in wlist:
+                    try:
+                        w.configure(bg=bg_c)
+                    except Exception:
+                        pass
+
+        def _push_one(rec: dict[str, object]) -> None:
+            ym = _selected_ym()
+            yr_i, mo_i = int(ym[:4]), int(ym[5:7])
+            last_dom = f"{yr_i:04d}-{mo_i:02d}-{_cal.monthrange(yr_i, mo_i)[1]:02d}"
+            lid = int(rec["id"])
+            if has_loan_payment_for_month(lid, ym):
+                messagebox.showinfo("Already Paid", f"{rec['name']} already has a payment recorded for {ym}.", parent=dlg)
+                _load()
+                return
+            amt = float(rec["due_amt"])
+            if amt <= 0:
+                messagebox.showwarning("Zero EMI", f"EMI due for {rec['name']} in {ym} is 0. Use Edit EMI or Record Payment.", parent=dlg)
+                return
+            pays = list_salary_loan_payments(lid)
+            next_mo = max((int(p["month_number"]) for p in pays), default=0) + 1
+            record_salary_loan_payment(
+                loan_id=lid, month_number=next_mo, amount_paid=amt,
+                date_received=last_dom, remarks=f"Month-wise deduction ({ym})",
+                created_by=uname,
+            )
+            _load()
+            self._refresh_loans_tree()
+            status_lbl.configure(text=f"Pushed {amt:,.2f} for {rec['name']} (Loan #{lid}) — Month {ym}")
 
         def _load(*_a) -> None:
             rows_cache.clear()
-            for iid in tr.get_children():
-                tr.delete(iid)
+            row_frames.clear()
+            selected_lid[0] = None
+            for w in grid_frm.winfo_children():
+                w.destroy()
+
+            for ci, (hdr_t, w_ch, anc) in enumerate(col_specs):
+                tk.Label(
+                    grid_frm, text=hdr_t, bg="#1E3A8A", fg="#FFFFFF",
+                    font=("Segoe UI", 8, "bold"), width=w_ch, anchor=anc, padx=6, pady=6,
+                ).grid(row=0, column=ci, sticky="nsew", padx=(0, 1), pady=(0, 1))
+
             ym = _selected_ym()
             yr_i, mo_i = int(ym[:4]), int(ym[5:7])
-            import calendar as _cal
             last_dom = f"{yr_i:04d}-{mo_i:02d}-{_cal.monthrange(yr_i, mo_i)[1]:02d}"
             comp_f = v_comp.get().strip() or "ALL"
             q_words = v_search.get().strip().lower().split()
@@ -13868,6 +13938,8 @@ document.getElementById("btnCopy").addEventListener("click", function(){
             tot_out = 0.0
             tot_due = 0.0
             due_cnt = 0
+            r_idx = 1
+
             for ln in all_loans:
                 rem_v = float(ln.get("remaining_principal") or 0.0)
                 if rem_v <= 0.01:
@@ -13906,22 +13978,70 @@ document.getElementById("btnCopy").addEventListener("click", function(){
                 rows_cache.append(rec_d)
                 tot_out += rem_v
                 tot_due += eff_due
-                tr.insert("", "end", iid=str(lid), values=(
-                    lid, rec_d["emp_id"], rec_d["name"], rec_d["comp"], rec_d["branch"], rec_d["sdate"],
-                    f"{rec_d['pri']:,.2f}", f"{rec_d['paid']:,.2f}", f"{rem_v:,.2f}",
-                    f"{rec_d['emi']:,.2f}", m_stat, note_s,
-                ))
+
+                is_alt = (r_idx % 2 == 0)
+                bg_c = "#F8FAFC" if is_alt else "#FFFFFF"
+                wlist: list[tk.Widget] = []
+
+                act_cell = tk.Frame(grid_frm, bg=bg_c, padx=4, pady=2)
+                act_cell._is_alt = is_alt  # type: ignore[attr-defined]
+                act_cell.grid(row=r_idx, column=0, sticky="nsew", padx=(0, 1), pady=(0, 1))
+                wlist.append(act_cell)
+                if m_stat == "Due":
+                    ttk.Button(
+                        act_cell, text="Push", style="Primary.TButton", width=6,
+                        command=lambda rec=rec_d: _push_one(rec),
+                    ).pack(expand=True)
+                else:
+                    lbl_st = tk.Label(
+                        act_cell, text=m_stat, bg=bg_c,
+                        fg="#059669" if m_stat == "Paid" else "#64748B",
+                        font=("Segoe UI", 8, "bold"),
+                    )
+                    lbl_st._is_alt = is_alt  # type: ignore[attr-defined]
+                    lbl_st.pack(expand=True)
+                    wlist.append(lbl_st)
+
+                cell_vals = [
+                    str(lid), str(rec_d["emp_id"]), str(rec_d["name"]), str(rec_d["comp"]),
+                    str(rec_d["branch"]), str(rec_d["sdate"]), f"{rec_d['pri']:,.2f}",
+                    f"{rec_d['paid']:,.2f}", f"{rem_v:,.2f}", f"{rec_d['emi']:,.2f}",
+                    m_stat, note_s,
+                ]
+                for ci_offset, val_s in enumerate(cell_vals, start=1):
+                    _, w_ch, anc = col_specs[ci_offset]
+                    fg_c = "#DC2626" if (ci_offset == 11 and m_stat == "Due") else ("#059669" if (ci_offset == 11 and m_stat == "Paid") else "#0F172A")
+                    fnt = ("Segoe UI", 8, "bold") if ci_offset in (9, 10, 11) else ("Segoe UI", 8)
+                    lb = tk.Label(
+                        grid_frm, text=val_s, bg=bg_c, fg=fg_c, font=fnt,
+                        width=w_ch, anchor=anc, padx=6, pady=4,
+                    )
+                    lb._is_alt = is_alt  # type: ignore[attr-defined]
+                    lb.grid(row=r_idx, column=ci_offset, sticky="nsew", padx=(0, 1), pady=(0, 1))
+                    lb.bind("<Button-1>", lambda _e, id_v=lid: _select_row(id_v))
+                    lb.bind("<Double-1>", lambda _e, id_v=lid: (_select_row(id_v), _edit_override()))
+                    wlist.append(lb)
+
+                row_frames[lid] = wlist
+                r_idx += 1
+
+            if not rows_cache:
+                tk.Label(
+                    grid_frm,
+                    text=f"No {'pending ' if v_only_due.get() else ''}outstanding loans found for {ym}.",
+                    bg="#FFFFFF", fg="#64748B", font=("Segoe UI", 9, "italic"), pady=18,
+                ).grid(row=1, column=0, columnspan=len(col_specs), sticky="nsew")
+
             sum_lbl.configure(
-                text=f"Selected Month: {ym}   |   Loans with Outstanding: {len(rows_cache)}   |   "
-                     f"Due This Month: {due_cnt}   |   Total Outstanding: {tot_out:,.2f}   |   Total EMI Due: {tot_due:,.2f}"
+                text=f"Selected Month: {ym}   |   Displayed: {len(rows_cache)}   |   "
+                     f"Pending Due: {due_cnt}   |   Total Outstanding: {tot_out:,.2f}   |   Total EMI Due: {tot_due:,.2f}"
             )
 
         def _edit_override(*_a) -> None:
-            sel = tr.selection()
-            if not sel:
-                messagebox.showwarning("Select Row", "Select a loan row to edit its EMI for this month.", parent=dlg)
+            lid = selected_lid[0]
+            if lid is None:
+                messagebox.showwarning("Select Row", "Click a loan row first to edit its EMI for this month.", parent=dlg)
                 return
-            lid = int(sel[0])
             rec = next((r for r in rows_cache if r["id"] == lid), None)
             if not rec:
                 return
@@ -13952,35 +14072,35 @@ document.getElementById("btnCopy").addEventListener("click", function(){
             set_salary_loan_emi_override(lid, ym, nv, reason=(rsn or "").strip(), updated_by=uname)
             _load()
 
-        def _post_selected() -> None:
-            sel = tr.selection()
-            if not sel:
-                messagebox.showwarning("Select Row(s)", "Select one or more Due rows to post deductions.", parent=dlg)
+        def _push_all_due() -> None:
+            due_rows = [r for r in rows_cache if r["mstat"] == "Due" and float(r["due_amt"]) > 0]
+            if not due_rows:
+                messagebox.showinfo("Nothing Pending", "No pending Due rows in the current list.", parent=dlg)
                 return
             ym = _selected_ym()
-            targets = [r for r in rows_cache if str(r["id"]) in sel]
-            if not messagebox.askyesno("Confirm Post", f"Post monthly deduction(s) for {len(targets)} selected loan(s) in {ym}?", parent=dlg):
+            if not messagebox.askyesno("Confirm Push All", f"Push monthly deductions for all {len(due_rows)} pending employee(s) for {ym}?", parent=dlg):
                 return
-            dt_rec = f"{ym}-28" if ym[5:7] == "02" else f"{ym}-30"
+            yr_i, mo_i = int(ym[:4]), int(ym[5:7])
+            last_dom = f"{yr_i:04d}-{mo_i:02d}-{_cal.monthrange(yr_i, mo_i)[1]:02d}"
             posted = 0
-            for r in targets:
+            for r in due_rows:
                 lid = int(r["id"])
                 if has_loan_payment_for_month(lid, ym):
                     continue
-                amt = float(r["emi"])
+                amt = float(r["due_amt"])
                 if amt <= 0:
                     continue
                 pays = list_salary_loan_payments(lid)
                 next_mo = max((int(p["month_number"]) for p in pays), default=0) + 1
                 record_salary_loan_payment(
                     loan_id=lid, month_number=next_mo, amount_paid=amt,
-                    date_received=dt_rec, remarks=f"Month-wise deduction ({ym})",
+                    date_received=last_dom, remarks=f"Month-wise deduction ({ym})",
                     created_by=uname,
                 )
                 posted += 1
             _load()
             self._refresh_loans_tree()
-            messagebox.showinfo("Posted", f"Recorded {posted} deduction(s) for {ym}.", parent=dlg)
+            messagebox.showinfo("Posted", f"Pushed {posted} deduction(s) for {ym}.", parent=dlg)
 
         def _export_xlsx() -> None:
             if not rows_cache:
@@ -14040,12 +14160,11 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         cb_yr.bind("<<ComboboxSelected>>", _load)
         cb_cp.bind("<<ComboboxSelected>>", _load)
         v_search.trace_add("write", _load)
-        tr.bind("<Double-1>", _edit_override)
 
         bf = ttk.Frame(frm, style="Card.TFrame")
         bf.pack(fill="x", pady=(8, 0))
         ttk.Button(bf, text="Edit / Override EMI for Month...", style="Secondary.TButton", command=_edit_override).pack(side="left", padx=(0, 6))
-        ttk.Button(bf, text="Post Deduction for Selected...", style="Primary.TButton", command=_post_selected).pack(side="left", padx=(0, 6))
+        ttk.Button(bf, text="Push All Due...", style="Primary.TButton", command=_push_all_due).pack(side="left", padx=(0, 6))
         ttk.Button(bf, text="Download Excel (.xlsx)...", style="Secondary.TButton", command=_export_xlsx).pack(side="left")
         ttk.Button(bf, text="Close", style="Secondary.TButton", command=dlg.destroy).pack(side="right")
         _load()
