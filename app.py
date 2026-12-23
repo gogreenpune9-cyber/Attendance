@@ -597,7 +597,7 @@ class AttendanceApp(tk.Tk):
             style="Secondary.TButton",
             command=self._check_for_updates,
         ).pack(side="right", padx=(0, 4))
-        if not self.current_user or not has_admin_user() or str(self.current_user.get("role", "")) == "Admin":
+        if not self.current_user or not has_admin_user() or str(self.current_user.get("role", "")) == "Admin" or self._has_perm("manage_users"):
             ttk.Button(
                 header,
                 text="App Users...",
@@ -710,24 +710,25 @@ class AttendanceApp(tk.Tk):
             ("\U0001F4C1  11. Employee Documents", "11. Employee Documents", "Store & download Offer, Appointment, Confirmation, Experience & Relieving Letters"),
             ("\U0001F4B0  12. Salary Loan", "12. Salary Loan", "Manage employee salary loans, EMI, payments, Excel & company PDF reports"),
         ]
-        self._nav_buttons: list[tuple[tk.Button, str, str]] = []
+        self._nav_buttons_map: dict[int, tuple[tk.Button, str, str]] = {}
         tab_ids = self.nb.tabs()
-        tab_perm_keys = ["", "generate", "update", "rules", "leave", "employees", "mail", "deviations", "comp_off", "final_att", "companies", "employees", "salary_loan"]
+        tab_perm_keys = ["dashboard", "generate", "update", "rules", "leave", "employees", "mail", "deviations", "comp_off", "final_att", "companies", "employees", "salary_loan"]
+        self._tab_perm_keys = tab_perm_keys
 
         def _select_tab(idx: int) -> None:
             if 0 <= idx < len(tab_ids):
                 pk = tab_perm_keys[idx] if idx < len(tab_perm_keys) else ""
                 if pk and not self._has_perm(pk):
-                    messagebox.showwarning(
-                        "Access Restricted",
-                        f"Your account does not have permission to access '{nav_meta[idx][1]}'.",
-                    )
                     return
                 self.nb.select(tab_ids[idx])
 
         def _refresh_nav(_e=None) -> None:
-            cur = self.nb.index("current") if tab_ids else 0
-            for idx_b, (btn, title_s, sub_s) in enumerate(self._nav_buttons):
+            try:
+                cur_tid = self.nb.select()
+                cur = list(tab_ids).index(cur_tid) if cur_tid in tab_ids else -1
+            except Exception:
+                cur = -1
+            for idx_b, (btn, title_s, sub_s) in self._nav_buttons_map.items():
                 if idx_b == cur:
                     btn.configure(bg=ACCENT, fg="#FFFFFF", activebackground=ACCENT_HOVER, activeforeground="#FFFFFF")
                     self.page_title_var.set(title_s)
@@ -739,27 +740,33 @@ class AttendanceApp(tk.Tk):
             nav_lbl, t_lbl, t_sub = nav_meta[idx_t] if idx_t < len(nav_meta) else (self.nb.tab(_tid, "text"), self.nb.tab(_tid, "text"), "")
             pk = tab_perm_keys[idx_t] if idx_t < len(tab_perm_keys) else ""
             allowed = (not pk) or self._has_perm(pk)
+            if not allowed:
+                try:
+                    self.nb.hide(_tid)
+                except Exception:
+                    pass
+                continue
             btn = tk.Button(
                 nav_host,
-                text=f"  {nav_lbl}" if allowed else f"  {nav_lbl} (Locked)",
+                text=f"  {nav_lbl}",
                 anchor="w",
                 bd=0,
                 relief="flat",
-                cursor="hand2" if allowed else "arrow",
+                cursor="hand2",
                 font=("Segoe UI", 9, "bold"),
                 padx=10,
                 pady=9,
                 bg=BG_SIDEBAR,
-                fg="#CBD5E1" if allowed else "#475569",
+                fg="#CBD5E1",
                 activebackground=BG_SIDEBAR_HOVER,
                 activeforeground="#FFFFFF",
                 command=lambda i=idx_t: _select_tab(i),
             )
             btn.pack(fill="x", pady=2)
-            self._nav_buttons.append((btn, t_lbl, t_sub))
+            self._nav_buttons_map[idx_t] = (btn, t_lbl, t_sub)
 
-        first_ok = next((i for i, pk in enumerate(tab_perm_keys) if self._has_perm(pk)), 0)
-        if 0 <= first_ok < len(tab_ids):
+        first_ok = next((i for i, pk in enumerate(tab_perm_keys) if self._has_perm(pk)), None)
+        if first_ok is not None and 0 <= first_ok < len(tab_ids):
             self.nb.select(tab_ids[first_ok])
         self.nb.bind("<<NotebookTabChanged>>", _refresh_nav)
         _refresh_nav()
@@ -1287,24 +1294,37 @@ class AttendanceApp(tk.Tk):
         ttk.Button(top, text="Refresh Dashboard", style="Primary.TButton", command=self._refresh_dashboard).pack(side="left", padx=(0, 10))
         ttk.Label(top, textvariable=self.dash_updated_var, style="Muted.TLabel").pack(side="left")
 
-        # Quick Jump Pills
-        ttk.Button(top, text="Salary Loans", style="Secondary.TButton", command=lambda: self.nb.select(self.nb.tabs()[12])).pack(side="right", padx=(4, 0))
-        ttk.Button(top, text="Final Attendance", style="Secondary.TButton", command=lambda: self.nb.select(self.nb.tabs()[9])).pack(side="right", padx=(4, 0))
-        ttk.Button(top, text="Internship Alerts", style="Secondary.TButton", command=self._open_internship_alerts_dialog).pack(side="right", padx=(4, 0))
-        ttk.Button(top, text="Reviews Due", style="Secondary.TButton", command=self._open_hr_reviews_confirmations_dialog).pack(side="right", padx=(4, 0))
-        ttk.Button(top, text="+ Add Employee", style="Secondary.TButton", command=self._open_add_employee_dialog).pack(side="right", padx=(4, 0))
+        def _dash_jump(tab_idx: int, perm_key: str, after_fn=None) -> None:
+            if perm_key and not self._has_perm(perm_key):
+                return
+            try:
+                self.nb.select(self.nb.tabs()[tab_idx])
+                if after_fn:
+                    after_fn()
+            except Exception:
+                pass
 
-        # Row 1: 6 Executive Metric Cards
+        # Quick Jump Pills (shown only if authorized)
+        if self._has_perm("salary_loan"):
+            ttk.Button(top, text="Salary Loans", style="Secondary.TButton", command=lambda: _dash_jump(12, "salary_loan")).pack(side="right", padx=(4, 0))
+        if self._has_perm("final_att"):
+            ttk.Button(top, text="Final Attendance", style="Secondary.TButton", command=lambda: _dash_jump(9, "final_att")).pack(side="right", padx=(4, 0))
+        if self._has_perm("employees"):
+            ttk.Button(top, text="Internship Alerts", style="Secondary.TButton", command=self._open_internship_alerts_dialog).pack(side="right", padx=(4, 0))
+            ttk.Button(top, text="Reviews Due", style="Secondary.TButton", command=self._open_hr_reviews_confirmations_dialog).pack(side="right", padx=(4, 0))
+            ttk.Button(top, text="+ Add Employee", style="Secondary.TButton", command=self._open_add_employee_dialog).pack(side="right", padx=(4, 0))
+
+        # Row 1: 6 Interactive Executive Metric Cards
         cards_row = ttk.Frame(wrap, style="Card.TFrame")
         cards_row.pack(fill="x", pady=(0, 10))
         self._dash_cards: dict[str, tuple[tk.StringVar, tk.StringVar]] = {}
         card_defs = [
-            ("active", "Active Staff", "#4F46E5", lambda: (self.nb.select(self.nb.tabs()[5]), self._set_mst_status_filter("ACTIVE"))),
-            ("left", "LEFT Staff", "#E11D48", lambda: (self.nb.select(self.nb.tabs()[5]), self._set_mst_status_filter("LEFT"))),
-            ("reviews", "Reviews & Conf. Due", "#D97706", self._open_hr_reviews_confirmations_dialog),
-            ("interns", "Internships Due (30d)", "#0D9488", self._open_internship_alerts_dialog),
-            ("loans", "Active Loans / Bal", "#7C3AED", lambda: self.nb.select(self.nb.tabs()[12])),
-            ("lock", "Payroll Month Status", "#059669", lambda: self.nb.select(self.nb.tabs()[9])),
+            ("active", "Active Staff", "#4F46E5", lambda: _dash_jump(5, "employees", lambda: self._set_mst_status_filter("ACTIVE"))),
+            ("left", "LEFT Staff", "#E11D48", lambda: _dash_jump(5, "employees", lambda: self._set_mst_status_filter("LEFT"))),
+            ("reviews", "Reviews & Conf. Due", "#D97706", lambda: self._open_hr_reviews_confirmations_dialog() if self._has_perm("employees") else None),
+            ("interns", "Internships Due (30d)", "#0D9488", lambda: self._open_internship_alerts_dialog() if self._has_perm("employees") else None),
+            ("loans", "Active Loans / Bal", "#7C3AED", lambda: _dash_jump(12, "salary_loan")),
+            ("lock", "Payroll Month Status", "#059669", lambda: _dash_jump(9, "final_att")),
         ]
         for idx_c, (ck, ctitle, ccol, c_cmd) in enumerate(card_defs):
             cards_row.columnconfigure(idx_c, weight=1)
@@ -1322,26 +1342,52 @@ class AttendanceApp(tk.Tk):
             l_val.pack(anchor="w", pady=(2, 0))
             l_sub = tk.Label(inn, textvariable=v_sub, bg="#FFFFFF", fg=ccol, font=("Segoe UI", 8), anchor="w", cursor="hand2")
             l_sub.pack(anchor="w")
+
+            def _hover_card(enter: bool, f_box=cf, f_in=inn, labels=(l_ttl, l_val, l_sub), ac=ccol) -> None:
+                bg_h = "#F8FAFC" if enter else "#FFFFFF"
+                f_box.configure(highlightbackground=ac if enter else "#E2E8F0")
+                f_in.configure(bg=bg_h)
+                for lb in labels:
+                    lb.configure(bg=bg_h)
+
             for w_c in (cf, inn, l_ttl, l_val, l_sub):
                 w_c.bind("<Button-1>", lambda _e, fn=c_cmd: fn())
+                w_c.bind("<Enter>", lambda _e, fn=_hover_card: fn(True))
+                w_c.bind("<Leave>", lambda _e, fn=_hover_card: fn(False))
 
-        # Row 2: Two Visual Canvas Charts
+        # Row 2: Two Interactive Donut + Bar Canvas Charts
         charts_row = ttk.Frame(wrap, style="Card.TFrame")
         charts_row.pack(fill="x", pady=(0, 10))
         charts_row.columnconfigure(0, weight=1)
         charts_row.columnconfigure(1, weight=1)
 
-        lf_comp = ttk.LabelFrame(charts_row, text="Company-Wise Active Headcount & EFSR Mix", style="Card.TLabelframe", padding=8)
+        lf_comp = ttk.LabelFrame(charts_row, text="Company-Wise Active Headcount & EFSR Mix (Hover / Click to Filter)", style="Card.TLabelframe", padding=8)
         lf_comp.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
-        self.dash_comp_canvas = tk.Canvas(lf_comp, height=185, bg="#FFFFFF", highlightthickness=0)
+        self.dash_comp_canvas = tk.Canvas(lf_comp, height=212, bg="#FFFFFF", highlightthickness=0)
         self.dash_comp_canvas.pack(fill="both", expand=True)
 
-        lf_att = ttk.LabelFrame(charts_row, text="Monthly Attendance Health & Exceptions", style="Card.TLabelframe", padding=8)
+        lf_att = ttk.LabelFrame(charts_row, text="Monthly Attendance Health & Exceptions (Hover / Click to Open)", style="Card.TLabelframe", padding=8)
         lf_att.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
-        self.dash_att_canvas = tk.Canvas(lf_att, height=185, bg="#FFFFFF", highlightthickness=0)
+        self.dash_att_canvas = tk.Canvas(lf_att, height=212, bg="#FFFFFF", highlightthickness=0)
         self.dash_att_canvas.pack(fill="both", expand=True)
 
-        # Row 3: Two Live Actionable Queues
+        # Row 3: 6-Month Attendance Trend + Workforce & Loan Recovery Visuals
+        trends_row = ttk.Frame(wrap, style="Card.TFrame")
+        trends_row.pack(fill="x", pady=(0, 10))
+        trends_row.columnconfigure(0, weight=1)
+        trends_row.columnconfigure(1, weight=1)
+
+        lf_tr = ttk.LabelFrame(trends_row, text="6-Month Attendance Present % & Headcount Trend", style="Card.TLabelframe", padding=8)
+        lf_tr.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        self.dash_trend_canvas = tk.Canvas(lf_tr, height=188, bg="#FFFFFF", highlightthickness=0)
+        self.dash_trend_canvas.pack(fill="both", expand=True)
+
+        lf_mix = ttk.LabelFrame(trends_row, text="Workforce Composition & Salary Loan Recovery", style="Card.TLabelframe", padding=8)
+        lf_mix.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        self.dash_mix_canvas = tk.Canvas(lf_mix, height=188, bg="#FFFFFF", highlightthickness=0)
+        self.dash_mix_canvas.pack(fill="both", expand=True)
+
+        # Row 4: Two Live Actionable Queues
         queues_row = ttk.Frame(wrap, style="Card.TFrame")
         queues_row.pack(fill="both", expand=True)
         queues_row.columnconfigure(0, weight=1)
@@ -1352,7 +1398,7 @@ class AttendanceApp(tk.Tk):
         lf_hr.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
         lf_hr.rowconfigure(0, weight=1)
         lf_hr.columnconfigure(0, weight=1)
-        self.dash_hr_tree = ttk.Treeview(lf_hr, columns=("kind", "eid", "name", "comp", "due", "st"), show="headings", style="Modern.Treeview", height=8)
+        self.dash_hr_tree = ttk.Treeview(lf_hr, columns=("kind", "eid", "name", "comp", "due", "st"), show="headings", style="Modern.Treeview", height=7)
         for c, h, w in (("kind", "Type", 98), ("eid", "Emp ID", 62), ("name", "Employee", 150), ("comp", "Comp", 58), ("due", "Due Date", 86), ("st", "Status", 95)):
             self.dash_hr_tree.heading(c, text=h)
             self.dash_hr_tree.column(c, width=w, anchor="center" if c in ("eid", "comp", "due") else "w")
@@ -1361,6 +1407,8 @@ class AttendanceApp(tk.Tk):
         self.dash_hr_tree.configure(yscrollcommand=sb_hr.set)
         sb_hr.grid(row=0, column=1, sticky="ns")
         def _on_hr_q_dbl(_e=None) -> None:
+            if not self._has_perm("employees"):
+                return
             sel = self.dash_hr_tree.selection()
             if not sel:
                 return
@@ -1371,11 +1419,11 @@ class AttendanceApp(tk.Tk):
                 self._open_hr_reviews_confirmations_dialog()
         self.dash_hr_tree.bind("<Double-1>", _on_hr_q_dbl)
 
-        lf_act = ttk.LabelFrame(queues_row, text="Salary Loan Alerts & Recent Admin Activity", style="Card.TLabelframe", padding=6)
+        lf_act = ttk.LabelFrame(queues_row, text="Salary Loan Alerts & Recent Admin Activity (Double-Click to Open)", style="Card.TLabelframe", padding=6)
         lf_act.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
         lf_act.rowconfigure(0, weight=1)
         lf_act.columnconfigure(0, weight=1)
-        self.dash_act_tree = ttk.Treeview(lf_act, columns=("cat", "target", "detail", "when"), show="headings", style="Modern.Treeview", height=8)
+        self.dash_act_tree = ttk.Treeview(lf_act, columns=("cat", "target", "detail", "when"), show="headings", style="Modern.Treeview", height=7)
         for c, h, w in (("cat", "Category", 105), ("target", "Target", 120), ("detail", "Details", 190), ("when", "Time / Info", 115)):
             self.dash_act_tree.heading(c, text=h)
             self.dash_act_tree.column(c, width=w, anchor="w")
@@ -1383,8 +1431,19 @@ class AttendanceApp(tk.Tk):
         sb_act = ttk.Scrollbar(lf_act, orient="vertical", command=self.dash_act_tree.yview)
         self.dash_act_tree.configure(yscrollcommand=sb_act.set)
         sb_act.grid(row=0, column=1, sticky="ns")
+        def _on_act_q_dbl(_e=None) -> None:
+            sel = self.dash_act_tree.selection()
+            if not sel:
+                return
+            vals = self.dash_act_tree.item(sel[0], "values")
+            if vals and str(vals[0]).startswith("Loan") and self._has_perm("salary_loan"):
+                self._open_salary_loan_alerts_dialog()
+            elif not self.current_user or str(self.current_user.get("role", "")) == "Admin":
+                self._open_admin_logs_dialog()
+        self.dash_act_tree.bind("<Double-1>", _on_act_q_dbl)
 
-        self.after(220, self._refresh_dashboard)
+        if self._has_perm("dashboard"):
+            self.after(220, self._refresh_dashboard)
 
     def _refresh_dashboard(self) -> None:
         """Populate 0. Dashboard cards, canvas charts, and action queues from live DB."""
@@ -1465,17 +1524,57 @@ class AttendanceApp(tk.Tk):
         top_comps = sorted(comp_counts.items(), key=lambda x: x[1][0], reverse=True)[:6]
         max_c = max((v[0] for _, v in top_comps), default=1)
         palette = ["#4F46E5", "#0EA5E9", "#0D9488", "#8B5CF6", "#F59E0B", "#64748B"]
-        y_pos = 14
-        bar_max_w = 230
+        palette_lt = ["#C7D2FE", "#BAE6FD", "#99F6E4", "#DDD6FE", "#FDE68A", "#CBD5E1"]
+
+        # Interactive Donut Chart on left of c1
+        cx1, cy1, r1 = 78, 92, 62
+        start_ang = 90.0
+        comp_tip_id = c1.create_text(10, 198, text="Hover slice/bar for mix • Click company to view in Employee Master", anchor="w", font=("Segoe UI", 8), fill="#64748B")
         for idx_b, (cp, (tot_c, ef_c)) in enumerate(top_comps):
             col_b = palette[idx_b % len(palette)]
-            w_b = max(6, int((tot_c / max_c) * bar_max_w)) if max_c else 6
-            c1.create_text(8, y_pos + 9, text=cp[:10], anchor="w", font=("Segoe UI", 9, "bold"), fill="#1E293B")
-            c1.create_rectangle(92, y_pos + 1, 92 + bar_max_w, y_pos + 17, fill="#F1F5F9", outline="")
-            c1.create_rectangle(92, y_pos + 1, 92 + w_b, y_pos + 17, fill=col_b, outline="")
+            col_lt = palette_lt[idx_b % len(palette_lt)]
+            ext = (tot_c / max(1, act_cnt)) * 360.0
+            tag_c = f"comp_{idx_b}"
+            if ext >= 359.5:
+                c1.create_oval(cx1 - r1, cy1 - r1, cx1 + r1, cy1 + r1, fill=col_b, outline="#FFFFFF", width=2, tags=(tag_c,))
+            elif ext > 0:
+                c1.create_arc(cx1 - r1, cy1 - r1, cx1 + r1, cy1 + r1, start=start_ang, extent=-ext, fill=col_b, outline="#FFFFFF", width=2, style="pieslice", tags=(tag_c,))
+            start_ang -= ext
+
+            # Stacked EFSR + Office bar on right of c1
+            y_pos = 14 + idx_b * 28
+            bx0, bar_max_w = 225, 195
+            w_tot = max(6, int((tot_c / max_c) * bar_max_w)) if max_c else 6
+            w_ef = int((ef_c / max(1, tot_c)) * w_tot)
+            c1.create_text(158, y_pos + 9, text=cp[:8], anchor="w", font=("Segoe UI", 8, "bold"), fill="#1E293B", tags=(tag_c,))
+            c1.create_rectangle(bx0, y_pos + 2, bx0 + bar_max_w, y_pos + 16, fill="#F1F5F9", outline="", tags=(tag_c,))
+            if w_tot > 0:
+                c1.create_rectangle(bx0, y_pos + 2, bx0 + w_tot, y_pos + 16, fill=col_lt, outline="", tags=(tag_c,))
+            if w_ef > 0:
+                c1.create_rectangle(bx0, y_pos + 2, bx0 + w_ef, y_pos + 16, fill=col_b, outline="", tags=(tag_c,))
             pct = round((tot_c / max(1, act_cnt)) * 100)
-            c1.create_text(92 + bar_max_w + 10, y_pos + 9, text=f"{tot_c} ({pct}%)  [{ef_c} EFSR]", anchor="w", font=("Segoe UI", 8), fill="#475569")
-            y_pos += 27
+            c1.create_text(bx0 + bar_max_w + 8, y_pos + 9, text=f"{tot_c} ({pct}%) [{ef_c} EFSR]", anchor="w", font=("Segoe UI", 8), fill="#475569", tags=(tag_c,))
+
+            off_c = max(0, tot_c - ef_c)
+            tip_s = f"{cp}: {tot_c} Active ({pct}%) — {ef_c} EFSR / Hybrid  |  {off_c} Office/ESSL"
+            c1.tag_bind(tag_c, "<Enter>", lambda _e, s=tip_s, cb=col_b: c1.itemconfigure(comp_tip_id, text=s, fill=cb))
+            c1.tag_bind(tag_c, "<Leave>", lambda _e: c1.itemconfigure(comp_tip_id, text="Hover slice/bar for mix • Click company to view in Employee Master", fill="#64748B"))
+            if self._has_perm("employees"):
+                def _open_comp_mst(_e=None, c_code=cp) -> None:
+                    try:
+                        self.nb.select(self.nb.tabs()[5])
+                        self._set_mst_status_filter("ACTIVE")
+                        if hasattr(self, "mst_comp_var"):
+                            self.mst_comp_var.set(c_code)
+                            self._refresh_master_tree()
+                    except Exception:
+                        pass
+                c1.tag_bind(tag_c, "<Button-1>", _open_comp_mst)
+
+        # Donut inner cutout
+        c1.create_oval(cx1 - 34, cy1 - 34, cx1 + 34, cy1 + 34, fill="#FFFFFF", outline="")
+        c1.create_text(cx1, cy1 - 6, text=f"{act_cnt}", font=("Segoe UI", 13, "bold"), fill="#0F172A")
+        c1.create_text(cx1, cy1 + 10, text="Active", font=("Segoe UI", 8), fill="#64748B")
 
         c2 = self.dash_att_canvas
         c2.delete("all")
@@ -1485,28 +1584,160 @@ class AttendanceApp(tk.Tk):
         tot_hd = sum(int(r.get("HD", 0)) for r in att_rows)
         tot_a = sum(int(r.get("A", 0)) for r in att_rows)
         tot_cin = sum(sum(1 for v in (r.get("days") or {}).values() if v == "CIN") for r in att_rows)
+        tot_all_days = max(1, tot_p + tot_wo + tot_l + tot_hd + tot_a + tot_cin)
+        pres_rate = ((tot_p + tot_wo + (0.5 * tot_hd)) / tot_all_days) * 100.0 if att_rows else 0.0
+
+        # Attendance Rate Donut Gauge on left of c2
+        cx2, cy2, r2 = 76, 88, 58
+        c2.create_oval(cx2 - r2, cy2 - r2, cx2 + r2, cy2 + r2, fill="#E2E8F0", outline="")
+        ring_col = "#10B981" if pres_rate >= 80 else ("#F59E0B" if pres_rate >= 60 else "#EF4444")
+        if pres_rate >= 99.5:
+            c2.create_oval(cx2 - r2, cy2 - r2, cx2 + r2, cy2 + r2, fill=ring_col, outline="")
+        elif pres_rate > 0:
+            c2.create_arc(cx2 - r2, cy2 - r2, cx2 + r2, cy2 + r2, start=90, extent=-(pres_rate / 100.0) * 360.0, fill=ring_col, outline="")
+        c2.create_oval(cx2 - 36, cy2 - 36, cx2 + 36, cy2 + 36, fill="#FFFFFF", outline="")
+        c2.create_text(cx2, cy2 - 6, text=f"{pres_rate:.0f}%", font=("Segoe UI", 13, "bold"), fill="#0F172A")
+        c2.create_text(cx2, cy2 + 10, text="Present+WO", font=("Segoe UI", 7), fill="#64748B")
+
         att_bars = [
-            ("Present (P/LM/EG)", tot_p, "#10B981"),
-            ("WO / Holiday", tot_wo, "#0EA5E9"),
-            ("Approved Leave", tot_l, "#6366F1"),
-            ("Half Days (HD)", tot_hd, "#F59E0B"),
-            ("Absent (A)", tot_a, "#EF4444"),
-            ("Open Check-In (CIN)", tot_cin, "#EC4899"),
+            ("Present (P/LM/EG)", tot_p, "#10B981", 9, "final_att"),
+            ("WO / Holiday", tot_wo, "#0EA5E9", 9, "final_att"),
+            ("Approved Leave", tot_l, "#6366F1", 4, "leave"),
+            ("Half Days (HD)", tot_hd, "#F59E0B", 9, "final_att"),
+            ("Absent (A)", tot_a, "#EF4444", 7, "deviations"),
+            ("Open Check-In (CIN)", tot_cin, "#EC4899", 7, "deviations"),
         ]
-        max_a = max((v for _, v, _ in att_bars), default=1) or 1
-        y_a = 10
-        for lbl_a, val_a, col_a in att_bars:
-            w_a = max(4, int((val_a / max_a) * 210)) if val_a > 0 else 2
-            c2.create_text(8, y_a + 8, text=lbl_a, anchor="w", font=("Segoe UI", 8, "bold"), fill="#1E293B")
-            c2.create_rectangle(130, y_a + 1, 130 + 210, y_a + 15, fill="#F1F5F9", outline="")
-            c2.create_rectangle(130, y_a + 1, 130 + w_a, y_a + 15, fill=col_a, outline="")
-            c2.create_text(348, y_a + 8, text=f"{val_a:,}", anchor="w", font=("Segoe UI", 8), fill="#475569")
-            y_a += 25
-        c2.create_text(
-            8, 168,
-            text=f"Active Comp-OFFs: {co_pending_days:g}d  |  Pending Deviations: {len(devs)}",
+        max_a = max((v for _, v, _, _, _ in att_bars), default=1) or 1
+        att_tip_id = c2.create_text(
+            10, 198,
+            text=f"Active Comp-OFFs: {co_pending_days:g}d  |  Pending Deviations: {len(devs)} (Click bar to open)",
             anchor="w", font=("Segoe UI", 8, "bold"), fill="#0F172A",
         )
+        for idx_a, (lbl_a, val_a, col_a, t_idx, p_key) in enumerate(att_bars):
+            y_a = 12 + idx_a * 28
+            tag_a = f"att_{idx_a}"
+            w_a = max(4, int((val_a / max_a) * 165)) if val_a > 0 else 2
+            c2.create_text(150, y_a + 8, text=lbl_a, anchor="w", font=("Segoe UI", 8, "bold"), fill="#1E293B", tags=(tag_a,))
+            c2.create_rectangle(272, y_a + 1, 272 + 165, y_a + 15, fill="#F1F5F9", outline="", tags=(tag_a,))
+            c2.create_rectangle(272, y_a + 1, 272 + w_a, y_a + 15, fill=col_a, outline="", tags=(tag_a,))
+            pct_a = (val_a / tot_all_days) * 100.0 if att_rows else 0.0
+            c2.create_text(444, y_a + 8, text=f"{val_a:,} ({pct_a:.1f}%)", anchor="w", font=("Segoe UI", 8), fill="#475569", tags=(tag_a,))
+            c2.tag_bind(tag_a, "<Enter>", lambda _e, la=lbl_a, va=val_a, pa=pct_a, ca=col_a: c2.itemconfigure(att_tip_id, text=f"{la}: {va:,} day-marks ({pa:.1f}% of month)", fill=ca))
+            c2.tag_bind(tag_a, "<Leave>", lambda _e: c2.itemconfigure(att_tip_id, text=f"Active Comp-OFFs: {co_pending_days:g}d  |  Pending Deviations: {len(devs)} (Click bar to open)", fill="#0F172A"))
+            if self._has_perm(p_key):
+                c2.tag_bind(tag_a, "<Button-1>", lambda _e, ti=t_idx: self.nb.select(self.nb.tabs()[ti]))
+
+        # Row 3 Left: 6-Month Attendance Present % & Headcount Trend
+        if hasattr(self, "dash_trend_canvas"):
+            c3 = self.dash_trend_canvas
+            c3.delete("all")
+            trend_pts: list[tuple[str, float, int]] = []
+            for back in range(5, -1, -1):
+                m_t = mo - back
+                y_t = yr
+                while m_t <= 0:
+                    m_t += 12
+                    y_t -= 1
+                rows_t = att_rows if back == 0 else query_final_attendance_summary(y_t, m_t, company="ALL")
+                tp_t = sum(int(r.get("P", 0)) + int(r.get("LM", 0)) + int(r.get("EG", 0)) + int(r.get("WFH", 0)) + int(r.get("WO", 0)) + int(r.get("PH", 0)) for r in rows_t)
+                th_t = sum(int(r.get("HD", 0)) for r in rows_t)
+                ta_t = sum(int(r.get("A", 0)) + int(r.get("L", 0)) for r in rows_t)
+                td_t = tp_t + th_t + ta_t
+                pct_t = ((tp_t + 0.5 * th_t) / td_t) * 100.0 if td_t > 0 else 0.0
+                lbl_t = dt_mod.date(y_t, m_t, 1).strftime("%b %y")
+                trend_pts.append((lbl_t, pct_t, len(rows_t)))
+
+            tr_tip = c3.create_text(12, 174, text="Hover any month bar/point to inspect Present % & Headcount", anchor="w", font=("Segoe UI", 8), fill="#64748B")
+            gx0, gy0, gx1, gy1 = 42, 18, 490, 142
+            for pct_g in (25, 50, 75, 100):
+                yg = gy1 - int((pct_g / 100.0) * (gy1 - gy0))
+                c3.create_line(gx0, yg, gx1, yg, fill="#E2E8F0", dash=(2, 2))
+                c3.create_text(gx0 - 6, yg, text=f"{pct_g}%", anchor="e", font=("Segoe UI", 7), fill="#94A3B8")
+            step_x = (gx1 - gx0) / 6.0
+            line_coords: list[float] = []
+            for idx_t, (lbl_t, pct_t, ec_t) in enumerate(trend_pts):
+                xc = gx0 + (idx_t + 0.5) * step_x
+                bh = int((pct_t / 100.0) * (gy1 - gy0)) if pct_t > 0 else 0
+                yt = gy1 - bh
+                tag_tr = f"tr_{idx_t}"
+                bar_col = "#C7D2FE" if idx_t < 5 else "#818CF8"
+                if bh > 0:
+                    c3.create_rectangle(xc - 16, yt, xc + 16, gy1, fill=bar_col, outline="", tags=(tag_tr,))
+                c3.create_text(xc, gy1 + 12, text=lbl_t, font=("Segoe UI", 8, "bold" if idx_t == 5 else "normal"), fill="#1E293B", tags=(tag_tr,))
+                if pct_t > 0:
+                    c3.create_text(xc, max(10, yt - 9), text=f"{pct_t:.0f}%", font=("Segoe UI", 7, "bold"), fill="#4338CA", tags=(tag_tr,))
+                line_coords.extend([xc, yt])
+                c3.tag_bind(tag_tr, "<Enter>", lambda _e, lt=lbl_t, pt=pct_t, et=ec_t: c3.itemconfigure(tr_tip, text=f"{lt}: {pt:.1f}% Present+WO  |  {et} Employees in Final Attendance", fill="#4338CA"))
+                c3.tag_bind(tag_tr, "<Leave>", lambda _e: c3.itemconfigure(tr_tip, text="Hover any month bar/point to inspect Present % & Headcount", fill="#64748B"))
+            if len(line_coords) >= 4:
+                c3.create_line(*line_coords, fill="#4F46E5", width=2.5, smooth=True)
+            for idx_t in range(0, len(line_coords), 2):
+                px, py = line_coords[idx_t], line_coords[idx_t + 1]
+                c3.create_oval(px - 4, py - 4, px + 4, py + 4, fill="#4F46E5", outline="#FFFFFF", width=1.5)
+
+        # Row 3 Right: Workforce Composition & Salary Loan Recovery
+        if hasattr(self, "dash_mix_canvas"):
+            c4 = self.dash_mix_canvas
+            c4.delete("all")
+            hr_all = {norm_id(str(r.get("emp_id") or "")): r for r in list_hr_master_details(include_left=False)}
+            on_roll_c = cons_c = other_sal_c = 0
+            for nid, rec in mst.items():
+                if (nid in db_left) or is_left_id(nid, self.policy):
+                    continue
+                st_v = str((hr_all.get(nid) or {}).get("salary_type") or "").strip().lower()
+                if "roll" in st_v:
+                    on_roll_c += 1
+                elif "consol" in st_v:
+                    cons_c += 1
+                else:
+                    other_sal_c += 1
+            off_cnt = max(0, act_cnt - efsr_cnt)
+            tot_disb_all = sum(float(x.get("principal") or 0.0) for x in loans_act)
+            tot_paid_all = sum(float(x.get("total_paid") or 0.0) for x in loans_act)
+            rec_pct = (tot_paid_all / tot_disb_all) * 100.0 if tot_disb_all > 0 else 0.0
+
+            def _draw_stacked_pill(yc: int, title_s: str, segs: list[tuple[str, int, str]], click_fn=None) -> None:
+                c4.create_text(10, yc, text=title_s, anchor="w", font=("Segoe UI", 8, "bold"), fill="#1E293B")
+                tot_s = max(1, sum(v for _, v, _ in segs))
+                bx, bw = 10, 465
+                cur_x = bx
+                leg_x = bx
+                for slbl, sval, scol in segs:
+                    sw = int((sval / tot_s) * bw) if sval > 0 else 0
+                    if sw > 0:
+                        rid = c4.create_rectangle(cur_x, yc + 10, cur_x + sw, yc + 26, fill=scol, outline="#FFFFFF", width=1)
+                        if click_fn:
+                            c4.tag_bind(rid, "<Button-1>", lambda _e, fn=click_fn: fn())
+                        cur_x += sw
+                    c4.create_rectangle(leg_x, yc + 32, leg_x + 8, yc + 40, fill=scol, outline="")
+                    c4.create_text(leg_x + 12, yc + 36, text=f"{slbl}: {sval:,}", anchor="w", font=("Segoe UI", 7), fill="#475569")
+                    leg_x += 155
+                if cur_x == bx:
+                    c4.create_rectangle(bx, yc + 10, bx + bw, yc + 26, fill="#F1F5F9", outline="")
+
+            _draw_stacked_pill(
+                14, "Staff Mode Mix (EFSR / Hybrid vs Office ESSL)",
+                [("EFSR / Hybrid", efsr_cnt, "#0EA5E9"), ("Office / ESSL", off_cnt, "#4F46E5")],
+                click_fn=(lambda: self.nb.select(self.nb.tabs()[5])) if self._has_perm("employees") else None,
+            )
+            _draw_stacked_pill(
+                70, "Salary Type Breakdown (Active Staff)",
+                [("On Roll", on_roll_c, "#10B981"), ("Consolidated", cons_c, "#F59E0B"), ("Other / Unset", other_sal_c, "#94A3B8")],
+                click_fn=(lambda: self.nb.select(self.nb.tabs()[5])) if self._has_perm("employees") else None,
+            )
+            c4.create_text(10, 128, text=f"Active Loan Recovery Progress ({rec_pct:.1f}% Recovered)", anchor="w", font=("Segoe UI", 8, "bold"), fill="#1E293B")
+            bx_l, bw_l = 10, 465
+            c4.create_rectangle(bx_l, 138, bx_l + bw_l, 154, fill="#EDE9FE", outline="")
+            w_rec = int((min(100.0, rec_pct) / 100.0) * bw_l) if tot_disb_all > 0 else 0
+            if w_rec > 0:
+                rid_l = c4.create_rectangle(bx_l, 138, bx_l + w_rec, 154, fill="#7C3AED", outline="")
+                if self._has_perm("salary_loan"):
+                    c4.tag_bind(rid_l, "<Button-1>", lambda _e: self.nb.select(self.nb.tabs()[12]))
+            c4.create_text(
+                10, 168,
+                text=f"Disbursed: {tot_disb_all:,.0f}  |  Recovered: {tot_paid_all:,.0f}  |  Outstanding: {loan_bal:,.0f}",
+                anchor="w", font=("Segoe UI", 8), fill="#475569",
+            )
 
         for iid in self.dash_hr_tree.get_children():
             self.dash_hr_tree.delete(iid)

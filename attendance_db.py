@@ -2411,6 +2411,7 @@ def auto_close_matching_deviations(
 
 
 ALL_APP_PERMISSIONS: list[tuple[str, str]] = [
+    ("dashboard", "0. Dashboard"),
     ("generate", "1. Generate"),
     ("update", "2. Update Finalised"),
     ("rules", "3. Rules & Lists"),
