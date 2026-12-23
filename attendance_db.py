@@ -971,6 +971,7 @@ def get_hr_lookup_options(
             ],
             "reporting_manager": [
                 "SELECT DISTINCT reporting_manager FROM hr_master_details WHERE reporting_manager != ''",
+                "SELECT DISTINCT regional_manager FROM region_managers WHERE regional_manager != ''",
             ],
         }.get(cat, [])
         for q in col_queries:
@@ -1021,7 +1022,62 @@ def set_region_manager(region: str, regional_manager: str, updated_by: str = "",
                 """,
                 (rk, mv, updated_by, now_s),
             )
+            conn.execute(
+                "INSERT OR IGNORE INTO hr_lookup_values (category, value, created_by, created_at) VALUES ('reporting_manager', ?, ?, ?)",
+                (mv, updated_by, now_s),
+            )
         conn.commit()
+    finally:
+        conn.close()
+
+
+def sync_regional_manager_to_employees(
+    region: str,
+    manager: str,
+    overwrite_existing: bool = False,
+    updated_by: str = "",
+    db_file: Path | None = None,
+) -> int:
+    """Link Regional Manager to employees' Reporting Manager in hr_master_details for the given Region."""
+    rk = str(region or "").strip().upper()
+    mv = str(manager or "").strip()
+    if not rk or not mv:
+        return 0
+    now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_connection(db_file)
+    try:
+        rows = conn.execute(
+            """
+            SELECT m.emp_id, COALESCE(NULLIF(trim(m.region), ''), trim(COALESCE(h.region, ''))) AS eff_reg,
+                   COALESCE(trim(h.reporting_manager), '') AS cur_mgr
+            FROM master_employees m
+            LEFT JOIN hr_master_details h ON h.emp_id = m.emp_id
+            """
+        ).fetchall()
+        targets = [
+            str(eid)
+            for eid, eff_reg, cur_mgr in rows
+            if str(eff_reg or "").strip().upper() == rk and (overwrite_existing or not cur_mgr)
+        ]
+        if not targets:
+            return 0
+        for eid in targets:
+            conn.execute(
+                """
+                INSERT INTO hr_master_details (emp_id, region, reporting_manager, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(emp_id) DO UPDATE SET
+                    reporting_manager = excluded.reporting_manager,
+                    updated_at = excluded.updated_at
+                """,
+                (eid, rk, mv, now_s),
+            )
+        conn.execute(
+            "INSERT OR IGNORE INTO hr_lookup_values (category, value, created_by, created_at) VALUES ('reporting_manager', ?, ?, ?)",
+            (mv, updated_by, now_s),
+        )
+        conn.commit()
+        return len(targets)
     finally:
         conn.close()
 
@@ -2142,6 +2198,7 @@ def get_hr_lookup_options(
             ],
             "reporting_manager": [
                 "SELECT DISTINCT reporting_manager FROM hr_master_details WHERE reporting_manager != ''",
+                "SELECT DISTINCT regional_manager FROM region_managers WHERE regional_manager != ''",
             ],
         }.get(cat, [])
         for q in col_queries:
@@ -2192,7 +2249,62 @@ def set_region_manager(region: str, regional_manager: str, updated_by: str = "",
                 """,
                 (rk, mv, updated_by, now_s),
             )
+            conn.execute(
+                "INSERT OR IGNORE INTO hr_lookup_values (category, value, created_by, created_at) VALUES ('reporting_manager', ?, ?, ?)",
+                (mv, updated_by, now_s),
+            )
         conn.commit()
+    finally:
+        conn.close()
+
+
+def sync_regional_manager_to_employees(
+    region: str,
+    manager: str,
+    overwrite_existing: bool = False,
+    updated_by: str = "",
+    db_file: Path | None = None,
+) -> int:
+    """Link Regional Manager to employees' Reporting Manager in hr_master_details for the given Region."""
+    rk = str(region or "").strip().upper()
+    mv = str(manager or "").strip()
+    if not rk or not mv:
+        return 0
+    now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_connection(db_file)
+    try:
+        rows = conn.execute(
+            """
+            SELECT m.emp_id, COALESCE(NULLIF(trim(m.region), ''), trim(COALESCE(h.region, ''))) AS eff_reg,
+                   COALESCE(trim(h.reporting_manager), '') AS cur_mgr
+            FROM master_employees m
+            LEFT JOIN hr_master_details h ON h.emp_id = m.emp_id
+            """
+        ).fetchall()
+        targets = [
+            str(eid)
+            for eid, eff_reg, cur_mgr in rows
+            if str(eff_reg or "").strip().upper() == rk and (overwrite_existing or not cur_mgr)
+        ]
+        if not targets:
+            return 0
+        for eid in targets:
+            conn.execute(
+                """
+                INSERT INTO hr_master_details (emp_id, region, reporting_manager, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(emp_id) DO UPDATE SET
+                    reporting_manager = excluded.reporting_manager,
+                    updated_at = excluded.updated_at
+                """,
+                (eid, rk, mv, now_s),
+            )
+        conn.execute(
+            "INSERT OR IGNORE INTO hr_lookup_values (category, value, created_by, created_at) VALUES ('reporting_manager', ?, ?, ?)",
+            (mv, updated_by, now_s),
+        )
+        conn.commit()
+        return len(targets)
     finally:
         conn.close()
 
@@ -2455,6 +2567,7 @@ def get_hr_lookup_options(
             ],
             "reporting_manager": [
                 "SELECT DISTINCT reporting_manager FROM hr_master_details WHERE reporting_manager != ''",
+                "SELECT DISTINCT regional_manager FROM region_managers WHERE regional_manager != ''",
             ],
         }.get(cat, [])
         for q in col_queries:
@@ -2505,7 +2618,62 @@ def set_region_manager(region: str, regional_manager: str, updated_by: str = "",
                 """,
                 (rk, mv, updated_by, now_s),
             )
+            conn.execute(
+                "INSERT OR IGNORE INTO hr_lookup_values (category, value, created_by, created_at) VALUES ('reporting_manager', ?, ?, ?)",
+                (mv, updated_by, now_s),
+            )
         conn.commit()
+    finally:
+        conn.close()
+
+
+def sync_regional_manager_to_employees(
+    region: str,
+    manager: str,
+    overwrite_existing: bool = False,
+    updated_by: str = "",
+    db_file: Path | None = None,
+) -> int:
+    """Link Regional Manager to employees' Reporting Manager in hr_master_details for the given Region."""
+    rk = str(region or "").strip().upper()
+    mv = str(manager or "").strip()
+    if not rk or not mv:
+        return 0
+    now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_connection(db_file)
+    try:
+        rows = conn.execute(
+            """
+            SELECT m.emp_id, COALESCE(NULLIF(trim(m.region), ''), trim(COALESCE(h.region, ''))) AS eff_reg,
+                   COALESCE(trim(h.reporting_manager), '') AS cur_mgr
+            FROM master_employees m
+            LEFT JOIN hr_master_details h ON h.emp_id = m.emp_id
+            """
+        ).fetchall()
+        targets = [
+            str(eid)
+            for eid, eff_reg, cur_mgr in rows
+            if str(eff_reg or "").strip().upper() == rk and (overwrite_existing or not cur_mgr)
+        ]
+        if not targets:
+            return 0
+        for eid in targets:
+            conn.execute(
+                """
+                INSERT INTO hr_master_details (emp_id, region, reporting_manager, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(emp_id) DO UPDATE SET
+                    reporting_manager = excluded.reporting_manager,
+                    updated_at = excluded.updated_at
+                """,
+                (eid, rk, mv, now_s),
+            )
+        conn.execute(
+            "INSERT OR IGNORE INTO hr_lookup_values (category, value, created_by, created_at) VALUES ('reporting_manager', ?, ?, ?)",
+            (mv, updated_by, now_s),
+        )
+        conn.commit()
+        return len(targets)
     finally:
         conn.close()
 
@@ -3115,6 +3283,7 @@ def get_hr_lookup_options(
             ],
             "reporting_manager": [
                 "SELECT DISTINCT reporting_manager FROM hr_master_details WHERE reporting_manager != ''",
+                "SELECT DISTINCT regional_manager FROM region_managers WHERE regional_manager != ''",
             ],
         }.get(cat, [])
         for q in col_queries:
@@ -3165,7 +3334,62 @@ def set_region_manager(region: str, regional_manager: str, updated_by: str = "",
                 """,
                 (rk, mv, updated_by, now_s),
             )
+            conn.execute(
+                "INSERT OR IGNORE INTO hr_lookup_values (category, value, created_by, created_at) VALUES ('reporting_manager', ?, ?, ?)",
+                (mv, updated_by, now_s),
+            )
         conn.commit()
+    finally:
+        conn.close()
+
+
+def sync_regional_manager_to_employees(
+    region: str,
+    manager: str,
+    overwrite_existing: bool = False,
+    updated_by: str = "",
+    db_file: Path | None = None,
+) -> int:
+    """Link Regional Manager to employees' Reporting Manager in hr_master_details for the given Region."""
+    rk = str(region or "").strip().upper()
+    mv = str(manager or "").strip()
+    if not rk or not mv:
+        return 0
+    now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_connection(db_file)
+    try:
+        rows = conn.execute(
+            """
+            SELECT m.emp_id, COALESCE(NULLIF(trim(m.region), ''), trim(COALESCE(h.region, ''))) AS eff_reg,
+                   COALESCE(trim(h.reporting_manager), '') AS cur_mgr
+            FROM master_employees m
+            LEFT JOIN hr_master_details h ON h.emp_id = m.emp_id
+            """
+        ).fetchall()
+        targets = [
+            str(eid)
+            for eid, eff_reg, cur_mgr in rows
+            if str(eff_reg or "").strip().upper() == rk and (overwrite_existing or not cur_mgr)
+        ]
+        if not targets:
+            return 0
+        for eid in targets:
+            conn.execute(
+                """
+                INSERT INTO hr_master_details (emp_id, region, reporting_manager, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(emp_id) DO UPDATE SET
+                    reporting_manager = excluded.reporting_manager,
+                    updated_at = excluded.updated_at
+                """,
+                (eid, rk, mv, now_s),
+            )
+        conn.execute(
+            "INSERT OR IGNORE INTO hr_lookup_values (category, value, created_by, created_at) VALUES ('reporting_manager', ?, ?, ?)",
+            (mv, updated_by, now_s),
+        )
+        conn.commit()
+        return len(targets)
     finally:
         conn.close()
 
@@ -4179,6 +4403,7 @@ def get_hr_lookup_options(
             ],
             "reporting_manager": [
                 "SELECT DISTINCT reporting_manager FROM hr_master_details WHERE reporting_manager != ''",
+                "SELECT DISTINCT regional_manager FROM region_managers WHERE regional_manager != ''",
             ],
         }.get(cat, [])
         for q in col_queries:
@@ -4229,7 +4454,62 @@ def set_region_manager(region: str, regional_manager: str, updated_by: str = "",
                 """,
                 (rk, mv, updated_by, now_s),
             )
+            conn.execute(
+                "INSERT OR IGNORE INTO hr_lookup_values (category, value, created_by, created_at) VALUES ('reporting_manager', ?, ?, ?)",
+                (mv, updated_by, now_s),
+            )
         conn.commit()
+    finally:
+        conn.close()
+
+
+def sync_regional_manager_to_employees(
+    region: str,
+    manager: str,
+    overwrite_existing: bool = False,
+    updated_by: str = "",
+    db_file: Path | None = None,
+) -> int:
+    """Link Regional Manager to employees' Reporting Manager in hr_master_details for the given Region."""
+    rk = str(region or "").strip().upper()
+    mv = str(manager or "").strip()
+    if not rk or not mv:
+        return 0
+    now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_connection(db_file)
+    try:
+        rows = conn.execute(
+            """
+            SELECT m.emp_id, COALESCE(NULLIF(trim(m.region), ''), trim(COALESCE(h.region, ''))) AS eff_reg,
+                   COALESCE(trim(h.reporting_manager), '') AS cur_mgr
+            FROM master_employees m
+            LEFT JOIN hr_master_details h ON h.emp_id = m.emp_id
+            """
+        ).fetchall()
+        targets = [
+            str(eid)
+            for eid, eff_reg, cur_mgr in rows
+            if str(eff_reg or "").strip().upper() == rk and (overwrite_existing or not cur_mgr)
+        ]
+        if not targets:
+            return 0
+        for eid in targets:
+            conn.execute(
+                """
+                INSERT INTO hr_master_details (emp_id, region, reporting_manager, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(emp_id) DO UPDATE SET
+                    reporting_manager = excluded.reporting_manager,
+                    updated_at = excluded.updated_at
+                """,
+                (eid, rk, mv, now_s),
+            )
+        conn.execute(
+            "INSERT OR IGNORE INTO hr_lookup_values (category, value, created_by, created_at) VALUES ('reporting_manager', ?, ?, ?)",
+            (mv, updated_by, now_s),
+        )
+        conn.commit()
+        return len(targets)
     finally:
         conn.close()
 
@@ -4878,6 +5158,7 @@ def get_hr_lookup_options(
             ],
             "reporting_manager": [
                 "SELECT DISTINCT reporting_manager FROM hr_master_details WHERE reporting_manager != ''",
+                "SELECT DISTINCT regional_manager FROM region_managers WHERE regional_manager != ''",
             ],
         }.get(cat, [])
         for q in col_queries:
@@ -4932,7 +5213,62 @@ def set_region_manager(region: str, regional_manager: str, updated_by: str = "",
                 """,
                 (rk, mv, updated_by, now_s),
             )
+            conn.execute(
+                "INSERT OR IGNORE INTO hr_lookup_values (category, value, created_by, created_at) VALUES ('reporting_manager', ?, ?, ?)",
+                (mv, updated_by, now_s),
+            )
         conn.commit()
+    finally:
+        conn.close()
+
+
+def sync_regional_manager_to_employees(
+    region: str,
+    manager: str,
+    overwrite_existing: bool = False,
+    updated_by: str = "",
+    db_file: Path | None = None,
+) -> int:
+    """Link Regional Manager to employees' Reporting Manager in hr_master_details for the given Region."""
+    rk = str(region or "").strip().upper()
+    mv = str(manager or "").strip()
+    if not rk or not mv:
+        return 0
+    now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_connection(db_file)
+    try:
+        rows = conn.execute(
+            """
+            SELECT m.emp_id, COALESCE(NULLIF(trim(m.region), ''), trim(COALESCE(h.region, ''))) AS eff_reg,
+                   COALESCE(trim(h.reporting_manager), '') AS cur_mgr
+            FROM master_employees m
+            LEFT JOIN hr_master_details h ON h.emp_id = m.emp_id
+            """
+        ).fetchall()
+        targets = [
+            str(eid)
+            for eid, eff_reg, cur_mgr in rows
+            if str(eff_reg or "").strip().upper() == rk and (overwrite_existing or not cur_mgr)
+        ]
+        if not targets:
+            return 0
+        for eid in targets:
+            conn.execute(
+                """
+                INSERT INTO hr_master_details (emp_id, region, reporting_manager, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(emp_id) DO UPDATE SET
+                    reporting_manager = excluded.reporting_manager,
+                    updated_at = excluded.updated_at
+                """,
+                (eid, rk, mv, now_s),
+            )
+        conn.execute(
+            "INSERT OR IGNORE INTO hr_lookup_values (category, value, created_by, created_at) VALUES ('reporting_manager', ?, ?, ?)",
+            (mv, updated_by, now_s),
+        )
+        conn.commit()
+        return len(targets)
     finally:
         conn.close()
 
@@ -5263,6 +5599,7 @@ def get_hr_lookup_options(
             ],
             "reporting_manager": [
                 "SELECT DISTINCT reporting_manager FROM hr_master_details WHERE reporting_manager != ''",
+                "SELECT DISTINCT regional_manager FROM region_managers WHERE regional_manager != ''",
             ],
         }.get(cat, [])
         for q in col_queries:
@@ -5317,7 +5654,62 @@ def set_region_manager(region: str, regional_manager: str, updated_by: str = "",
                 """,
                 (rk, mv, updated_by, now_s),
             )
+            conn.execute(
+                "INSERT OR IGNORE INTO hr_lookup_values (category, value, created_by, created_at) VALUES ('reporting_manager', ?, ?, ?)",
+                (mv, updated_by, now_s),
+            )
         conn.commit()
+    finally:
+        conn.close()
+
+
+def sync_regional_manager_to_employees(
+    region: str,
+    manager: str,
+    overwrite_existing: bool = False,
+    updated_by: str = "",
+    db_file: Path | None = None,
+) -> int:
+    """Link Regional Manager to employees' Reporting Manager in hr_master_details for the given Region."""
+    rk = str(region or "").strip().upper()
+    mv = str(manager or "").strip()
+    if not rk or not mv:
+        return 0
+    now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_connection(db_file)
+    try:
+        rows = conn.execute(
+            """
+            SELECT m.emp_id, COALESCE(NULLIF(trim(m.region), ''), trim(COALESCE(h.region, ''))) AS eff_reg,
+                   COALESCE(trim(h.reporting_manager), '') AS cur_mgr
+            FROM master_employees m
+            LEFT JOIN hr_master_details h ON h.emp_id = m.emp_id
+            """
+        ).fetchall()
+        targets = [
+            str(eid)
+            for eid, eff_reg, cur_mgr in rows
+            if str(eff_reg or "").strip().upper() == rk and (overwrite_existing or not cur_mgr)
+        ]
+        if not targets:
+            return 0
+        for eid in targets:
+            conn.execute(
+                """
+                INSERT INTO hr_master_details (emp_id, region, reporting_manager, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(emp_id) DO UPDATE SET
+                    reporting_manager = excluded.reporting_manager,
+                    updated_at = excluded.updated_at
+                """,
+                (eid, rk, mv, now_s),
+            )
+        conn.execute(
+            "INSERT OR IGNORE INTO hr_lookup_values (category, value, created_by, created_at) VALUES ('reporting_manager', ?, ?, ?)",
+            (mv, updated_by, now_s),
+        )
+        conn.commit()
+        return len(targets)
     finally:
         conn.close()
 

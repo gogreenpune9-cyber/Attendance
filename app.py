@@ -126,6 +126,7 @@ from attendance_db import (
     set_mirror_db_setting,
     set_region_manager,
     set_salary_loan_emi_override,
+    sync_regional_manager_to_employees,
     topup_or_reschedule_salary_loan,
     update_salary_loan,
     sync_db_safe,
@@ -4081,6 +4082,16 @@ class AttendanceApp(tk.Tk):
             ("emergency_contact_number", "Emergency No.:"), ("physical_disability", "Physical Disability:"),
             ("form_date", "Form Date (DD-MMM-YYYY):"),
         ])
+        def _auto_fill_add_mgr(*_a) -> None:
+            v_rm = hr_vars.get("reporting_manager")
+            if v_rm and not v_rm.get().strip():
+                rk = v_region.get().strip().upper()
+                if rk:
+                    rm_val = list_region_managers().get(rk, "")
+                    if rm_val:
+                        v_rm.set(rm_val)
+        v_region.trace_add("write", _auto_fill_add_mgr)
+        _auto_fill_add_mgr()
         r2_extra = 11
         ttk.Label(t2, text="Base Location:", style="Card.TLabel").grid(row=r2_extra, column=0, sticky="w", pady=3, padx=(4, 4))
         self._make_lookup_combo(t2, v_base_loc, "base_location", allow_add=True).grid(row=r2_extra, column=1, sticky="ew", pady=3, padx=(0, 8))
@@ -5987,6 +5998,7 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         mgr_flt = self.mail_mgr_flt.get().strip() if hasattr(self, "mail_mgr_flt") else "ALL"
         mst = merged_master(self.policy)
         hr_map = {str(r["emp_id"]): r for r in list_hr_master_details(include_left=True)}
+        reg_mgrs_mail = list_region_managers()
         mgr_names: set[str] = set()
         for row in self.mail_scan_rows:
             nid_r = norm_id(row.get("emp_id", ""))
@@ -5995,7 +6007,8 @@ document.getElementById("btnCopy").addEventListener("click", function(){
             if rec_m and (not raw_nm or "/" in raw_nm):
                 row["name"] = rec_m[0] or rec_m[2] or raw_nm
             scheme = (rec_m[9] if rec_m else "") or ""
-            mgr = str((hr_map.get(nid_r) or {}).get("reporting_manager") or "").strip()
+            reg_m = str((rec_m[6] if rec_m else "") or (hr_map.get(nid_r) or {}).get("region") or "").strip().upper()
+            mgr = str((hr_map.get(nid_r) or {}).get("reporting_manager") or "").strip() or reg_mgrs_mail.get(reg_m, "")
             row["reporting_manager"] = mgr
             if mgr:
                 mgr_names.add(mgr)
@@ -10215,6 +10228,16 @@ document.getElementById("btnCopy").addEventListener("click", function(){
             ("emergency_contact_number", "Emergency No.:", False), ("physical_disability", "Physical Disability:", False),
             ("form_date", "Form Date (DD-MMM-YYYY):", False),
         ])
+        def _auto_fill_edit_mgr(*_a) -> None:
+            v_rm = hr_vars.get("reporting_manager")
+            if v_rm and not v_rm.get().strip():
+                rk = v_rg.get().strip().upper()
+                if rk:
+                    rm_val = list_region_managers().get(rk, "")
+                    if rm_val:
+                        v_rm.set(rm_val)
+        v_rg.trace_add("write", _auto_fill_edit_mgr)
+        _auto_fill_edit_mgr()
         ttk.Label(t2, text="Base Location:", style="Card.TLabel").grid(row=11, column=0, sticky="w", pady=3, padx=(4, 4))
         self._make_lookup_combo(t2, v_bl, "base_location", allow_add=True).grid(row=11, column=1, sticky="ew", pady=3, padx=(0, 8))
         ttk.Label(t2, text="Region:", style="Card.TLabel").grid(row=11, column=2, sticky="w", pady=3, padx=(4, 4))
@@ -12859,6 +12882,8 @@ document.getElementById("btnCopy").addEventListener("click", function(){
 
             reg_agg: dict[str, list[int]] = {}
             loc_agg: dict[tuple[str, str], list[int]] = {}
+            reg_rep_mgrs: dict[str, set[str]] = {}
+            loc_rep_mgrs: dict[tuple[str, str], set[str]] = {}
             emp_rows: list[tuple[str, ...]] = []
             tot_act = tot_ef = tot_off = tot_left = 0
 
@@ -12878,8 +12903,12 @@ document.getElementById("btnCopy").addEventListener("click", function(){
                 loc_v = str((rec[7] if len(rec) > 7 else "") or hr.get("location") or "").strip() or "(Unassigned)"
                 if lf != "ALL" and loc_v != lf:
                     continue
-                rmgr_v = reg_mgrs.get(reg_v, "") if reg_v != "(Unassigned)" else ""
                 rep_mgr_v = str(hr.get("reporting_manager") or "").strip()
+                rmgr_v = (reg_mgrs.get(reg_v, "") if reg_v != "(Unassigned)" else "") or rep_mgr_v
+                eff_mgr_v = rep_mgr_v or rmgr_v
+                if eff_mgr_v:
+                    reg_rep_mgrs.setdefault(reg_v, set()).add(eff_mgr_v)
+                    loc_rep_mgrs.setdefault((reg_v, loc_v), set()).add(eff_mgr_v)
                 raw_eid = str(rec[3] or nid).strip()
                 name_v = str(rec[0] or "").strip()
                 dept_v = str(rec[1] or "").strip()
@@ -12914,7 +12943,7 @@ document.getElementById("btnCopy").addEventListener("click", function(){
 
                 emp_rows.append((
                     raw_eid, name_v, comp_v, dept_v, desig_v, etype_v,
-                    reg_v, loc_v, rmgr_v or "-", rep_mgr_v or "-", st_lbl,
+                    reg_v, loc_v, rmgr_v or "-", rep_mgr_v or rmgr_v or "-", st_lbl,
                 ))
 
             for tr_x in (tr_reg, tr_loc, tr_emp):
@@ -12923,14 +12952,14 @@ document.getElementById("btnCopy").addEventListener("click", function(){
 
             cache["reg"] = []
             for rg_k, (a_c, ef_c, of_c, l_c) in sorted(reg_agg.items(), key=lambda x: (-x[1][0], x[0])):
-                rm_s = reg_mgrs.get(rg_k, "") if rg_k != "(Unassigned)" else ""
+                rm_s = (reg_mgrs.get(rg_k, "") if rg_k != "(Unassigned)" else "") or ", ".join(sorted(reg_rep_mgrs.get(rg_k, set())))[:60]
                 row_t = (rg_k, rm_s or "(Not Assigned)", a_c, ef_c, of_c, l_c, a_c + l_c)
                 cache["reg"].append(row_t)
                 tr_reg.insert("", "end", values=row_t)
 
             cache["loc"] = []
             for (rg_k, lc_k), (a_c, ef_c, of_c, l_c) in sorted(loc_agg.items(), key=lambda x: (x[0][0], -x[1][0], x[0][1])):
-                rm_s = reg_mgrs.get(rg_k, "") if rg_k != "(Unassigned)" else ""
+                rm_s = (reg_mgrs.get(rg_k, "") if rg_k != "(Unassigned)" else "") or ", ".join(sorted(loc_rep_mgrs.get((rg_k, lc_k), set())))[:60]
                 row_t = (rg_k, lc_k, rm_s or "(Not Assigned)", a_c, ef_c, of_c, l_c, a_c + l_c)
                 cache["loc"].append(row_t)
                 tr_loc.insert("", "end", values=row_t)
@@ -12952,20 +12981,29 @@ document.getElementById("btnCopy").addEventListener("click", function(){
                 return
             reg_mgrs = list_region_managers()
             sub = tk.Toplevel(dlg)
-            sub.title(f"Assign Regional Manager — {region_code}")
-            self._setup_modal_dialog(sub, width=420, height=170)
+            sub.title(f"Assign Regional / Reporting Manager — {region_code}")
+            self._setup_modal_dialog(sub, width=440, height=215)
             sfrm = ttk.Frame(sub, style="Card.TFrame", padding=14)
             sfrm.pack(fill="both", expand=True)
             ttk.Label(sfrm, text=f"Region: {region_code}", style="Card.TLabel", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(0, 8))
             v_rm = tk.StringVar(value=reg_mgrs.get(region_code, ""))
-            cb = ttk.Combobox(sfrm, textvariable=v_rm, values=all_mgr_choices, width=38)
-            cb.pack(fill="x", pady=(0, 12))
+            cb = ttk.Combobox(sfrm, textvariable=v_rm, values=all_mgr_choices, width=40)
+            cb.pack(fill="x", pady=(0, 8))
             cb.focus_set()
+            v_sync_emp = tk.BooleanVar(value=True)
+            v_ovw_emp = tk.BooleanVar(value=False)
+            ttk.Checkbutton(sfrm, text="Link to employees' Reporting Manager (fill blank)", variable=v_sync_emp, style="Card.TCheckbutton").pack(anchor="w")
+            ttk.Checkbutton(sfrm, text="Overwrite existing Reporting Manager in this Region", variable=v_ovw_emp, style="Card.TCheckbutton").pack(anchor="w", pady=(0, 10))
 
             def _save_one() -> None:
-                set_region_manager(region_code, v_rm.get().strip(), updated_by=uname)
+                mv = v_rm.get().strip()
+                set_region_manager(region_code, mv, updated_by=uname)
+                if mv and (v_sync_emp.get() or v_ovw_emp.get()):
+                    sync_regional_manager_to_employees(region_code, mv, overwrite_existing=v_ovw_emp.get(), updated_by=uname)
+                    hr_map.update({norm_id(str(r.get("emp_id") or "")): r for r in list_hr_master_details(include_left=True)})
                 sub.destroy()
                 _load()
+                self._refresh_master_tree()
 
             bf_s = ttk.Frame(sfrm, style="Card.TFrame")
             bf_s.pack(fill="x")
@@ -12975,13 +13013,13 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         def _open_assign_all_dialog() -> None:
             reg_mgrs = list_region_managers()
             sub = tk.Toplevel(dlg)
-            sub.title("Assign Regional Managers (All Regions)")
-            self._setup_modal_dialog(sub, width=540, height=480, allow_minmax=True)
+            sub.title("Assign Regional / Reporting Managers (All Regions)")
+            self._setup_modal_dialog(sub, width=560, height=520, allow_minmax=True)
             sfrm = ttk.Frame(sub, style="Card.TFrame", padding=12)
             sfrm.pack(fill="both", expand=True)
             ttk.Label(
                 sfrm,
-                text="Map each Region to its Regional Manager (saved in shared DB for all reports):",
+                text="Map each Region to its Regional / Reporting Manager (saved in shared DB):",
                 style="Card.TLabel", font=("Segoe UI", 9, "bold"),
             ).pack(anchor="w", pady=(0, 8))
 
@@ -13002,15 +13040,29 @@ document.getElementById("btnCopy").addEventListener("click", function(){
                 reg_vars[rg] = vr
                 ttk.Combobox(in_s, textvariable=vr, values=all_mgr_choices, width=36).grid(row=ri, column=1, sticky="ew", pady=4)
 
+            v_sync_all = tk.BooleanVar(value=True)
+            ttk.Checkbutton(
+                sfrm,
+                text="Also fill blank Reporting Manager on employees in each mapped Region",
+                variable=v_sync_all, style="Card.TCheckbutton",
+            ).pack(anchor="w", pady=(6, 0))
+
             bf_a = ttk.Frame(sfrm, style="Card.TFrame")
-            bf_a.pack(fill="x", pady=(10, 0))
+            bf_a.pack(fill="x", pady=(8, 0))
 
             def _save_all() -> None:
+                linked_cnt = 0
                 for rg, vr in reg_vars.items():
-                    set_region_manager(rg, vr.get().strip(), updated_by=uname)
+                    mv = vr.get().strip()
+                    set_region_manager(rg, mv, updated_by=uname)
+                    if mv and v_sync_all.get():
+                        linked_cnt += sync_regional_manager_to_employees(rg, mv, overwrite_existing=False, updated_by=uname)
+                if linked_cnt:
+                    hr_map.update({norm_id(str(r.get("emp_id") or "")): r for r in list_hr_master_details(include_left=True)})
                 sub.destroy()
                 _load()
-                messagebox.showinfo("Saved", "Regional Manager mappings updated.", parent=dlg)
+                self._refresh_master_tree()
+                messagebox.showinfo("Saved", f"Regional / Reporting Manager mappings updated.\nLinked to {linked_cnt} employee(s) with blank Reporting Manager.", parent=dlg)
 
             ttk.Button(bf_a, text="Save All", style="Primary.TButton", command=_save_all).pack(side="right")
             ttk.Button(bf_a, text="Cancel", style="Secondary.TButton", command=sub.destroy).pack(side="right", padx=(0, 6))
@@ -13107,7 +13159,10 @@ document.getElementById("btnCopy").addEventListener("click", function(){
             *{str(r.get("region") or "").strip() for r in hr_rows if str(r.get("region") or "").strip()},
             *{str(rec[6] or "").strip() for rec in mst_map.values() if str(rec[6] or "").strip()},
         })
-        managers = sorted({str(r.get("reporting_manager") or "").strip() for r in hr_rows if str(r.get("reporting_manager") or "").strip()})
+        managers = sorted({
+            *{str(r.get("reporting_manager") or "").strip() for r in hr_rows if str(r.get("reporting_manager") or "").strip()},
+            *{v for v in list_region_managers().values() if v},
+        })
 
         dlg = tk.Toplevel(self)
         dlg.title("Custom Employee Master Report (.xlsx)")
