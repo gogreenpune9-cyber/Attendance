@@ -7326,7 +7326,18 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         hs.grid(row=1, column=0, sticky="ew")
         inner = ttk.Frame(cv, style="Card.TFrame")
         cv.create_window((0, 0), window=inner, anchor="nw")
-        inner.bind("<Configure>", lambda _e: cv.configure(scrollregion=cv.bbox("all")))
+        def _sync_fam(_e=None) -> None:
+            cw = max(1, cv.winfo_width())
+            ch = max(1, cv.winfo_height())
+            rw = max(cw, inner.winfo_reqwidth())
+            rh = max(ch, inner.winfo_reqheight())
+            cv.configure(scrollregion=(0, 0, rw, rh))
+            if inner.winfo_reqheight() <= ch:
+                cv.yview_moveto(0.0)
+            if inner.winfo_reqwidth() <= cw:
+                cv.xview_moveto(0.0)
+        inner.bind("<Configure>", _sync_fam)
+        cv.bind("<Configure>", _sync_fam)
 
         hdrs = ("Sr", "Member Name", "Mobile No", "DOB (DD-MMM-YYYY)", "Relation", "Occupation", "Aadhar No (12)", "PAN No (10)", "Photo", "Aadhar Doc", "PAN Doc", "Marriage Cert.")
         for ci, hdr_t in enumerate(hdrs):
@@ -14075,16 +14086,29 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         sb_x.grid(row=1, column=0, sticky="ew")
 
         grid_frm = tk.Frame(canvas, bg="#E2E8F0")
+        grid_frm.columnconfigure(3, weight=2)
+        grid_frm.columnconfigure(12, weight=1)
         win_id = canvas.create_window((0, 0), window=grid_frm, anchor="nw")
-        grid_frm.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=max(e.width, grid_frm.winfo_reqwidth())))
+
+        def _sync_grid_scroll(_e=None) -> None:
+            cw = max(1, canvas.winfo_width())
+            ch = max(1, canvas.winfo_height())
+            rw = max(cw, grid_frm.winfo_reqwidth())
+            rh = max(ch, grid_frm.winfo_reqheight())
+            canvas.itemconfigure(win_id, width=rw)
+            canvas.configure(scrollregion=(0, 0, rw, rh))
+            if grid_frm.winfo_reqheight() <= ch:
+                canvas.yview_moveto(0.0)
+            if grid_frm.winfo_reqwidth() <= cw:
+                canvas.xview_moveto(0.0)
+
+        grid_frm.bind("<Configure>", _sync_grid_scroll)
+        canvas.bind("<Configure>", _sync_grid_scroll)
 
         def _on_mw(ev) -> None:
             if canvas.winfo_exists():
                 canvas.yview_scroll(int(-1 * (ev.delta / 120)), "units")
-        canvas.bind("<Enter>", lambda _e: canvas.bind_all("<MouseWheel>", _on_mw))
-        canvas.bind("<Leave>", lambda _e: canvas.unbind_all("<MouseWheel>"))
-        dlg.bind("<Destroy>", lambda _e: canvas.unbind_all("<MouseWheel>"), add="+")
+        dlg.bind("<MouseWheel>", _on_mw)
 
         col_specs = [
             ("Push", 7, "center"),
