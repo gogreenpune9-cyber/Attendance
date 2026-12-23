@@ -8950,6 +8950,32 @@ document.getElementById("btnCopy").addEventListener("click", function(){
             label="Month Range:",
         ).pack(fill="x", pady=(2, 0))
 
+        # Creative Quick-Filter Pills & Live Attendance Mix Bar
+        self.final_quick_var = tk.StringVar(value="ALL")
+        qbar = ttk.Frame(wrap, style="Card.TFrame")
+        qbar.pack(fill="x", pady=(0, 6))
+        self._final_pill_btns: dict[str, tk.Button] = {}
+        pill_defs = [
+            ("ALL", "All Staff"),
+            ("ABSENT", "Has Absent (A)"),
+            ("CIN", "Open Check-In"),
+            ("LMEG", "Late / Early"),
+            ("LEAVE", "Leave / WFH"),
+            ("NJLEFT", "NJ / LEFT"),
+        ]
+        for pk, plbl in pill_defs:
+            pb = tk.Button(
+                qbar, text=plbl, bd=0, relief="flat", cursor="hand2",
+                font=("Segoe UI", 8, "bold"), padx=9, pady=4,
+                bg="#E2E8F0", fg="#334155",
+                command=lambda k=pk: (self.final_quick_var.set(k), self._refresh_final_attendance(use_cache=True)),
+            )
+            pb.pack(side="left", padx=(0, 5))
+            self._final_pill_btns[pk] = pb
+
+        self.final_stats_canvas = tk.Canvas(qbar, height=28, bg="#FFFFFF", highlightthickness=0)
+        self.final_stats_canvas.pack(side="right", fill="x", expand=True, padx=(10, 0))
+
         # Action Bar (pinned bottom so buttons never disappear on smaller screens)
         act = ttk.Frame(wrap, style="Card.TFrame")
         act.pack(side="bottom", fill="x", pady=(8, 0))
@@ -9080,15 +9106,50 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         for item in self.final_tree.get_children():
             self.final_tree.delete(item)
 
+        self.final_tree.tag_configure("fa_left", background="#FFF1F2", foreground="#9F1239")
+        self.final_tree.tag_configure("fa_warn", background="#FFFBEB", foreground="#92400E")
+        self.final_tree.tag_configure("fa_clean", background="#F0FDF4", foreground="#166534")
+
         rows = self._final_cache_rows
         q_terms = q.split()
+        q_mode = self.final_quick_var.get() if hasattr(self, "final_quick_var") else "ALL"
+        for pk, pb in getattr(self, "_final_pill_btns", {}).items():
+            if pk == q_mode:
+                pb.configure(bg="#4F46E5", fg="#FFFFFF")
+            else:
+                pb.configure(bg="#E2E8F0", fg="#334155")
+
         shown = 0
+        sum_pay = 0.0
+        tot_p = tot_wo = tot_l = tot_hd = tot_a = 0
         for r in rows:
             hay = f"{r.get('emp_id', '')} {r.get('name', '')} {r.get('department', '')} {r.get('company', '')}".lower()
             if q_terms and not all(t in hay for t in q_terms):
                 continue
             d_map = r.get("days") or {}
+            vals_d = [str(d_map.get(d, "") or "").upper() for d in range(1, days_in_mo + 1)]
+            has_cin = any(v == "CIN" for v in vals_d)
+            has_njl = any(v in ("NJ", "LEFT") for v in vals_d)
+            if q_mode == "ABSENT" and int(r.get("A", 0)) <= 0:
+                continue
+            if q_mode == "CIN" and not has_cin:
+                continue
+            if q_mode == "LMEG" and (int(r.get("LM", 0)) + int(r.get("EG", 0))) <= 0:
+                continue
+            if q_mode == "LEAVE" and (int(r.get("L", 0)) + int(r.get("WFH", 0))) <= 0:
+                continue
+            if q_mode == "NJLEFT" and not has_njl:
+                continue
+
             day_vals = tuple(d_map.get(d, "") if d <= days_in_mo else "" for d in range(1, 32))
+            row_tag = ()
+            if has_njl and all(v in ("LEFT", "") for v in vals_d if v):
+                row_tag = ("fa_left",)
+            elif has_cin or int(r.get("A", 0)) >= 5:
+                row_tag = ("fa_warn",)
+            elif int(r.get("A", 0)) == 0 and not has_cin:
+                row_tag = ("fa_clean",)
+
             self.final_tree.insert("", "end", values=(
                 r.get("emp_id", ""),
                 r.get("name", ""),
@@ -9109,12 +9170,44 @@ document.getElementById("btnCopy").addEventListener("click", function(){
                 r.get("OT", 0),
                 r.get("payable_days", 0.0),
                 r.get("spp_entry", ""),
-            ))
+            ), tags=row_tag)
             shown += 1
+            sum_pay += float(r.get("payable_days") or 0.0)
+            tot_p += int(r.get("P", 0)) + int(r.get("LM", 0)) + int(r.get("EG", 0)) + int(r.get("WFH", 0))
+            tot_wo += int(r.get("WO", 0)) + int(r.get("PH", 0))
+            tot_l += int(r.get("L", 0))
+            tot_hd += int(r.get("HD", 0))
+            tot_a += int(r.get("A", 0))
+
+        if hasattr(self, "final_stats_canvas"):
+            sc = self.final_stats_canvas
+            sc.delete("all")
+            avg_p = (sum_pay / shown) if shown else 0.0
+            sc.create_text(
+                4, 14,
+                text=f"Shown: {shown}  |  Avg Payable: {avg_p:.1f}d",
+                anchor="w", font=("Segoe UI", 8, "bold"), fill="#0F172A",
+            )
+            tot_m = max(1, tot_p + tot_wo + tot_l + tot_hd + tot_a)
+            bx0, bw = 205, max(120, int(sc.winfo_width() or 420) - 215)
+            cx = bx0
+            for val_s, col_s in ((tot_p, "#10B981"), (tot_wo, "#0EA5E9"), (tot_l, "#6366F1"), (tot_hd, "#F59E0B"), (tot_a, "#EF4444")):
+                sw = int((val_s / tot_m) * bw) if val_s > 0 else 0
+                if sw > 0:
+                    sc.create_rectangle(cx, 7, cx + sw, 21, fill=col_s, outline="")
+                    cx += sw
+            if cx == bx0:
+                sc.create_rectangle(bx0, 7, bx0 + bw, 21, fill="#E2E8F0", outline="")
+
         if not use_cache:
             self._autofit_tree_columns(self.final_tree)
             self._log(f"Final Attendance refreshed for {month:02d}/{year} ({comp}): {shown} employees.")
-        self._apply_tree_grid_stripes(self.final_tree)
+        for idx_r, iid in enumerate(self.final_tree.get_children("")):
+            if not self.final_tree.item(iid, "tags"):
+                g_tag = "_grid_even" if (idx_r % 2 == 1) else "_grid_odd"
+                self.final_tree.tag_configure("_grid_even", background=getattr(self, "_grid_even_bg", "#F1F5F9"))
+                self.final_tree.tag_configure("_grid_odd", background=getattr(self, "_grid_odd_bg", "#FFFFFF"))
+                self.final_tree.item(iid, tags=(g_tag,))
         for d in range(1, 32):
             w_d = 38 if d <= days_in_mo else 0
             self.final_tree.column(f"d{d}", width=w_d, minwidth=w_d)
@@ -9134,27 +9227,70 @@ document.getElementById("btnCopy").addEventListener("click", function(){
             return
         d_map = rec.get("days") or {}
         dlg = tk.Toplevel(self)
-        dlg.title(f"Full Attendance — {eid} ({rec.get('name', '')}) — {month:02d}/{year}")
-        self._setup_modal_dialog(dlg, width=540, height=560, allow_minmax=True)
-        frm = ttk.Frame(dlg, style="Card.TFrame", padding=12)
+        dlg.title(f"Attendance Calendar — {eid} ({rec.get('name', '')}) — {dt_mod.date(year, month, 1).strftime('%B %Y')}")
+        self._setup_modal_dialog(dlg, width=720, height=580, allow_minmax=True)
+        frm = ttk.Frame(dlg, style="Card.TFrame", padding=14)
         frm.pack(fill="both", expand=True)
-        ttk.Label(
-            frm,
-            text=f"{eid} - {rec.get('name', '')}  |  {rec.get('company', '')} / {rec.get('department', '')}  |  Payable: {rec.get('payable_days', 0.0)}",
-            style="Card.TLabel",
-            font=("Segoe UI", 9, "bold"),
-        ).pack(anchor="w", pady=(0, 6))
-        tr = ttk.Treeview(frm, columns=("date", "day", "status"), show="headings", style="Modern.Treeview")
-        for c, h, w in (("date", "Date", 120), ("day", "Weekday", 110), ("status", "Status", 120)):
-            tr.heading(c, text=h)
-            tr.column(c, width=w, anchor="center")
-        sb = ttk.Scrollbar(frm, orient="vertical", command=tr.yview)
-        tr.configure(yscrollcommand=sb.set)
-        tr.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
+
+        hdr_card = tk.Frame(frm, bg="#F8FAFC", highlightthickness=1, highlightbackground="#CBD5E1", padx=12, pady=10)
+        hdr_card.pack(fill="x", pady=(0, 10))
+        tk.Label(
+            hdr_card,
+            text=f"{rec.get('name', '')}  (ID: {eid})",
+            bg="#F8FAFC", fg="#0F172A", font=("Segoe UI", 12, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            hdr_card,
+            text=f"{rec.get('company', '')}  •  {rec.get('department', '')}  •  {rec.get('type', '')}  •  Payable Days: {rec.get('payable_days', 0.0)}  •  SPP: {rec.get('spp_entry', '-') or '-'}",
+            bg="#F8FAFC", fg="#475569", font=("Segoe UI", 9),
+        ).pack(anchor="w", pady=(2, 6))
+
+        badges_f = tk.Frame(hdr_card, bg="#F8FAFC")
+        badges_f.pack(fill="x")
+        for b_lbl, b_key, b_bg, b_fg in (
+            ("P", "P", "#DCFCE7", "#166534"), ("LM", "LM", "#CCFBF1", "#115E59"),
+            ("EG", "EG", "#CCFBF1", "#115E59"), ("WO", "WO", "#E0F2FE", "#075985"),
+            ("PH", "PH", "#E0F2FE", "#075985"), ("L", "L", "#E0E7FF", "#3730A3"),
+            ("WFH", "WFH", "#EDE9FE", "#5B21B6"), ("HD", "HD", "#FEF3C7", "#92400E"),
+            ("A", "A", "#FEE2E2", "#991B1B"), ("CO", "CO", "#FCE7F3", "#9D174D"),
+            ("OT", "OT", "#F1F5F9", "#334155"),
+        ):
+            val_b = rec.get(b_key, 0)
+            tk.Label(
+                badges_f, text=f"{b_lbl}: {val_b}", bg=b_bg, fg=b_fg,
+                font=("Segoe UI", 8, "bold"), padx=7, pady=2,
+            ).pack(side="left", padx=(0, 5))
+
+        cal_f = tk.Frame(frm, bg="#FFFFFF")
+        cal_f.pack(fill="both", expand=True)
+        for col_i, w_name in enumerate(("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")):
+            cal_f.columnconfigure(col_i, weight=1)
+            tk.Label(
+                cal_f, text=w_name, bg="#1E3A8A", fg="#FFFFFF",
+                font=("Segoe UI", 9, "bold"), pady=5,
+            ).grid(row=0, column=col_i, sticky="nsew", padx=2, pady=2)
+
+        st_colors = {
+            "P": ("#DCFCE7", "#166534"), "LM": ("#CCFBF1", "#115E59"), "EG": ("#CCFBF1", "#115E59"),
+            "WO": ("#E0F2FE", "#075985"), "PH": ("#E0F2FE", "#075985"),
+            "L": ("#E0E7FF", "#3730A3"), "WFH": ("#EDE9FE", "#5B21B6"), "CO": ("#FCE7F3", "#9D174D"),
+            "HD": ("#FEF3C7", "#92400E"), "A": ("#FEE2E2", "#991B1B"), "CIN": ("#FCE7F3", "#BE185D"),
+            "NJ": ("#F1F5F9", "#475569"), "LEFT": ("#FFE4E6", "#9F1239"),
+        }
+        first_wd = dt_mod.date(year, month, 1).weekday()
         for d in range(1, days_in_mo + 1):
-            dt_d = dt_mod.date(year, month, d)
-            tr.insert("", "end", values=(dt_d.strftime("%d-%b-%Y"), dt_d.strftime("%A"), d_map.get(d, "-")))
+            slot = first_wd + (d - 1)
+            r_g = 1 + (slot // 7)
+            c_g = slot % 7
+            cal_f.rowconfigure(r_g, weight=1)
+            st_v = str(d_map.get(d, "-") or "-").strip()
+            bg_t, fg_t = st_colors.get(st_v.upper(), ("#F8FAFC", "#475569"))
+            tile = tk.Frame(cal_f, bg=bg_t, highlightthickness=1, highlightbackground="#CBD5E1", padx=4, pady=4)
+            tile.grid(row=r_g, column=c_g, sticky="nsew", padx=2, pady=2)
+            tk.Label(tile, text=str(d), bg=bg_t, fg="#64748B", font=("Segoe UI", 8, "bold")).pack(anchor="nw")
+            tk.Label(tile, text=st_v, bg=bg_t, fg=fg_t, font=("Segoe UI", 10, "bold")).pack(expand=True)
+
+        ttk.Button(frm, text="Close", style="Secondary.TButton", command=dlg.destroy).pack(anchor="e", pady=(8, 0))
 
     def _upload_final_attendance(self) -> None:
         year, month = self._get_final_period()
