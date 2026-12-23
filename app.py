@@ -12747,14 +12747,14 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         db_left = get_db_left_ids()
 
         all_regions = sorted({
-            *{str((hr_map.get(nid) or {}).get("region") or rec[6] or "").strip().upper()
+            *{str(rec[6] or (hr_map.get(nid) or {}).get("region") or "").strip().upper()
               for nid, rec in mst_map.items()
-              if str((hr_map.get(nid) or {}).get("region") or rec[6] or "").strip()},
+              if str(rec[6] or (hr_map.get(nid) or {}).get("region") or "").strip()},
         })
         all_locs = sorted({
-            *{str((hr_map.get(nid) or {}).get("location") or (rec[7] if len(rec) > 7 else "") or "").strip()
+            *{str((rec[7] if len(rec) > 7 else "") or (hr_map.get(nid) or {}).get("location") or "").strip()
               for nid, rec in mst_map.items()
-              if str((hr_map.get(nid) or {}).get("location") or (rec[7] if len(rec) > 7 else "") or "").strip()},
+              if str((rec[7] if len(rec) > 7 else "") or (hr_map.get(nid) or {}).get("location") or "").strip()},
         }, key=lambda s: s.lower())
         all_mgr_choices = sorted({
             *{str((hr_map.get(nid) or {}).get("reporting_manager") or "").strip()
@@ -12872,10 +12872,10 @@ document.getElementById("btnCopy").addEventListener("click", function(){
                 comp_v = str(rec[5] or "").strip()
                 if cf != "ALL" and comp_v.upper() != cf.upper():
                     continue
-                reg_v = str(hr.get("region") or rec[6] or "").strip().upper() or "(Unassigned)"
+                reg_v = str(rec[6] or hr.get("region") or "").strip().upper() or "(Unassigned)"
                 if rf != "ALL" and reg_v != rf.upper() and not (rf == "(Unassigned)" and reg_v == "(Unassigned)"):
                     continue
-                loc_v = str(hr.get("location") or (rec[7] if len(rec) > 7 else "") or "").strip() or "(Unassigned)"
+                loc_v = str((rec[7] if len(rec) > 7 else "") or hr.get("location") or "").strip() or "(Unassigned)"
                 if lf != "ALL" and loc_v != lf:
                     continue
                 rmgr_v = reg_mgrs.get(reg_v, "") if reg_v != "(Unassigned)" else ""
