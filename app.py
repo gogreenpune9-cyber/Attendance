@@ -13788,7 +13788,7 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         """Bulk upload multiple employee documents (by selecting files or a folder) with auto-matching by Emp ID / Name and Doc Type."""
         dlg = tk.Toplevel(parent or self)
         dlg.title("Bulk Upload Employee Documents")
-        self._setup_modal_dialog(dlg, width=960, height=560, allow_minmax=True)
+        self._setup_modal_dialog(dlg, width=1080, height=580, allow_minmax=True)
         frm = ttk.Frame(dlg, style="Card.TFrame", padding=12)
         frm.pack(fill="both", expand=True)
 
@@ -13810,19 +13810,77 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         r1 = ttk.Frame(frm, style="Card.TFrame")
         r1.pack(fill="x", pady=(0, 6))
         ttk.Label(r1, text="Default Doc Type:", style="Card.TLabel").pack(side="left")
-        ttk.Combobox(r1, textvariable=v_def_type, values=HR_DOCUMENT_TYPES, state="readonly", width=24).pack(side="left", padx=(4, 10))
+        ttk.Combobox(r1, textvariable=v_def_type, values=HR_DOCUMENT_TYPES, state="readonly", width=22).pack(side="left", padx=(4, 10))
         ttk.Label(r1, text="Doc Date:", style="Card.TLabel").pack(side="left")
         self._make_date_entry(r1, v_def_date, width=13).pack(side="left", padx=(4, 10))
-        ttk.Label(r1, text="Force Employee (Optional):", style="Card.TLabel").pack(side="left")
+        ttk.Label(r1, text="Assign Employee (Partial Name / ID):", style="Card.TLabel").pack(side="left")
         cb_force_emp = ttk.Combobox(r1, textvariable=v_def_emp, values=[""] + emp_choices, width=26)
-        cb_force_emp.pack(side="left", padx=(4, 0))
+        cb_force_emp.pack(side="left", padx=(4, 6))
+
+        def _filter_force_emp(event=None) -> None:
+            if event is not None and event.keysym in ("Up", "Down", "Return", "Escape", "Tab", "Left", "Right"):
+                return
+            q_words = v_def_emp.get().strip().lower().split()
+            if not q_words:
+                cb_force_emp["values"] = [""] + emp_choices
+            else:
+                cb_force_emp["values"] = [c for c in emp_choices if all(w in c.lower() for w in q_words)]
+
+        cb_force_emp.bind("<KeyRelease>", _filter_force_emp)
+        cb_force_emp.bind("<FocusIn>", lambda _e: _filter_force_emp())
+
+        def _resolve_emp_choice(raw_txt: str) -> tuple[str, str]:
+            ent_e = str(raw_txt or "").strip()
+            if not ent_e:
+                return "", ""
+            if " - " in ent_e:
+                raw_e = ent_e.split(" - ", 1)[0].strip()
+                nid_e = norm_id(raw_e) or raw_e
+                return nid_e, emp_map_disp.get(nid_e, ent_e)
+            q_w = ent_e.lower().split()
+            matches = [c for c in emp_choices if all(w in c.lower() for w in q_w)]
+            if len(matches) == 1:
+                raw_e = matches[0].split(" - ", 1)[0].strip()
+                nid_e = norm_id(raw_e) or raw_e
+                return nid_e, emp_map_disp.get(nid_e, matches[0])
+            nid_e = norm_id(ent_e) or ent_e
+            if nid_e in emp_map_disp:
+                return nid_e, emp_map_disp[nid_e]
+            if len(matches) > 1:
+                messagebox.showwarning("Select Employee", f"Found {len(matches)} matching employees. Please pick one from the dropdown list.", parent=dlg)
+                return "", ""
+            return nid_e, ent_e
+
+        def _assign_bulk_emp(only_checked: bool = False) -> None:
+            nid_e, disp_e = _resolve_emp_choice(v_def_emp.get())
+            if not nid_e:
+                if not v_def_emp.get().strip():
+                    messagebox.showwarning("Select Employee", "Type a partial Name or Emp ID and pick an employee first.", parent=dlg)
+                return
+            v_def_emp.set(disp_e)
+            cnt_u = 0
+            for it in items:
+                if only_checked and not it["checked"]:
+                    continue
+                it["emp_id"] = nid_e
+                it["emp_disp"] = disp_e
+                it["checked"] = True
+                cnt_u += 1
+            _refresh_list()
+            if cnt_u:
+                sum_lbl.configure(text=f"Assigned {cnt_u} document(s) to {disp_e}.")
+
+        ttk.Button(r1, text="Assign to All", style="Secondary.TButton", command=lambda: _assign_bulk_emp(False)).pack(side="left", padx=(0, 4))
+        ttk.Button(r1, text="Assign Checked", style="Secondary.TButton", command=lambda: _assign_bulk_emp(True)).pack(side="left")
 
         r2 = ttk.Frame(frm, style="Card.TFrame")
         r2.pack(fill="x", pady=(0, 8))
         ttk.Label(r2, text="Remarks:", style="Card.TLabel").pack(side="left")
-        ttk.Entry(r2, textvariable=v_rem, width=32).pack(side="left", padx=(6, 12))
+        ttk.Entry(r2, textvariable=v_rem, width=28).pack(side="left", padx=(6, 12))
         ttk.Button(r2, text="Select Multiple Files...", style="Primary.TButton", command=lambda: _pick_files()).pack(side="left", padx=(0, 6))
         ttk.Button(r2, text="Select Folder...", style="Secondary.TButton", command=lambda: _pick_folder()).pack(side="left", padx=(0, 6))
+        ttk.Button(r2, text="Check All", style="Secondary.TButton", command=lambda: ([it.__setitem__("checked", True) for it in items], _refresh_list())).pack(side="left", padx=(0, 4))
+        ttk.Button(r2, text="Uncheck All", style="Secondary.TButton", command=lambda: ([it.__setitem__("checked", False) for it in items], _refresh_list())).pack(side="left", padx=(0, 6))
         ttk.Button(r2, text="Clear List", style="Secondary.TButton", command=lambda: _clear_rows()).pack(side="left")
 
         sum_lbl = ttk.Label(
@@ -13985,19 +14043,26 @@ document.getElementById("btnCopy").addEventListener("click", function(){
             sf.columnconfigure(1, weight=1)
             ve = tk.StringVar(value=str(it["emp_disp"] or ""))
             vt = tk.StringVar(value=str(it["doc_type"]))
-            ttk.Label(sf, text="Employee:", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=6)
+            ttk.Label(sf, text="Employee (Partial Name / ID):", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=6)
             cbe = ttk.Combobox(sf, textvariable=ve, values=emp_choices)
             cbe.grid(row=0, column=1, sticky="ew", padx=6, pady=6)
+
+            def _filter_row_emp(event=None) -> None:
+                if event is not None and event.keysym in ("Up", "Down", "Return", "Escape", "Tab", "Left", "Right"):
+                    return
+                q_w = ve.get().strip().lower().split()
+                cbe["values"] = emp_choices if not q_w else [c for c in emp_choices if all(w in c.lower() for w in q_w)]
+            cbe.bind("<KeyRelease>", _filter_row_emp)
+            cbe.bind("<FocusIn>", lambda _e: _filter_row_emp())
+
             ttk.Label(sf, text="Document Type:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=6)
             ttk.Combobox(sf, textvariable=vt, values=HR_DOCUMENT_TYPES, state="readonly").grid(row=1, column=1, sticky="ew", padx=6, pady=6)
 
             def _apply_ed() -> None:
-                ent_e = ve.get().strip()
-                raw_e = ent_e.split(" - ", 1)[0].strip()
-                nid_e = norm_id(raw_e) or raw_e
+                nid_e, disp_e = _resolve_emp_choice(ve.get())
                 if nid_e:
                     it["emp_id"] = nid_e
-                    it["emp_disp"] = emp_map_disp.get(nid_e, ent_e)
+                    it["emp_disp"] = disp_e
                     it["checked"] = True
                 it["doc_type"] = vt.get()
                 sub.destroy()
