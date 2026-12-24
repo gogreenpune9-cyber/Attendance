@@ -811,10 +811,11 @@ def compute_month(
     ph_set: set[str],
     master_map: dict[str, tuple[str, str, str, str, str, str]] | None = None,
     dept_rules_map: dict[str, dict[str, int]] | None = None,
+    initial_late_used: int = 0,
 ) -> tuple[dict[int, str], dict[int, str], int]:
     st_a: dict[int, str] = {}
     note_a: dict[int, str] = {}
-    late_used = 0
+    late_used = int(initial_late_used or 0)
     days_in_mo = calendar.monthrange(yr, mo)[1]
     if master_map is None:
         master_map = merged_master(policy)
@@ -1873,9 +1874,16 @@ def update_finalised_attendance(
                         ext_st[d] = _cell_text(ws_fin, f_row, f_day[d]).strip().upper()
 
                 if eff_hi >= lo:
+                    prior_grace = 0
+                    for d_prev in range(1, lo):
+                        if d_prev not in s_day_col and d_prev in f_day:
+                            c_prev = ws_fin.cell(row=f_row, column=f_day[d_prev])
+                            if c_prev.comment and "grace late" in (c_prev.comment.text or "").lower():
+                                prior_grace += 1
                     st_a, note_a, _ = compute_month(
                         code, yr, mo, eval_max, s_day_col, in_a, out_a, lo, eff_hi, ext_st, policy, ph_set,
                         master_map=master_map, dept_rules_map=dept_rules_map,
+                        initial_late_used=prior_grace,
                     )
                 else:
                     st_a, note_a = {}, {}
@@ -1973,7 +1981,10 @@ def update_finalised_attendance(
                     )
                     if not has_ef_day:
                         if d in f_day:
+                            c_ex = ws_fin.cell(row=f_row, column=f_day[d])
                             ef_st_map[d] = _cell_text(ws_fin, f_row, f_day[d]).strip().upper()
+                            if d < lo and c_ex.comment and "grace late" in (c_ex.comment.text or "").lower():
+                                late_used += 1
                         continue
                     st, note, c_fill, late_used, is_out, ex_d = _evaluate_efsr_day_with_policy(
                         emp_code, dt_cur, efsr_emp, late_used, policy, ph_set, master_map, dept_rules_map,
