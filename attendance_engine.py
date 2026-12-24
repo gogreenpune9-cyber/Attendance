@@ -4152,6 +4152,7 @@ def import_register_to_db(
         db_rows: list[tuple] = []
         emp_count = 0
         mo, yr = 0, 0
+        min_d, max_d_seen, cmt_seen = 99, 0, 0
         for ws, hdr_r, col_sum in sheets:
             s_mo, s_yr = _sheet_month_year(ws)
             if mo == 0:
@@ -4203,7 +4204,13 @@ def import_register_to_db(
                     st = _cell_text(ws, r, c).strip().upper()
                     if not st:
                         continue
-                    cmt = cel.comment.text.strip().splitlines()[0] if cel.comment and cel.comment.text else ""
+                    cmt = cel.comment.text.strip() if cel.comment and cel.comment.text else ""
+                    if cmt:
+                        cmt_seen += 1
+                    if d < min_d:
+                        min_d = d
+                    if d > max_d_seen:
+                        max_d_seen = d
                     att_date = f"{s_yr:04d}-{s_mo:02d}-{d:02d}"
                     db_rows.append((nid, raw_id, name, dept, comp, region, scheme, s_yr, s_mo, d, att_date, st, cmt))
     finally:
@@ -4212,7 +4219,15 @@ def import_register_to_db(
     saved = upsert_attendance_rows(db_rows, db_file=db_file)
     if log_cb:
         log_cb(f"Synced {saved} record(s) ({emp_count} employee(s)) for {mo:02d}/{yr} into attendance DB.")
-    return {"year": yr, "month": mo, "employees": emp_count, "records": saved}
+    return {
+        "year": yr,
+        "month": mo,
+        "employees": emp_count,
+        "records": saved,
+        "day_from": min_d if max_d_seen else 0,
+        "day_to": max_d_seen,
+        "comments": cmt_seen,
+    }
 
 
 def query_db_for_emails(
@@ -5600,6 +5615,9 @@ def upload_final_attendance_to_db(
         "month": mo,
         "records": imp_res.get("records", 0),
         "employees": imp_res.get("employees", 0),
+        "day_from": imp_res.get("day_from", 0),
+        "day_to": imp_res.get("day_to", 0),
+        "comments": imp_res.get("comments", 0),
         "spp_entries": spp_cnt,
         "file_name": snap["file_name"],
         "uploaded_at": snap["uploaded_at"],
@@ -5621,8 +5639,19 @@ def export_final_attendance_from_db(
     if prefer_snapshot and comp_f == "ALL":
         meta = get_final_attendance_snapshot_meta(year, month, db_file=db_file)
         if meta is not None:
-            extract_final_attendance_snapshot(year, month, out_p, db_file=db_file)
-            return {"source": "uploaded_snapshot", "out_path": str(out_p), "employees": 0}
+            snap_ts = str(meta.get("uploaded_at") or "")
+            conn_chk = get_connection(db_file)
+            try:
+                max_row = conn_chk.execute(
+                    "SELECT MAX(updated_at) FROM attendance_records WHERE year = ? AND month = ?",
+                    (int(year), int(month)),
+                ).fetchone()
+                max_db_ts = str((max_row[0] if max_row else "") or "")
+            finally:
+                conn_chk.close()
+            if not max_db_ts or max_db_ts <= snap_ts:
+                extract_final_attendance_snapshot(year, month, out_p, db_file=db_file)
+                return {"source": "uploaded_snapshot", "out_path": str(out_p), "employees": 0}
 
     conn = get_connection(db_file)
     try:

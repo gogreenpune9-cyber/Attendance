@@ -9126,6 +9126,12 @@ document.getElementById("btnCopy").addEventListener("click", function(){
                 self.final_snap_status_var.set("Source: Live DB Attendance Records (No uploaded final sheet yet)")
             self._final_cache_rows = query_final_attendance_summary(year, month, company=comp)
             self._final_cache_key = cache_key
+            days_in_mo_cov = calendar.monthrange(year, month)[1]
+            max_cov = max((max((d for d, v in (r.get("days") or {}).items() if str(v or "").strip()), default=0) for r in self._final_cache_rows), default=0)
+            if max_cov > 0:
+                cur_s = self.final_snap_status_var.get()
+                if " | Coverage:" not in cur_s:
+                    self.final_snap_status_var.set(f"{cur_s}  |  Coverage: Days 1\u2013{max_cov}/{days_in_mo_cov}")
 
         days_in_mo = calendar.monthrange(year, month)[1]
         for item in self.final_tree.get_children():
@@ -9449,10 +9455,12 @@ document.getElementById("btnCopy").addEventListener("click", function(){
             messagebox.showinfo(
                 "Final Attendance Uploaded",
                 f"Uploaded '{Path(path).name}' to DB for {month:02d}/{year}.\n\n"
+                f"Days covered: Day {res.get('day_from', 0)} to Day {res.get('day_to', 0)}\n"
                 f"Employees imported: {res.get('employees', 0)}\n"
                 f"Daily records saved: {res.get('records', 0)}\n"
+                f"Comments preserved: {res.get('comments', 0)}\n"
                 f"Final SPP Entries saved: {res.get('spp_entries', 0)}\n\n"
-                "DB now uses this attendance as the final attendance for the month.",
+                "DB now uses this attendance (with comments) as the final attendance.",
             )
         except Exception as exc:
             messagebox.showerror("Upload Failed", str(exc))
