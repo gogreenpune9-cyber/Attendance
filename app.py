@@ -134,6 +134,7 @@ from attendance_db import (
     undo_last_salary_loan_payment,
     unlock_month,
     update_app_user,
+    update_attendance_comment,
     update_deviation_note,
     update_hr_review_status,
     upsert_hr_master_details,
@@ -8980,6 +8981,7 @@ document.getElementById("btnCopy").addEventListener("click", function(){
             ("CIN", "Open Check-In"),
             ("LMEG", "Late / Early"),
             ("LEAVE", "Leave / WFH"),
+            ("COMMENTS", "Has Comments"),
             ("NJLEFT", "NJ / LEFT"),
         ]
         for pk, plbl in pill_defs:
@@ -9006,6 +9008,10 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         ttk.Button(
             act, text="Download Final Attendance (.xlsx)",
             style="Primary.TButton", command=self._download_final_attendance,
+        ).pack(side="left", padx=(0, 8))
+        ttk.Button(
+            act, text="View / Edit Comments...",
+            style="Secondary.TButton", command=self._open_final_emp_detail_dialog,
         ).pack(side="left", padx=(0, 8))
         self.btn_lock_final = ttk.Button(
             act, text="Finalise & Lock Month",
@@ -9157,6 +9163,8 @@ document.getElementById("btnCopy").addEventListener("click", function(){
                 continue
             if q_mode == "LEAVE" and (int(r.get("L", 0)) + int(r.get("WFH", 0))) <= 0:
                 continue
+            if q_mode == "COMMENTS" and not (r.get("comments") or {}):
+                continue
             if q_mode == "NJLEFT" and not has_njl:
                 continue
 
@@ -9245,14 +9253,16 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         if not rec:
             return
         d_map = rec.get("days") or {}
+        c_map: dict[int, str] = dict(rec.get("comments") or {})
+        is_locked = bool(is_month_locked(year, month))
         dlg = tk.Toplevel(self)
-        dlg.title(f"Attendance Calendar — {eid} ({rec.get('name', '')}) — {dt_mod.date(year, month, 1).strftime('%B %Y')}")
-        self._setup_modal_dialog(dlg, width=720, height=580, allow_minmax=True)
+        dlg.title(f"Attendance Calendar & Comments — {eid} ({rec.get('name', '')}) — {dt_mod.date(year, month, 1).strftime('%B %Y')}")
+        self._setup_modal_dialog(dlg, width=780, height=690, allow_minmax=True)
         frm = ttk.Frame(dlg, style="Card.TFrame", padding=14)
         frm.pack(fill="both", expand=True)
 
         hdr_card = tk.Frame(frm, bg="#F8FAFC", highlightthickness=1, highlightbackground="#CBD5E1", padx=12, pady=10)
-        hdr_card.pack(fill="x", pady=(0, 10))
+        hdr_card.pack(fill="x", pady=(0, 8))
         tk.Label(
             hdr_card,
             text=f"{rec.get('name', '')}  (ID: {eid})",
@@ -9279,6 +9289,11 @@ document.getElementById("btnCopy").addEventListener("click", function(){
                 badges_f, text=f"{b_lbl}: {val_b}", bg=b_bg, fg=b_fg,
                 font=("Segoe UI", 8, "bold"), padx=7, pady=2,
             ).pack(side="left", padx=(0, 5))
+        v_cmt_cnt = tk.StringVar(value=f"Comments: {len(c_map)}")
+        tk.Label(
+            badges_f, textvariable=v_cmt_cnt, bg="#DBEAFE", fg="#1E40AF",
+            font=("Segoe UI", 8, "bold"), padx=7, pady=2,
+        ).pack(side="right")
 
         cal_f = tk.Frame(frm, bg="#FFFFFF")
         cal_f.pack(fill="both", expand=True)
@@ -9296,6 +9311,67 @@ document.getElementById("btnCopy").addEventListener("click", function(){
             "HD": ("#FEF3C7", "#92400E"), "A": ("#FEE2E2", "#991B1B"), "CIN": ("#FCE7F3", "#BE185D"),
             "NJ": ("#F1F5F9", "#475569"), "LEFT": ("#FFE4E6", "#9F1239"),
         }
+        v_hover = tk.StringVar(value="Hover any day to preview comment • Click any day tile to view / edit comment")
+        tile_badges: dict[int, tuple[tk.Frame, tk.Label]] = {}
+
+        def _refresh_cmt_list() -> None:
+            for iid in cmt_tree.get_children():
+                cmt_tree.delete(iid)
+            for dd in sorted(c_map.keys()):
+                txt_c = c_map.get(dd, "").strip()
+                if not txt_c:
+                    continue
+                dt_c = dt_mod.date(year, month, dd)
+                cmt_tree.insert("", "end", iid=str(dd), values=(
+                    dd, dt_c.strftime("%d-%b-%Y (%a)"), d_map.get(dd, "-"), txt_c,
+                ))
+            self._apply_tree_grid_stripes(cmt_tree)
+            v_cmt_cnt.set(f"Comments: {sum(1 for v in c_map.values() if str(v).strip())}")
+
+        def _open_day_comment_editor(day_num: int) -> None:
+            dt_c = dt_mod.date(year, month, day_num)
+            st_c = str(d_map.get(day_num, "-") or "-").strip()
+            cur_c = str(c_map.get(day_num, "") or "")
+            sub = tk.Toplevel(dlg)
+            sub.title(f"Day {day_num} Comment — {dt_c.strftime('%d-%b-%Y')} ({st_c})")
+            self._setup_modal_dialog(sub, width=460, height=230)
+            sf = ttk.Frame(sub, style="Card.TFrame", padding=12)
+            sf.pack(fill="both", expand=True)
+            ttk.Label(
+                sf,
+                text=f"{rec.get('name', '')} ({eid})  |  {dt_c.strftime('%d-%b-%Y')}  |  Status: {st_c}",
+                style="Card.TLabel", font=("Segoe UI", 9, "bold"),
+            ).pack(anchor="w", pady=(0, 6))
+            txt_w = tk.Text(sf, height=5, wrap="word", font=("Segoe UI", 9))
+            txt_w.pack(fill="both", expand=True, pady=(0, 8))
+            txt_w.insert("1.0", cur_c)
+            if is_locked or st_c == "-":
+                txt_w.configure(state="disabled")
+
+            bf_d = ttk.Frame(sf, style="Card.TFrame")
+            bf_d.pack(fill="x")
+            if is_locked:
+                ttk.Label(bf_d, text="Month is LOCKED (read-only)", style="Muted.TLabel").pack(side="left")
+            elif st_c == "-":
+                ttk.Label(bf_d, text="No attendance record in DB for this day yet", style="Muted.TLabel").pack(side="left")
+            else:
+                def _save_cmt() -> None:
+                    new_c = txt_w.get("1.0", "end").strip()
+                    ok = update_attendance_comment(eid, year, month, day_num, new_c)
+                    if ok:
+                        if new_c:
+                            c_map[day_num] = new_c
+                        else:
+                            c_map.pop(day_num, None)
+                        rec["comments"] = dict(c_map)
+                        tl, bl = tile_badges[day_num]
+                        tl.configure(highlightbackground="#2563EB" if new_c else "#CBD5E1", highlightthickness=2 if new_c else 1)
+                        bl.configure(text="\U0001F4AC" if new_c else "")
+                        _refresh_cmt_list()
+                    sub.destroy()
+                ttk.Button(bf_d, text="Save Comment", style="Primary.TButton", command=_save_cmt).pack(side="right")
+            ttk.Button(bf_d, text="Close", style="Secondary.TButton", command=sub.destroy).pack(side="right", padx=(0, 6))
+
         first_wd = dt_mod.date(year, month, 1).weekday()
         for d in range(1, days_in_mo + 1):
             slot = first_wd + (d - 1)
@@ -9303,13 +9379,49 @@ document.getElementById("btnCopy").addEventListener("click", function(){
             c_g = slot % 7
             cal_f.rowconfigure(r_g, weight=1)
             st_v = str(d_map.get(d, "-") or "-").strip()
+            cmt_v = str(c_map.get(d, "") or "").strip()
             bg_t, fg_t = st_colors.get(st_v.upper(), ("#F8FAFC", "#475569"))
-            tile = tk.Frame(cal_f, bg=bg_t, highlightthickness=1, highlightbackground="#CBD5E1", padx=4, pady=4)
+            tile = tk.Frame(
+                cal_f, bg=bg_t,
+                highlightthickness=2 if cmt_v else 1,
+                highlightbackground="#2563EB" if cmt_v else "#CBD5E1",
+                padx=4, pady=3, cursor="hand2",
+            )
             tile.grid(row=r_g, column=c_g, sticky="nsew", padx=2, pady=2)
-            tk.Label(tile, text=str(d), bg=bg_t, fg="#64748B", font=("Segoe UI", 8, "bold")).pack(anchor="nw")
-            tk.Label(tile, text=st_v, bg=bg_t, fg=fg_t, font=("Segoe UI", 10, "bold")).pack(expand=True)
+            top_t = tk.Frame(tile, bg=bg_t)
+            top_t.pack(fill="x")
+            l_day = tk.Label(top_t, text=str(d), bg=bg_t, fg="#64748B", font=("Segoe UI", 8, "bold"), cursor="hand2")
+            l_day.pack(side="left")
+            l_ic = tk.Label(top_t, text="\U0001F4AC" if cmt_v else "", bg=bg_t, fg="#1D4ED8", font=("Segoe UI", 8), cursor="hand2")
+            l_ic.pack(side="right")
+            l_st = tk.Label(tile, text=st_v, bg=bg_t, fg=fg_t, font=("Segoe UI", 10, "bold"), cursor="hand2")
+            l_st.pack(expand=True)
+            tile_badges[d] = (tile, l_ic)
 
-        ttk.Button(frm, text="Close", style="Secondary.TButton", command=dlg.destroy).pack(anchor="e", pady=(8, 0))
+            def _on_ent(_e, dd=d, sv=st_v) -> None:
+                cv = c_map.get(dd, "").strip()
+                v_hover.set(f"Day {dd} ({sv}): {cv}" if cv else f"Day {dd} ({sv}): No comment (click to add)")
+            for w_t in (tile, top_t, l_day, l_ic, l_st):
+                w_t.bind("<Enter>", _on_ent)
+                w_t.bind("<Button-1>", lambda _e, dd=d: _open_day_comment_editor(dd))
+
+        ttk.Label(frm, textvariable=v_hover, style="Card.TLabel", font=("Segoe UI", 8, "bold")).pack(anchor="w", pady=(6, 4))
+
+        lf_c = ttk.LabelFrame(frm, text="Comments for This Month (Double-Click Row to Edit)", style="Card.TLabelframe", padding=4)
+        lf_c.pack(fill="x", pady=(0, 6))
+        lf_c.columnconfigure(0, weight=1)
+        cmt_tree = ttk.Treeview(lf_c, columns=("day", "date", "status", "comment"), show="headings", style="Modern.Treeview", height=4)
+        for ch_id, ch_lbl, ch_w, ch_anc in (("day", "Day", 48, "center"), ("date", "Date", 130, "center"), ("status", "Status", 68, "center"), ("comment", "Comment", 460, "w")):
+            cmt_tree.heading(ch_id, text=ch_lbl)
+            cmt_tree.column(ch_id, width=ch_w, anchor=ch_anc)
+        sb_c = ttk.Scrollbar(lf_c, orient="vertical", command=cmt_tree.yview)
+        cmt_tree.configure(yscrollcommand=sb_c.set)
+        cmt_tree.grid(row=0, column=0, sticky="nsew")
+        sb_c.grid(row=0, column=1, sticky="ns")
+        cmt_tree.bind("<Double-1>", lambda _e: _open_day_comment_editor(int(cmt_tree.selection()[0])) if cmt_tree.selection() else None)
+        _refresh_cmt_list()
+
+        ttk.Button(frm, text="Close", style="Secondary.TButton", command=dlg.destroy).pack(anchor="e")
 
     def _upload_final_attendance(self) -> None:
         year, month = self._get_final_period()

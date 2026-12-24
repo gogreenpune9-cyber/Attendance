@@ -3671,7 +3671,7 @@ def query_final_attendance_summary(
 
         rows = conn.execute(
             """
-            SELECT emp_id, raw_emp_id, emp_name, dept, company, scheme, day, status, updated_at
+            SELECT emp_id, raw_emp_id, emp_name, dept, company, scheme, day, status, comment, updated_at
               FROM attendance_records
              WHERE year = ? AND month = ?
              ORDER BY UPPER(emp_name), day
@@ -3706,16 +3706,20 @@ def query_final_attendance_summary(
                     "scheme": resolved_scheme,
                     "updated_at": str(r["updated_at"]),
                     "days": {},
+                    "comments": {},
                     **{c: 0 for c in codes},
                     "payable": 0.0,
                     "payable_days": 0.0,
                 },
             )
             st = str(r["status"] or "").strip().upper()
+            cmt_s = str(r["comment"] or "").strip()
             try:
                 day_num = int(r["day"])
                 if 1 <= day_num <= 31:
                     entry["days"][day_num] = st
+                    if cmt_s:
+                        entry["comments"][day_num] = cmt_s
             except Exception:
                 pass
             if st in codes:
@@ -3739,6 +3743,35 @@ def query_final_attendance_summary(
         out = list(by_emp.values())
         out.sort(key=lambda x: (str(x.get("company", "")), str(x.get("name", "")).upper()))
         return out
+    finally:
+        conn.close()
+
+
+def update_attendance_comment(
+    emp_id: str,
+    year: int,
+    month: int,
+    day: int,
+    comment: str,
+    db_file: Path | None = None,
+) -> bool:
+    """Update the daily comment in attendance_records for (emp_id, year, month, day)."""
+    nid = norm_id(emp_id)
+    if not nid:
+        return False
+    now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_connection(db_file)
+    try:
+        cur = conn.execute(
+            """
+            UPDATE attendance_records
+               SET comment = ?, updated_at = ?
+             WHERE emp_id = ? AND year = ? AND month = ? AND day = ?
+            """,
+            (str(comment or "").strip(), now_s, nid, int(year), int(month), int(day)),
+        )
+        conn.commit()
+        return cur.rowcount > 0
     finally:
         conn.close()
 
