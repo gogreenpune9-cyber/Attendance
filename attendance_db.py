@@ -3753,25 +3753,42 @@ def update_attendance_comment(
     month: int,
     day: int,
     comment: str,
+    emp_name: str = "",
+    dept: str = "",
+    company: str = "",
     db_file: Path | None = None,
 ) -> bool:
-    """Update the daily comment in attendance_records for (emp_id, year, month, day)."""
-    nid = norm_id(emp_id)
-    if not nid:
+    """Update (or insert if blank day) the daily comment in attendance_records."""
+    raw = str(emp_id or "").strip()
+    if not raw:
         return False
-    now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    nid = raw.upper().lstrip("0") or "0"
+    now_s = dt_mod.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    cmt_val = str(comment or "").strip()
     conn = get_connection(db_file)
     try:
         cur = conn.execute(
             """
             UPDATE attendance_records
                SET comment = ?, updated_at = ?
-             WHERE emp_id = ? AND year = ? AND month = ? AND day = ?
+             WHERE (emp_id = ? OR emp_id = ? OR raw_emp_id = ?)
+               AND year = ? AND month = ? AND day = ?
             """,
-            (str(comment or "").strip(), now_s, nid, int(year), int(month), int(day)),
+            (cmt_val, now_s, nid, raw, raw, int(year), int(month), int(day)),
         )
+        if cur.rowcount == 0:
+            att_dt = f"{int(year):04d}-{int(month):02d}-{int(day):02d}"
+            conn.execute(
+                """
+                INSERT INTO attendance_records (
+                    emp_id, raw_emp_id, emp_name, dept, company, region, scheme,
+                    year, month, day, att_date, status, comment, updated_at
+                ) VALUES (?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, '', ?, ?)
+                """,
+                (nid, raw, emp_name, dept, company, int(year), int(month), int(day), att_dt, cmt_val, now_s),
+            )
         conn.commit()
-        return cur.rowcount > 0
+        return True
     finally:
         conn.close()
 

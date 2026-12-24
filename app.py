@@ -9351,19 +9351,22 @@ document.getElementById("btnCopy").addEventListener("click", function(){
             txt_w = tk.Text(sf, height=5, wrap="word", font=("Segoe UI", 9))
             txt_w.pack(fill="both", expand=True, pady=(0, 8))
             txt_w.insert("1.0", cur_c)
-            if is_locked or st_c == "-":
+            if is_locked:
                 txt_w.configure(state="disabled")
 
             bf_d = ttk.Frame(sf, style="Card.TFrame")
             bf_d.pack(fill="x")
             if is_locked:
                 ttk.Label(bf_d, text="Month is LOCKED (read-only)", style="Muted.TLabel").pack(side="left")
-            elif st_c == "-":
-                ttk.Label(bf_d, text="No attendance record in DB for this day yet", style="Muted.TLabel").pack(side="left")
             else:
                 def _save_cmt() -> None:
                     new_c = txt_w.get("1.0", "end").strip()
-                    ok = update_attendance_comment(eid, year, month, day_num, new_c)
+                    ok = update_attendance_comment(
+                        eid, year, month, day_num, new_c,
+                        emp_name=str(rec.get("name") or ""),
+                        dept=str(rec.get("department") or ""),
+                        company=str(rec.get("company") or ""),
+                    )
                     if ok:
                         if new_c:
                             c_map[day_num] = new_c
