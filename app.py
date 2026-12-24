@@ -13623,6 +13623,7 @@ document.getElementById("btnCopy").addEventListener("click", function(){
 
         ttk.Button(top, text="Clear", style="Secondary.TButton", command=_clear_doc_flt).pack(side="left", padx=(0, 6))
         ttk.Button(top, text="+ Upload Document...", style="Primary.TButton", command=self._open_upload_emp_doc_dialog).pack(side="right")
+        ttk.Button(top, text="Bulk Upload...", style="Secondary.TButton", command=self._open_bulk_upload_emp_docs_dialog).pack(side="right", padx=(0, 6))
 
         tf = ttk.Frame(wrap, style="Card.TFrame")
         tf.pack(fill="both", expand=True, pady=4)
@@ -13782,6 +13783,271 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         dh = max(320, dlg.winfo_reqheight() + 20)
         dlg.minsize(dw, dh)
         dlg.geometry(f"{dw}x{dh}")
+
+    def _open_bulk_upload_emp_docs_dialog(self, preset_emp_id: str = "", on_saved=None, parent=None) -> None:
+        """Bulk upload multiple employee documents (by selecting files or a folder) with auto-matching by Emp ID / Name and Doc Type."""
+        dlg = tk.Toplevel(parent or self)
+        dlg.title("Bulk Upload Employee Documents")
+        self._setup_modal_dialog(dlg, width=960, height=560, allow_minmax=True)
+        frm = ttk.Frame(dlg, style="Card.TFrame", padding=12)
+        frm.pack(fill="both", expand=True)
+
+        uname = str((self.current_user or {}).get("username", "") or "")
+        mst = merged_master(self.policy)
+        hr_rows = list_hr_master_details(include_left=True)
+        emp_map_disp: dict[str, str] = {nid: f"{rec[3]} - {rec[0] or rec[2]}" for nid, rec in mst.items()}
+        for hr in hr_rows:
+            nid_h = str(hr.get("emp_id") or "")
+            if nid_h and nid_h not in emp_map_disp:
+                emp_map_disp[nid_h] = f"{hr.get('raw_emp_id') or nid_h} - {hr.get('emp_name_aadhar') or nid_h}"
+        emp_choices = sorted(emp_map_disp.values())
+
+        v_def_emp = tk.StringVar(value=preset_emp_id)
+        v_def_type = tk.StringVar(value=HR_DOCUMENT_TYPES[0])
+        v_def_date = tk.StringVar(value=dt_mod.date.today().strftime("%d-%b-%Y"))
+        v_rem = tk.StringVar(value="Bulk uploaded")
+
+        r1 = ttk.Frame(frm, style="Card.TFrame")
+        r1.pack(fill="x", pady=(0, 6))
+        ttk.Label(r1, text="Default Doc Type:", style="Card.TLabel").pack(side="left")
+        ttk.Combobox(r1, textvariable=v_def_type, values=HR_DOCUMENT_TYPES, state="readonly", width=24).pack(side="left", padx=(4, 10))
+        ttk.Label(r1, text="Doc Date:", style="Card.TLabel").pack(side="left")
+        self._make_date_entry(r1, v_def_date, width=13).pack(side="left", padx=(4, 10))
+        ttk.Label(r1, text="Force Employee (Optional):", style="Card.TLabel").pack(side="left")
+        cb_force_emp = ttk.Combobox(r1, textvariable=v_def_emp, values=[""] + emp_choices, width=26)
+        cb_force_emp.pack(side="left", padx=(4, 0))
+
+        r2 = ttk.Frame(frm, style="Card.TFrame")
+        r2.pack(fill="x", pady=(0, 8))
+        ttk.Label(r2, text="Remarks:", style="Card.TLabel").pack(side="left")
+        ttk.Entry(r2, textvariable=v_rem, width=32).pack(side="left", padx=(6, 12))
+        ttk.Button(r2, text="Select Multiple Files...", style="Primary.TButton", command=lambda: _pick_files()).pack(side="left", padx=(0, 6))
+        ttk.Button(r2, text="Select Folder...", style="Secondary.TButton", command=lambda: _pick_folder()).pack(side="left", padx=(0, 6))
+        ttk.Button(r2, text="Clear List", style="Secondary.TButton", command=lambda: _clear_rows()).pack(side="left")
+
+        sum_lbl = ttk.Label(
+            frm,
+            text="Select files or a folder. Filenames with Emp ID (e.g. '1387_Offer.pdf') or Name auto-match; double-click any row to edit.",
+            style="Card.TLabel", font=("Segoe UI", 8, "bold"),
+        )
+        sum_lbl.pack(anchor="w", pady=(0, 6))
+
+        tf = ttk.Frame(frm, style="Card.TFrame")
+        tf.pack(fill="both", expand=True)
+        tf.rowconfigure(0, weight=1)
+        tf.columnconfigure(0, weight=1)
+        cols = ("chk", "file", "emp", "dtype", "size", "status")
+        tr = ttk.Treeview(tf, columns=cols, show="headings", style="Modern.Treeview")
+        for cid, clbl, cw, canc in (
+            ("chk", CHECK_ON, 36, "center"),
+            ("file", "File Name", 240, "w"),
+            ("emp", "Matched Employee (ID - Name)", 250, "w"),
+            ("dtype", "Document Type", 185, "w"),
+            ("size", "Size", 70, "center"),
+            ("status", "Match Status", 120, "center"),
+        ):
+            tr.heading(cid, text=clbl)
+            tr.column(cid, width=cw, anchor=canc)
+        sb_y = ttk.Scrollbar(tf, orient="vertical", command=tr.yview)
+        tr.configure(yscrollcommand=sb_y.set)
+        tr.grid(row=0, column=0, sticky="nsew")
+        sb_y.grid(row=0, column=1, sticky="ns")
+
+        items: list[dict[str, object]] = []
+
+        def _guess_doc_type(fname: str) -> str:
+            low = fname.lower()
+            kw_map = (
+                ("offer", "Offer Letter"),
+                ("appoint", "Appointment Letter"),
+                ("confirm", "Confirmation Letter"),
+                ("exper", "Experience Letter"),
+                ("reliev", "Relieving Letter"),
+                ("aadhar", "Aadhar Card"),
+                ("adhaar", "Aadhar Card"),
+                ("pan", "PAN Card"),
+                ("marri", "Marriage Certificate"),
+                ("photo", "Photograph"),
+                ("review", "Review Form"),
+            )
+            for kw, dt_lbl in kw_map:
+                if kw in low and dt_lbl in HR_DOCUMENT_TYPES:
+                    return dt_lbl
+            return v_def_type.get()
+
+        def _guess_emp(fname: str) -> tuple[str, str]:
+            forced = v_def_emp.get().strip()
+            if forced:
+                raw_e = forced.split(" - ", 1)[0].strip()
+                nid_e = norm_id(raw_e) or raw_e
+                if nid_e in emp_map_disp:
+                    return nid_e, emp_map_disp[nid_e]
+                return nid_e, forced
+            stem = Path(fname).stem
+            tokens = re.findall(r"[A-Za-z0-9]+", stem)
+            for tok in tokens:
+                if any(ch.isdigit() for ch in tok):
+                    nt = norm_id(tok)
+                    if nt in emp_map_disp:
+                        return nt, emp_map_disp[nt]
+            low_stem = " ".join(t.lower() for t in tokens if len(t) >= 3)
+            for nid_k, disp_v in emp_map_disp.items():
+                nm_part = disp_v.split(" - ", 1)[-1].strip().lower()
+                words = [w for w in nm_part.split() if len(w) >= 3]
+                if len(words) >= 2 and all(w in low_stem for w in words[:2]):
+                    return nid_k, disp_v
+            return "", ""
+
+        def _refresh_list() -> None:
+            for iid in tr.get_children():
+                tr.delete(iid)
+            matched = 0
+            checked = 0
+            for idx_i, it in enumerate(items):
+                ok_m = bool(it["emp_id"])
+                if ok_m:
+                    matched += 1
+                if it["checked"] and ok_m:
+                    checked += 1
+                tr.insert("", "end", iid=str(idx_i), values=(
+                    CHECK_ON if it["checked"] else CHECK_OFF,
+                    it["file_name"],
+                    it["emp_disp"] or "(Unmatched — double-click)",
+                    it["doc_type"],
+                    f"{max(1, int(it['size']) // 1024)} KB",
+                    "Matched" if ok_m else "Needs Employee",
+                ))
+            self._apply_tree_grid_stripes(tr)
+            sum_lbl.configure(text=f"Files queued: {len(items)}  |  Matched: {matched}  |  Ready to upload (checked): {checked}")
+
+        def _add_paths(paths: list[str]) -> None:
+            seen = {str(it["path"]) for it in items}
+            for p_str in paths:
+                p_obj = Path(p_str)
+                if not p_obj.is_file() or str(p_obj) in seen:
+                    continue
+                if p_obj.suffix.lower() not in (".pdf", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".doc", ".docx", ".xls", ".xlsx"):
+                    continue
+                eid_g, disp_g = _guess_emp(p_obj.name)
+                items.append({
+                    "checked": bool(eid_g),
+                    "path": str(p_obj),
+                    "file_name": p_obj.name,
+                    "size": p_obj.stat().st_size,
+                    "emp_id": eid_g,
+                    "emp_disp": disp_g,
+                    "doc_type": _guess_doc_type(p_obj.name),
+                })
+            _refresh_list()
+
+        def _pick_files() -> None:
+            fps = filedialog.askopenfilenames(
+                parent=dlg,
+                title="Select Multiple Employee Documents",
+                filetypes=[("Documents & Images", "*.pdf *.png *.jpg *.jpeg *.webp *.doc *.docx *.xlsx"), ("All files", "*.*")],
+            )
+            if fps:
+                _add_paths(list(fps))
+
+        def _pick_folder() -> None:
+            fld = filedialog.askdirectory(parent=dlg, title="Select Folder Containing Employee Documents")
+            if not fld:
+                return
+            fps = [str(p) for p in sorted(Path(fld).iterdir()) if p.is_file()]
+            if not fps:
+                messagebox.showinfo("Empty Folder", "No supported document files found in that folder.", parent=dlg)
+                return
+            _add_paths(fps)
+
+        def _clear_rows() -> None:
+            items.clear()
+            _refresh_list()
+
+        def _on_click(ev) -> None:
+            col = tr.identify_column(ev.x)
+            row = tr.identify_row(ev.y)
+            if row and col == "#1":
+                idx_i = int(row)
+                items[idx_i]["checked"] = not bool(items[idx_i]["checked"])
+                _refresh_list()
+
+        def _edit_row(_e=None) -> None:
+            sel = tr.selection()
+            if not sel:
+                return
+            idx_i = int(sel[0])
+            it = items[idx_i]
+            sub = tk.Toplevel(dlg)
+            sub.title(f"Assign Employee & Doc Type — {it['file_name']}")
+            self._setup_modal_dialog(sub, width=460, height=195)
+            sf = ttk.Frame(sub, style="Card.TFrame", padding=12)
+            sf.pack(fill="both", expand=True)
+            sf.columnconfigure(1, weight=1)
+            ve = tk.StringVar(value=str(it["emp_disp"] or ""))
+            vt = tk.StringVar(value=str(it["doc_type"]))
+            ttk.Label(sf, text="Employee:", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=6)
+            cbe = ttk.Combobox(sf, textvariable=ve, values=emp_choices)
+            cbe.grid(row=0, column=1, sticky="ew", padx=6, pady=6)
+            ttk.Label(sf, text="Document Type:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=6)
+            ttk.Combobox(sf, textvariable=vt, values=HR_DOCUMENT_TYPES, state="readonly").grid(row=1, column=1, sticky="ew", padx=6, pady=6)
+
+            def _apply_ed() -> None:
+                ent_e = ve.get().strip()
+                raw_e = ent_e.split(" - ", 1)[0].strip()
+                nid_e = norm_id(raw_e) or raw_e
+                if nid_e:
+                    it["emp_id"] = nid_e
+                    it["emp_disp"] = emp_map_disp.get(nid_e, ent_e)
+                    it["checked"] = True
+                it["doc_type"] = vt.get()
+                sub.destroy()
+                _refresh_list()
+
+            bf_s = ttk.Frame(sf, style="Card.TFrame")
+            bf_s.grid(row=2, column=0, columnspan=2, sticky="e", pady=(10, 0))
+            ttk.Button(bf_s, text="Cancel", style="Secondary.TButton", command=sub.destroy).pack(side="right", padx=(6, 0))
+            ttk.Button(bf_s, text="Apply", style="Primary.TButton", command=_apply_ed).pack(side="right")
+
+        tr.bind("<Button-1>", _on_click)
+        tr.bind("<Double-1>", _edit_row)
+
+        def _upload_all() -> None:
+            targets = [it for it in items if it["checked"] and it["emp_id"]]
+            if not targets:
+                messagebox.showwarning("Nothing Ready", "No checked & matched documents to upload.", parent=dlg)
+                return
+            dt_iso = parse_dmy_to_iso(v_def_date.get().strip())
+            rmk_s = v_rem.get().strip()
+            saved_cnt = 0
+            errs: list[str] = []
+            for it in targets:
+                try:
+                    save_hr_employee_document(
+                        emp_id=str(it["emp_id"]),
+                        doc_type=str(it["doc_type"]),
+                        file_path=str(it["path"]),
+                        doc_date=dt_iso,
+                        remarks=rmk_s,
+                        uploaded_by=uname,
+                    )
+                    saved_cnt += 1
+                except Exception as exc:
+                    errs.append(f"{it['file_name']}: {exc}")
+            self._audit("BULK_UPLOAD_EMP_DOCS", "hr_employee_documents", f"{saved_cnt} file(s)", f"errors={len(errs)}")
+            self._refresh_emp_docs_tree()
+            if callable(on_saved):
+                on_saved()
+            msg = f"Successfully uploaded {saved_cnt} document(s) to database."
+            if errs:
+                msg += f"\n\nFailed ({len(errs)}):\n" + "\n".join(errs[:10])
+            messagebox.showinfo("Bulk Upload Complete", msg, parent=dlg)
+            if saved_cnt and not errs:
+                dlg.destroy()
+
+        bf = ttk.Frame(frm, style="Card.TFrame")
+        bf.pack(fill="x", pady=(8, 0))
+        ttk.Button(bf, text="Upload All Checked...", style="Primary.TButton", command=_upload_all).pack(side="left", padx=(0, 8))
+        ttk.Button(bf, text="Close", style="Secondary.TButton", command=dlg.destroy).pack(side="right")
 
     def _view_emp_doc_by_id(self, doc_id: int, parent=None) -> None:
         """Preview an image document in-app (with Download button) or open PDF/DOCX in default viewer."""
