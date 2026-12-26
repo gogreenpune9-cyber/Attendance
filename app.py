@@ -11867,12 +11867,28 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         cb_rev_mgr.pack(side="left", padx=(4, 8))
         self._bind_combobox_partial_search(cb_rev_mgr, ["ALL"])
         ttk.Label(rev_flt, text="Search:", style="Card.TLabel").pack(side="left")
-        ttk.Entry(rev_flt, textvariable=v_rev_q, width=22).pack(side="left", padx=(4, 8))
+        ttk.Entry(rev_flt, textvariable=v_rev_q, width=18).pack(side="left", padx=(4, 8))
         ttk.Label(rev_flt, textvariable=v_rev_cnt, style="Muted.TLabel").pack(side="left", padx=(0, 8))
         rev_sel_all_btn = ttk.Button(rev_flt, text="Select All", style="Secondary.TButton")
         rev_sel_all_btn.pack(side="right", padx=(4, 0))
         rev_clr_btn = ttk.Button(rev_flt, text="Clear", style="Secondary.TButton")
         rev_clr_btn.pack(side="right")
+
+        rev_dt_bar = ttk.Frame(t_rev, style="Card.TFrame")
+        rev_dt_bar.pack(fill="x", pady=(0, 6))
+        v_rev_match = tk.StringVar(value="Due Date")
+        v_rev_from = tk.StringVar()
+        v_rev_to = tk.StringVar()
+        ttk.Label(rev_dt_bar, text="Date Range:", style="Card.TLabel").pack(side="left")
+        ttk.Combobox(rev_dt_bar, textvariable=v_rev_match, values=["Due Date", "DOJ"], state="readonly", width=10).pack(side="left", padx=(4, 8))
+        ttk.Label(rev_dt_bar, text="From:", style="Card.TLabel").pack(side="left")
+        self._make_date_entry(rev_dt_bar, v_rev_from, width=13).pack(side="left", padx=(4, 8))
+        ttk.Label(rev_dt_bar, text="To:", style="Card.TLabel").pack(side="left")
+        self._make_date_entry(rev_dt_bar, v_rev_to, width=13).pack(side="left", padx=(4, 8))
+        rev_dt_apply_btn = ttk.Button(rev_dt_bar, text="Apply", style="Primary.TButton")
+        rev_dt_apply_btn.pack(side="left", padx=(0, 4))
+        rev_dt_clr_btn = ttk.Button(rev_dt_bar, text="Clear Date", style="Secondary.TButton")
+        rev_dt_clr_btn.pack(side="left")
 
         rev_cols = ("sel", "emp_id", "name", "comp", "dept", "desig", "mgr", "doj", "rtype", "due", "ovd", "cond", "form")
         rev_tf = ttk.Frame(t_rev, style="Card.TFrame")
@@ -11911,12 +11927,28 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         cb_conf_mgr.pack(side="left", padx=(4, 8))
         self._bind_combobox_partial_search(cb_conf_mgr, ["ALL"])
         ttk.Label(conf_flt, text="Search:", style="Card.TLabel").pack(side="left")
-        ttk.Entry(conf_flt, textvariable=v_conf_q, width=22).pack(side="left", padx=(4, 8))
+        ttk.Entry(conf_flt, textvariable=v_conf_q, width=18).pack(side="left", padx=(4, 8))
         ttk.Label(conf_flt, textvariable=v_conf_cnt, style="Muted.TLabel").pack(side="left", padx=(0, 8))
         conf_sel_all_btn = ttk.Button(conf_flt, text="Select All", style="Secondary.TButton")
         conf_sel_all_btn.pack(side="right", padx=(4, 0))
         conf_clr_btn = ttk.Button(conf_flt, text="Clear", style="Secondary.TButton")
         conf_clr_btn.pack(side="right")
+
+        conf_dt_bar = ttk.Frame(t_conf, style="Card.TFrame")
+        conf_dt_bar.pack(fill="x", pady=(0, 6))
+        v_conf_match = tk.StringVar(value="Confirmation Date")
+        v_conf_from = tk.StringVar()
+        v_conf_to = tk.StringVar()
+        ttk.Label(conf_dt_bar, text="Date Range:", style="Card.TLabel").pack(side="left")
+        ttk.Combobox(conf_dt_bar, textvariable=v_conf_match, values=["Confirmation Date", "DOJ"], state="readonly", width=17).pack(side="left", padx=(4, 8))
+        ttk.Label(conf_dt_bar, text="From:", style="Card.TLabel").pack(side="left")
+        self._make_date_entry(conf_dt_bar, v_conf_from, width=13).pack(side="left", padx=(4, 8))
+        ttk.Label(conf_dt_bar, text="To:", style="Card.TLabel").pack(side="left")
+        self._make_date_entry(conf_dt_bar, v_conf_to, width=13).pack(side="left", padx=(4, 8))
+        conf_dt_apply_btn = ttk.Button(conf_dt_bar, text="Apply", style="Primary.TButton")
+        conf_dt_apply_btn.pack(side="left", padx=(0, 4))
+        conf_dt_clr_btn = ttk.Button(conf_dt_bar, text="Clear Date", style="Secondary.TButton")
+        conf_dt_clr_btn.pack(side="left")
 
         conf_cols = ("sel", "emp_id", "name", "comp", "dept", "desig", "mgr", "doj", "cdate", "r3", "r6", "form")
         conf_tf = ttk.Frame(t_conf, style="Card.TFrame")
@@ -11956,7 +11988,17 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         )
         cb_hr.pack(side="left", padx=6)
         ttk.Label(hr_top, text="Search:", style="Card.TLabel").pack(side="left", padx=(8, 4))
-        ttk.Entry(hr_top, textvariable=v_hr_q, width=24).pack(side="left")
+        ttk.Entry(hr_top, textvariable=v_hr_q, width=20).pack(side="left", padx=(0, 10))
+        v_hr_from = tk.StringVar()
+        v_hr_to = tk.StringVar()
+        ttk.Label(hr_top, text="DOJ From:", style="Card.TLabel").pack(side="left")
+        self._make_date_entry(hr_top, v_hr_from, width=12).pack(side="left", padx=(4, 6))
+        ttk.Label(hr_top, text="To:", style="Card.TLabel").pack(side="left")
+        self._make_date_entry(hr_top, v_hr_to, width=12).pack(side="left", padx=(4, 6))
+        hr_dt_apply_btn = ttk.Button(hr_top, text="Apply", style="Primary.TButton")
+        hr_dt_apply_btn.pack(side="left", padx=(0, 4))
+        hr_dt_clr_btn = ttk.Button(hr_top, text="Clear Date", style="Secondary.TButton")
+        hr_dt_clr_btn.pack(side="left")
         hr_cols = ("emp_id", "name", "comp", "loc", "doj", "aadhar", "pan", "orig_doc", "flags")
         hr_tree = ttk.Treeview(t_hr, columns=hr_cols, show="headings", style="Modern.Treeview")
         for c, h, w in (
@@ -12014,7 +12056,17 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         )
         cb_ft.pack(side="left", padx=6)
         ttk.Label(frm_top, text="Search:", style="Card.TLabel").pack(side="left", padx=(6, 4))
-        ttk.Entry(frm_top, textvariable=v_frm_q, width=26).pack(side="left")
+        ttk.Entry(frm_top, textvariable=v_frm_q, width=20).pack(side="left", padx=(0, 10))
+        v_frm_from = tk.StringVar()
+        v_frm_to = tk.StringVar()
+        ttk.Label(frm_top, text="Review Date From:", style="Card.TLabel").pack(side="left")
+        self._make_date_entry(frm_top, v_frm_from, width=12).pack(side="left", padx=(4, 6))
+        ttk.Label(frm_top, text="To:", style="Card.TLabel").pack(side="left")
+        self._make_date_entry(frm_top, v_frm_to, width=12).pack(side="left", padx=(4, 6))
+        frm_dt_apply_btn = ttk.Button(frm_top, text="Apply", style="Primary.TButton")
+        frm_dt_apply_btn.pack(side="left", padx=(0, 4))
+        frm_dt_clr_btn = ttk.Button(frm_top, text="Clear Date", style="Secondary.TButton")
+        frm_dt_clr_btn.pack(side="left")
 
         frm_cols = ("fid", "emp_id", "name", "comp", "rtype", "rdate", "fname", "fsize", "by", "at", "rem")
         frm_tree = ttk.Treeview(t_frms, columns=frm_cols, show="headings", selectmode="browse", style="Modern.Treeview")
@@ -12034,17 +12086,26 @@ document.getElementById("btnCopy").addEventListener("click", function(){
             for iid in frm_tree.get_children():
                 frm_tree.delete(iid)
             frows = list_hr_review_forms(search=v_frm_q.get().strip(), review_type=v_frm_type.get())
-            state_holder["forms"] = frows
+            f_iso = parse_dmy_to_iso(v_frm_from.get().strip()) if v_frm_from.get().strip() else ""
+            t_iso = parse_dmy_to_iso(v_frm_to.get().strip()) if v_frm_to.get().strip() else ""
+            filtered_f = []
             for r in frows:
+                rd_iso = parse_dmy_to_iso(str(r.get("review_date") or "")) or str(r.get("review_date") or "")[:10]
+                if (f_iso or t_iso) and (not rd_iso or (f_iso and rd_iso < f_iso) or (t_iso and rd_iso > t_iso)):
+                    continue
+                filtered_f.append(r)
                 kb = max(1, int(r.get("file_size") or 0) // 1024)
                 frm_tree.insert("", "end", iid=f"frm_{r['id']}", values=(
                     r["id"], r["emp_id"], r.get("emp_name", ""), r.get("company", ""),
                     r.get("review_type", ""), fmt_dmy(r.get("review_date", "")), r.get("file_name", ""),
                     f"{kb} KB", r.get("uploaded_by", ""), str(r.get("uploaded_at", ""))[:16], r.get("remarks", ""),
                 ))
+            state_holder["forms"] = filtered_f
 
         cb_ft.bind("<<ComboboxSelected>>", _reload_forms)
         v_frm_q.trace_add("write", lambda *_: _reload_forms())
+        frm_dt_apply_btn.configure(command=_reload_forms)
+        frm_dt_clr_btn.configure(command=lambda: (v_frm_from.set(""), v_frm_to.set(""), _reload_forms()))
 
         checked_rev: set[int] = set()
         checked_conf: set[int] = set()
@@ -12059,6 +12120,9 @@ document.getElementById("btnCopy").addEventListener("click", function(){
             mgr_cb: ttk.Combobox,
             mgr_var: tk.StringVar,
             q_var: tk.StringVar,
+            dt_match_var: tk.StringVar | None = None,
+            dt_from_var: tk.StringVar | None = None,
+            dt_to_var: tk.StringVar | None = None,
         ) -> None:
             for iid in tree.get_children():
                 tree.delete(iid)
@@ -12066,10 +12130,23 @@ document.getElementById("btnCopy").addEventListener("click", function(){
             self._bind_combobox_partial_search(mgr_cb, ["ALL", *mgrs])
             m_flt = mgr_var.get().strip()
             terms = q_var.get().strip().lower().split()
+            f_iso = parse_dmy_to_iso(dt_from_var.get().strip()) if (dt_from_var and dt_from_var.get().strip()) else ""
+            t_iso = parse_dmy_to_iso(dt_to_var.get().strip()) if (dt_to_var and dt_to_var.get().strip()) else ""
+            m_mode = dt_match_var.get() if dt_match_var else ""
             for idx, r in enumerate(rows_all):
                 rmgr = str(r.get("reporting_manager") or "").strip()
                 if m_flt and m_flt != "ALL" and rmgr != m_flt:
                     continue
+                if f_iso or t_iso:
+                    if m_mode == "DOJ":
+                        raw_dt = str(r.get("doj") or "")
+                    elif prefix == "rev":
+                        raw_dt = str(r.get("due_date") or "")
+                    else:
+                        raw_dt = str(r.get("confirmation_date") or "")
+                    dt_iso = parse_dmy_to_iso(raw_dt) or raw_dt[:10]
+                    if not dt_iso or (f_iso and dt_iso < f_iso) or (t_iso and dt_iso > t_iso):
+                        continue
                 hay = f"{r.get('raw_emp_id') or r.get('emp_id', '')} {r.get('emp_name_aadhar', '')} {r.get('company', '')} {r.get('department', '')} {r.get('designation', '')} {rmgr}".lower()
                 if not all(t in hay for t in terms):
                     continue
@@ -12158,15 +12235,19 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         conf_clr_btn.configure(command=lambda: _select_all_vis(conf_tree, checked_conf, v_conf_cnt, False))
 
         def _render_rev(*_a) -> None:
-            _render_due_tree(rev_tree, state_holder["reviews"], "rev", checked_rev, v_rev_cnt, cb_rev_mgr, v_rev_mgr, v_rev_q)
+            _render_due_tree(rev_tree, state_holder["reviews"], "rev", checked_rev, v_rev_cnt, cb_rev_mgr, v_rev_mgr, v_rev_q, v_rev_match, v_rev_from, v_rev_to)
 
         def _render_conf(*_a) -> None:
-            _render_due_tree(conf_tree, state_holder["confirmations"], "conf", checked_conf, v_conf_cnt, cb_conf_mgr, v_conf_mgr, v_conf_q)
+            _render_due_tree(conf_tree, state_holder["confirmations"], "conf", checked_conf, v_conf_cnt, cb_conf_mgr, v_conf_mgr, v_conf_q, v_conf_match, v_conf_from, v_conf_to)
 
         cb_rev_mgr.bind("<<ComboboxSelected>>", _render_rev)
         v_rev_q.trace_add("write", lambda *_: _render_rev())
+        rev_dt_apply_btn.configure(command=_render_rev)
+        rev_dt_clr_btn.configure(command=lambda: (v_rev_from.set(""), v_rev_to.set(""), _render_rev()))
         cb_conf_mgr.bind("<<ComboboxSelected>>", _render_conf)
         v_conf_q.trace_add("write", lambda *_: _render_conf())
+        conf_dt_apply_btn.configure(command=_render_conf)
+        conf_dt_clr_btn.configure(command=lambda: (v_conf_from.set(""), v_conf_to.set(""), _render_conf()))
 
         def _reload_all() -> None:
             due = get_due_reviews_and_confirmations(today)
@@ -12190,12 +12271,18 @@ document.getElementById("btnCopy").addEventListener("click", function(){
                 hr_tree.delete(iid)
             flt = v_hr_flt.get()
             rows = list_hr_master_details(search=v_hr_q.get().strip(), include_left=False)
+            f_iso = parse_dmy_to_iso(v_hr_from.get().strip()) if v_hr_from.get().strip() else ""
+            t_iso = parse_dmy_to_iso(v_hr_to.get().strip()) if v_hr_to.get().strip() else ""
             for r in rows:
                 flags = str(r.get("validation_flags") or "")
                 odoc = str(r.get("original_doc_submitted") or "")
                 aad = str(r.get("aadhar_no") or "")
                 pan = str(r.get("pan_no") or "")
                 uan = str(r.get("uan_no") or "")
+                if f_iso or t_iso:
+                    doj_iso = parse_dmy_to_iso(str(r.get("doj") or "")) or str(r.get("doj") or "")[:10]
+                    if not doj_iso or (f_iso and doj_iso < f_iso) or (t_iso and doj_iso > t_iso):
+                        continue
                 if flt == "Validation Issues" and not flags:
                     continue
                 if flt == "Pending Original Docs" and (not odoc or "return" in odoc.lower()):
@@ -12216,6 +12303,8 @@ document.getElementById("btnCopy").addEventListener("click", function(){
 
         cb_hr.bind("<<ComboboxSelected>>", _reload_hr_comp)
         v_hr_q.trace_add("write", lambda *_: _reload_hr_comp())
+        hr_dt_apply_btn.configure(command=_reload_hr_comp)
+        hr_dt_clr_btn.configure(command=lambda: (v_hr_from.set(""), v_hr_to.set(""), _reload_hr_comp()))
 
         def _get_due_target_rows(kind: str, require_checked: bool = False) -> list[dict]:
             is_rev = kind == "review_due"
