@@ -112,6 +112,7 @@ from attendance_db import (
     post_monthly_loan_deductions,
     publish_app_release_to_db,
     query_final_attendance_summary,
+    recalculate_all_salary_loans,
     record_employee_transfer,
     record_salary_loan_payment,
     release_action_lock,
@@ -14403,6 +14404,7 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         ttk.Button(act, text="Foreclose / Settle", style="Secondary.TButton", command=self._foreclose_selected_loan).pack(side="left", padx=(0, 5))
         ttk.Button(act, text="Undo Last Payment", style="Secondary.TButton", command=self._undo_last_loan_payment).pack(side="left", padx=(0, 5))
         ttk.Button(act, text="Attach Agreement...", style="Secondary.TButton", command=self._attach_loan_agreement).pack(side="left", padx=(0, 5))
+        ttk.Button(act, text="Recalculate All Loans", style="Secondary.TButton", command=self._recalculate_all_loans_ui).pack(side="left", padx=(0, 5))
         ttk.Button(act, text="Delete Loan", style="Danger.TButton", command=self._delete_selected_loan).pack(side="right")
 
         act2 = ttk.Frame(act_wrap, style="Card.TFrame")
@@ -15726,6 +15728,33 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         self._audit("LOAN_NOC_PDF", "Salary Loan", f"#{loan_id}", out_p)
         if messagebox.askyesno("NOC Generated", f"Saved NOC PDF to:\n{out_p}\n\nOpen now?"):
             self._open_path(out_p)
+
+    def _recalculate_all_loans_ui(self) -> None:
+        if not messagebox.askyesno(
+            "Recalculate All Loans",
+            "Recalculate all salary loan records?\n\n"
+            "This will replay all posted payments, update interest/principal splits, "
+            "normalize 0% interest loans to 'none', and refresh remaining balances & statuses.",
+            parent=self,
+        ):
+            return
+        try:
+            res = recalculate_all_salary_loans()
+            self._audit(
+                "LOANS_RECALCULATED_ALL", "Salary Loan", "ALL",
+                f"loans={res['total_loans']}, pays={res['payments_recalculated']}, updated={res['balances_updated']}, completed={res['newly_completed']}",
+            )
+            self._refresh_salary_loans()
+            messagebox.showinfo(
+                "Recalculation Complete",
+                f"Loans recalculated: {res['total_loans']}\n"
+                f"Payments replayed: {res['payments_recalculated']}\n"
+                f"Balances updated: {res['balances_updated']}\n"
+                f"Newly marked Completed: {res['newly_completed']}",
+                parent=self,
+            )
+        except Exception as exc:
+            messagebox.showerror("Recalculation Error", str(exc), parent=self)
 
     def _open_edit_loan_dialog(self, loan_id: int) -> None:
         loan = get_salary_loan(int(loan_id))

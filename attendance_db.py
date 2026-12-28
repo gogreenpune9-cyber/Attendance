@@ -6420,6 +6420,76 @@ def update_salary_loan(
         conn.close()
 
 
+def recalculate_all_salary_loans(db_file: Path | None = None) -> dict[str, object]:
+    """Recalculate all salary loans: replay payment splits, normalize 0% interest, and update balances/statuses."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        loans = conn.execute("SELECT * FROM salary_loans ORDER BY id").fetchall()
+        now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+        tot_loans = 0
+        tot_pays = 0
+        bal_changed = 0
+        completed_cnt = 0
+        for loan in loans:
+            lid = int(loan["id"])
+            tot_loans += 1
+            pri = round(float(loan["principal"] or 0.0), 2)
+            rate = round(max(0.0, float(loan["interest_rate"] or 0.0)), 4)
+            itype = str(loan["interest_type"] or "none").strip().lower()
+            if itype not in ("none", "flat", "reducing") or rate <= 0.0:
+                rate = 0.0
+                itype = "none"
+            old_rem = round(float(loan["remaining_principal"] or 0.0), 2)
+            old_st = str(loan["status"] or "Active").strip()
+
+            pays = conn.execute(
+                "SELECT id, amount_paid FROM salary_loan_payments WHERE loan_id = ? ORDER BY month_number, id",
+                (lid,),
+            ).fetchall()
+            rem_cur = pri
+            tot_paid = 0.0
+            tot_prin = 0.0
+            tot_int = 0.0
+            for p_row in pays:
+                tot_pays += 1
+                amt = float(p_row["amount_paid"] or 0.0)
+                ip, pp, rem_after = calc_loan_payment_split(amt, rem_cur, pri, rate, itype)
+                conn.execute(
+                    "UPDATE salary_loan_payments SET interest_paid = ?, principal_paid = ?, remaining_principal = ? WHERE id = ?",
+                    (ip, pp, rem_after, int(p_row["id"])),
+                )
+                tot_paid = round(tot_paid + amt, 2)
+                tot_prin = round(tot_prin + pp, 2)
+                tot_int = round(tot_int + ip, 2)
+                rem_cur = rem_after
+            rem_bal = round(max(0.0, rem_cur), 2)
+            new_st = "Completed" if (rem_bal <= 0.01 and old_st == "Active") else old_st
+            if new_st == "Completed" and old_st != "Completed":
+                completed_cnt += 1
+            if abs(rem_bal - old_rem) > 0.01:
+                bal_changed += 1
+            conn.execute(
+                """
+                UPDATE salary_loans
+                   SET interest_type = ?, interest_rate = ?, total_paid = ?,
+                       total_principal_paid = ?, total_interest_paid = ?,
+                       remaining_principal = ?, status = ?, updated_at = ?
+                 WHERE id = ?
+                """,
+                (itype, rate, tot_paid, tot_prin, tot_int, rem_bal, new_st, now_iso, lid),
+            )
+        conn.commit()
+        return {
+            "total_loans": tot_loans,
+            "payments_recalculated": tot_pays,
+            "balances_updated": bal_changed,
+            "newly_completed": completed_cnt,
+        }
+    finally:
+        conn.close()
+
+
 def topup_or_reschedule_salary_loan(
     loan_id: int,
     topup_amount: float = 0.0,
