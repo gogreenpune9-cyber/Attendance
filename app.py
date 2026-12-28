@@ -15731,52 +15731,158 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         loan = get_salary_loan(int(loan_id))
         if not loan:
             return
+        pays = list_salary_loan_payments(int(loan_id))
         dlg = tk.Toplevel(self)
         dlg.title(f"Edit Salary Loan #{loan_id} — {loan['employee_name']}")
-        self._setup_modal_dialog(dlg, width=480, height=340)
+        self._setup_modal_dialog(dlg, width=560, height=540, allow_minmax=True)
         frm = ttk.Frame(dlg, style="Card.TFrame", padding=14)
         frm.pack(fill="both", expand=True)
         frm.columnconfigure(1, weight=1)
 
+        mst = merged_master(self.policy)
+        emp_map: dict[str, tuple[str, str, str, str]] = {}
+        emp_choices: list[str] = []
+        for nid, rec in mst.items():
+            raw_id = str(rec[3] or nid).strip()
+            nm = str(rec[0] or rec[2] or "").strip()
+            cp = str(rec[5] or "").strip()
+            bl = str(rec[7] if len(rec) > 7 else "").strip()
+            disp = f"{raw_id} - {nm}"
+            emp_map[disp] = (raw_id, nm, cp, bl)
+            emp_choices.append(disp)
+        emp_choices.sort()
+        cur_disp = f"{loan.get('emp_id') or ''} - {loan.get('employee_name') or ''}".strip(" -")
+
+        v_emp = tk.StringVar(value=cur_disp)
+        v_eid = tk.StringVar(value=str(loan.get("emp_id") or ""))
+        v_ename = tk.StringVar(value=str(loan.get("employee_name") or ""))
         v_comp = tk.StringVar(value=str(loan.get("company") or ""))
         v_br = tk.StringVar(value=str(loan.get("branch") or ""))
+        v_pri = tk.StringVar(value=f"{float(loan.get('principal') or 0):.2f}")
+        v_itype = tk.StringVar(value=str(loan.get("interest_type") or "none"))
+        v_rate = tk.StringVar(value=f"{float(loan.get('interest_rate') or 0):.2f}")
+        v_ten = tk.StringVar(value=str(int(loan.get("tenure_months") or 12)))
         v_sd = tk.StringVar(value=fmt_dmy(str(loan.get("start_date") or "")))
         v_emi = tk.StringVar(value=f"{float(loan.get('emi_amount') or 0):.2f}")
         v_st = tk.StringVar(value=str(loan.get("status") or "Active"))
         v_rem = tk.StringVar(value=str(loan.get("remarks") or ""))
 
-        ttk.Label(frm, text="Company:", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=4)
-        ttk.Combobox(frm, textvariable=v_comp, values=get_company_codes(include_none=False), state="readonly").grid(row=0, column=1, sticky="ew", padx=6, pady=4)
-        ttk.Label(frm, text="Branch / Location:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
-        self._make_lookup_combo(frm, v_br, "base_location").grid(row=1, column=1, sticky="ew", padx=6, pady=4)
-        ttk.Label(frm, text="Effective Start Date:", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=4)
-        self._make_date_entry(frm, v_sd).grid(row=2, column=1, sticky="ew", padx=6, pady=4)
-        ttk.Label(frm, text="Default Monthly EMI:", style="Card.TLabel").grid(row=3, column=0, sticky="w", pady=4)
-        ttk.Entry(frm, textvariable=v_emi).grid(row=3, column=1, sticky="ew", padx=6, pady=4)
-        ttk.Label(frm, text="Status:", style="Card.TLabel").grid(row=4, column=0, sticky="w", pady=4)
-        ttk.Combobox(frm, textvariable=v_st, values=["Active", "Completed", "Closed"], state="readonly").grid(row=4, column=1, sticky="ew", padx=6, pady=4)
-        ttk.Label(frm, text="Remarks:", style="Card.TLabel").grid(row=5, column=0, sticky="w", pady=4)
-        ttk.Entry(frm, textvariable=v_rem).grid(row=5, column=1, sticky="ew", padx=6, pady=4)
-        ttk.Label(frm, text="Priority: Posted Payment  ->  Month Override  ->  Default EMI", style="Muted.TLabel").grid(row=6, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ttk.Label(frm, text="Employee (Search):", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=4)
+        cb_emp = ttk.Combobox(frm, textvariable=v_emp, values=emp_choices)
+        cb_emp.grid(row=0, column=1, sticky="ew", padx=6, pady=4)
+
+        def _filter_emp(event=None) -> None:
+            if event is not None and event.keysym in ("Up", "Down", "Return", "Escape", "Tab", "Left", "Right"):
+                return
+            qw = v_emp.get().strip().lower().split()
+            cb_emp["values"] = emp_choices if not qw else [c for c in emp_choices if all(w in c.lower() for w in qw)]
+
+        def _on_emp_sel(_e=None) -> None:
+            info = emp_map.get(v_emp.get())
+            if info:
+                v_eid.set(info[0])
+                v_ename.set(info[1])
+                if info[2]:
+                    v_comp.set(info[2])
+                if info[3]:
+                    v_br.set(info[3])
+
+        cb_emp.bind("<KeyRelease>", _filter_emp)
+        cb_emp.bind("<<ComboboxSelected>>", _on_emp_sel)
+
+        ttk.Label(frm, text="Emp ID:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=v_eid).grid(row=1, column=1, sticky="ew", padx=6, pady=4)
+        ttk.Label(frm, text="Employee Name *:", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=v_ename).grid(row=2, column=1, sticky="ew", padx=6, pady=4)
+        ttk.Label(frm, text="Company:", style="Card.TLabel").grid(row=3, column=0, sticky="w", pady=4)
+        ttk.Combobox(frm, textvariable=v_comp, values=get_company_codes(include_none=False), state="readonly").grid(row=3, column=1, sticky="ew", padx=6, pady=4)
+        ttk.Label(frm, text="Branch / Location:", style="Card.TLabel").grid(row=4, column=0, sticky="w", pady=4)
+        self._make_lookup_combo(frm, v_br, "base_location").grid(row=4, column=1, sticky="ew", padx=6, pady=4)
+        ttk.Label(frm, text="Principal Amount *:", style="Card.TLabel").grid(row=5, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=v_pri).grid(row=5, column=1, sticky="ew", padx=6, pady=4)
+        ttk.Label(frm, text="Interest Type:", style="Card.TLabel").grid(row=6, column=0, sticky="w", pady=4)
+        ttk.Combobox(frm, textvariable=v_itype, values=["none", "flat", "reducing"], state="readonly").grid(row=6, column=1, sticky="ew", padx=6, pady=4)
+        ttk.Label(frm, text="Interest Rate (% p.a.):", style="Card.TLabel").grid(row=7, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=v_rate).grid(row=7, column=1, sticky="ew", padx=6, pady=4)
+        ttk.Label(frm, text="Tenure (Months) *:", style="Card.TLabel").grid(row=8, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=v_ten).grid(row=8, column=1, sticky="ew", padx=6, pady=4)
+        ttk.Label(frm, text="Effective Start Date:", style="Card.TLabel").grid(row=9, column=0, sticky="w", pady=4)
+        self._make_date_entry(frm, v_sd).grid(row=9, column=1, sticky="ew", padx=6, pady=4)
+        ttk.Label(frm, text="Default Monthly EMI:", style="Card.TLabel").grid(row=10, column=0, sticky="w", pady=4)
+        emi_f = ttk.Frame(frm, style="Card.TFrame")
+        emi_f.grid(row=10, column=1, sticky="ew", padx=6, pady=4)
+        emi_f.columnconfigure(0, weight=1)
+        ttk.Entry(emi_f, textvariable=v_emi).grid(row=0, column=0, sticky="ew", padx=(0, 6))
+
+        def _auto_emi() -> None:
+            try:
+                p_v = float(v_pri.get().strip() or 0)
+                r_v = float(v_rate.get().strip() or 0)
+                t_v = max(1, int(float(v_ten.get().strip() or 1)))
+                it_v = v_itype.get().strip().lower()
+                if it_v == "none" or r_v <= 0:
+                    r_v = 0.0
+                v_emi.set(f"{calc_loan_emi(p_v, r_v, t_v, it_v):.2f}")
+            except Exception as exc:
+                messagebox.showerror("Invalid Input", str(exc), parent=dlg)
+
+        ttk.Button(emi_f, text="Auto Calc", style="Secondary.TButton", command=_auto_emi).grid(row=0, column=1)
+        ttk.Label(frm, text="Status:", style="Card.TLabel").grid(row=11, column=0, sticky="w", pady=4)
+        ttk.Combobox(frm, textvariable=v_st, values=["Active", "Completed", "Closed"], state="readonly").grid(row=11, column=1, sticky="ew", padx=6, pady=4)
+        ttk.Label(frm, text="Remarks:", style="Card.TLabel").grid(row=12, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=v_rem).grid(row=12, column=1, sticky="ew", padx=6, pady=4)
+        ttk.Label(
+            frm,
+            text=f"Saving will recalculate all {len(pays)} posted payment(s), interest/principal splits & remaining balance.",
+            style="Muted.TLabel",
+        ).grid(row=13, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
         def _save_ed() -> None:
             try:
-                emi_v = float(v_emi.get().strip())
-                update_salary_loan(
-                    loan_id, company=v_comp.get(), branch=v_br.get(),
+                pri_v = float(v_pri.get().strip())
+                rate_v = float(v_rate.get().strip() or 0.0)
+                ten_v = int(float(v_ten.get().strip()))
+                emi_v = float(v_emi.get().strip() or 0.0)
+                it_v = v_itype.get().strip().lower()
+                if it_v == "none" or rate_v <= 0.0:
+                    rate_v = 0.0
+                    it_v = "none"
+                updated = update_salary_loan(
+                    loan_id,
+                    emp_id=v_eid.get().strip(),
+                    employee_name=v_ename.get().strip(),
+                    company=v_comp.get(),
+                    branch=v_br.get(),
+                    principal=pri_v,
+                    interest_type=it_v,
+                    interest_rate=rate_v,
+                    tenure_months=ten_v,
                     start_date=parse_dmy_to_iso(v_sd.get().strip()),
-                    emi_amount=emi_v, status=v_st.get(), remarks=v_rem.get(),
+                    emi_amount=emi_v,
+                    status=v_st.get(),
+                    remarks=v_rem.get(),
+                    recalculate=True,
                 )
-                self._audit("LOAN_UPDATED", "Salary Loan", f"#{loan_id}", f"comp={v_comp.get()}, emi={emi_v}, st={v_st.get()}")
+                self._audit(
+                    "LOAN_UPDATED", "Salary Loan", f"#{loan_id}",
+                    f"emp={v_eid.get().strip()}, pri={pri_v}, itype={it_v}, rate={rate_v}, ten={ten_v}, emi={updated.get('emi_amount')}, rem={updated.get('remaining_principal')}",
+                )
                 dlg.destroy()
                 self._refresh_salary_loans()
+                messagebox.showinfo(
+                    "Loan Updated & Recalculated",
+                    f"Loan #{loan_id} updated.\n"
+                    f"Principal: {float(updated.get('principal') or 0):,.2f}   |   Total Paid: {float(updated.get('total_paid') or 0):,.2f}\n"
+                    f"Remaining Balance: {float(updated.get('remaining_principal') or 0):,.2f}   |   Status: {updated.get('status')}",
+                    parent=self,
+                )
             except Exception as exc:
                 messagebox.showerror("Update Error", str(exc), parent=dlg)
 
         bf = ttk.Frame(frm, style="Card.TFrame")
-        bf.grid(row=7, column=0, columnspan=2, sticky="e", pady=(10, 0))
+        bf.grid(row=14, column=0, columnspan=2, sticky="e", pady=(10, 0))
         ttk.Button(bf, text="Cancel", style="Secondary.TButton", command=dlg.destroy).pack(side="right", padx=(6, 0))
-        ttk.Button(bf, text="Save Changes", style="Primary.TButton", command=_save_ed).pack(side="right")
+        ttk.Button(bf, text="Save & Recalculate", style="Primary.TButton", command=_save_ed).pack(side="right")
 
     def _open_topup_loan_dialog(self, loan_id: int) -> None:
         loan = get_salary_loan(int(loan_id))

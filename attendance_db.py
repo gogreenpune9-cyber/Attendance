@@ -6313,15 +6313,22 @@ def delete_salary_loan(loan_id: int, db_file: Path | None = None) -> int:
 
 def update_salary_loan(
     loan_id: int,
+    emp_id: str | None = None,
+    employee_name: str | None = None,
     company: str | None = None,
     branch: str | None = None,
+    principal: float | None = None,
+    interest_type: str | None = None,
+    interest_rate: float | None = None,
+    tenure_months: int | None = None,
     start_date: str | None = None,
     emi_amount: float | None = None,
     status: str | None = None,
     remarks: str | None = None,
+    recalculate: bool = True,
     db_file: Path | None = None,
 ) -> dict[str, object]:
-    """Update editable metadata fields on a salary loan."""
+    """Update all editable fields on a salary loan and recalculate payment splits & balances."""
     lid = int(loan_id)
     now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
     conn = get_connection(db_file)
@@ -6330,28 +6337,82 @@ def update_salary_loan(
         loan = conn.execute("SELECT * FROM salary_loans WHERE id = ?", (lid,)).fetchone()
         if not loan:
             raise ValueError(f"Loan #{lid} not found.")
-        sets: list[str] = ["updated_at = ?"]
-        args: list[object] = [now_iso]
-        if company is not None:
-            sets.append("company = ?")
-            args.append(company.strip().upper())
-        if branch is not None:
-            sets.append("branch = ?")
-            args.append(branch.strip())
-        if start_date is not None and start_date.strip():
-            sets.append("start_date = ?")
-            args.append(start_date.strip())
-        if emi_amount is not None and float(emi_amount) > 0:
-            sets.append("emi_amount = ?")
-            args.append(round(float(emi_amount), 2))
-        if status is not None and status.strip() in ("Active", "Completed", "Closed"):
-            sets.append("status = ?")
-            args.append(status.strip())
-        if remarks is not None:
-            sets.append("remarks = ?")
-            args.append(remarks.strip())
-        args.append(lid)
-        conn.execute(f"UPDATE salary_loans SET {', '.join(sets)} WHERE id = ?", args)
+
+        new_eid = str(emp_id).strip() if emp_id is not None else str(loan["emp_id"] or "")
+        new_name = str(employee_name).strip() if employee_name is not None else str(loan["employee_name"] or "")
+        if not new_name:
+            raise ValueError("Employee name is required.")
+        new_comp = company.strip().upper() if company is not None else str(loan["company"] or "")
+        new_br = branch.strip() if branch is not None else str(loan["branch"] or "")
+        new_sd = start_date.strip() if (start_date is not None and start_date.strip()) else str(loan["start_date"] or "")
+        new_pri = round(float(principal), 2) if principal is not None else float(loan["principal"] or 0.0)
+        if new_pri <= 0:
+            raise ValueError("Principal amount must be greater than 0.")
+        new_itype = (interest_type.strip().lower() if interest_type is not None else str(loan["interest_type"] or "none"))
+        if new_itype not in ("none", "flat", "reducing"):
+            new_itype = "none"
+        new_rate = round(max(0.0, float(interest_rate)), 4) if interest_rate is not None else float(loan["interest_rate"] or 0.0)
+        if new_itype == "none" or new_rate <= 0.0:
+            new_rate = 0.0
+            if new_itype != "none" and interest_type is not None and interest_rate is not None and float(interest_rate) <= 0.0:
+                new_itype = "none"
+        new_ten = max(1, int(tenure_months)) if tenure_months is not None else max(1, int(loan["tenure_months"] or 1))
+        if emi_amount is not None:
+            new_emi = round(float(emi_amount), 2)
+            if new_emi <= 0:
+                new_emi = calc_loan_emi(new_pri, new_rate, new_ten, new_itype)
+        else:
+            new_emi = float(loan["emi_amount"] or 0.0)
+        new_remk = remarks.strip() if remarks is not None else str(loan["remarks"] or "")
+        req_status = status.strip() if (status is not None and status.strip() in ("Active", "Completed", "Closed")) else str(loan["status"] or "Active")
+
+        tot_paid = float(loan["total_paid"] or 0.0)
+        tot_prin = float(loan["total_principal_paid"] or 0.0)
+        tot_int = float(loan["total_interest_paid"] or 0.0)
+        rem_bal = float(loan["remaining_principal"] or 0.0)
+
+        if recalculate:
+            pays = conn.execute(
+                "SELECT id, amount_paid FROM salary_loan_payments WHERE loan_id = ? ORDER BY month_number, id",
+                (lid,),
+            ).fetchall()
+            rem_cur = new_pri
+            tot_paid = 0.0
+            tot_prin = 0.0
+            tot_int = 0.0
+            for p_row in pays:
+                amt = float(p_row["amount_paid"] or 0.0)
+                ip, pp, rem_after = calc_loan_payment_split(amt, rem_cur, new_pri, new_rate, new_itype)
+                conn.execute(
+                    "UPDATE salary_loan_payments SET interest_paid = ?, principal_paid = ?, remaining_principal = ? WHERE id = ?",
+                    (ip, pp, rem_after, int(p_row["id"])),
+                )
+                tot_paid = round(tot_paid + amt, 2)
+                tot_prin = round(tot_prin + pp, 2)
+                tot_int = round(tot_int + ip, 2)
+                rem_cur = rem_after
+            rem_bal = round(max(0.0, rem_cur), 2)
+            if rem_bal <= 0.01 and req_status == "Active":
+                req_status = "Completed"
+            elif rem_bal > 0.01 and req_status == "Completed" and status is None:
+                req_status = "Active"
+
+        conn.execute(
+            """
+            UPDATE salary_loans
+               SET emp_id = ?, employee_name = ?, company = ?, branch = ?,
+                   principal = ?, interest_type = ?, interest_rate = ?, tenure_months = ?,
+                   emi_amount = ?, start_date = ?, total_paid = ?, total_principal_paid = ?,
+                   total_interest_paid = ?, remaining_principal = ?, status = ?, remarks = ?, updated_at = ?
+             WHERE id = ?
+            """,
+            (
+                new_eid, new_name, new_comp, new_br,
+                new_pri, new_itype, new_rate, new_ten,
+                new_emi, new_sd, tot_paid, tot_prin,
+                tot_int, rem_bal, req_status, new_remk, now_iso, lid,
+            ),
+        )
         conn.commit()
         row = conn.execute("SELECT * FROM salary_loans WHERE id = ?", (lid,)).fetchone()
         return dict(row) if row else {}
