@@ -14735,12 +14735,16 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         self._setup_modal_dialog(dlg, width=700, height=440, allow_minmax=True)
         frm = ttk.Frame(dlg, style="Card.TFrame", padding=12)
         frm.pack(fill="both", expand=True)
+        rate_v = float(loan.get("interest_rate") or 0.0)
+        itype_v = str(loan.get("interest_type") or "none").strip().lower()
+        show_interest = (rate_v > 0.0 and itype_v != "none" and len(pays) > 0)
+        rate_lbl = "Interest: None (0%)" if (rate_v <= 0.0 or itype_v == "none") else f"Rate: {loan['interest_rate']}% ({loan['interest_type']})"
         ttk.Label(
             frm,
             text=(
                 f"Employee: {loan['employee_name']} ({loan.get('emp_id') or '-'})   |   "
                 f"Company: {loan['company']}   |   Branch: {loan['branch'] or '-'}\n"
-                f"Principal: {float(loan['principal']):,.2f}   |   Rate: {loan['interest_rate']}% ({loan['interest_type']})   |   "
+                f"Principal: {float(loan['principal']):,.2f}   |   {rate_lbl}   |   "
                 f"Tenure: {loan['tenure_months']}m   |   EMI: {float(loan['emi_amount']):,.2f}\n"
                 f"Total Paid: {float(loan['total_paid']):,.2f}   |   Remaining: {float(loan['remaining_principal']):,.2f}   |   Status: {loan['status']}"
             ),
@@ -14757,28 +14761,36 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         nb_l.pack(fill="both", expand=True)
         t_ph = ttk.Frame(nb_l, style="Card.TFrame", padding=6)
         nb_l.add(t_ph, text="1. Payment History")
-        tr = ttk.Treeview(t_ph, columns=("mo", "date", "amt", "int", "prin", "rem", "remk"), show="headings", style="Modern.Treeview")
-        for c, h, w in (
+        ph_cols = ("mo", "date", "amt", "int", "prin", "rem", "remk") if show_interest else ("mo", "date", "amt", "prin", "rem", "remk")
+        tr = ttk.Treeview(t_ph, columns=ph_cols, show="headings", style="Modern.Treeview")
+        ph_specs = [
             ("mo", "Mo #", 52), ("date", "Date", 92), ("amt", "Amount Paid", 95),
-            ("int", "Interest", 85), ("prin", "Principal", 85), ("rem", "Remaining", 95), ("remk", "Remarks", 160),
-        ):
+            *((("int", "Interest", 85),) if show_interest else ()),
+            ("prin", "Principal", 85), ("rem", "Remaining", 95), ("remk", "Remarks", 160),
+        ]
+        for c, h, w in ph_specs:
             tr.heading(c, text=h)
             tr.column(c, width=w, anchor="e" if c in ("amt", "int", "prin", "rem") else "center")
         for p in pays:
-            tr.insert("", "end", values=(
+            row_ph = [
                 p["month_number"], fmt_dmy(str(p.get("date_received") or "")),
-                f"{float(p['amount_paid']):,.2f}", f"{float(p['interest_paid']):,.2f}",
+                f"{float(p['amount_paid']):,.2f}",
+                *((f"{float(p['interest_paid']):,.2f}",) if show_interest else ()),
                 f"{float(p['principal_paid']):,.2f}", f"{float(p['remaining_principal']):,.2f}", p.get("remarks", ""),
-            ))
+            ]
+            tr.insert("", "end", values=tuple(row_ph))
         tr.pack(fill="both", expand=True)
 
         t_sc = ttk.Frame(nb_l, style="Card.TFrame", padding=6)
         nb_l.add(t_sc, text="2. Repayment Schedule")
-        tr_s = ttk.Treeview(t_sc, columns=("mo", "due", "emi", "int", "prin", "rem"), show="headings", style="Modern.Treeview")
-        for c, h, w in (
+        sc_cols = ("mo", "due", "emi", "int", "prin", "rem") if show_interest else ("mo", "due", "emi", "prin", "rem")
+        tr_s = ttk.Treeview(t_sc, columns=sc_cols, show="headings", style="Modern.Treeview")
+        sc_specs = [
             ("mo", "Mo #", 55), ("due", "Due Date", 105), ("emi", "EMI", 105),
-            ("int", "Interest", 95), ("prin", "Principal", 95), ("rem", "Remaining", 110),
-        ):
+            *((("int", "Interest", 95),) if show_interest else ()),
+            ("prin", "Principal", 95), ("rem", "Remaining", 110),
+        ]
+        for c, h, w in sc_specs:
             tr_s.heading(c, text=h)
             tr_s.column(c, width=w, anchor="e" if c in ("emi", "int", "prin", "rem") else "center")
         sched = generate_loan_amortization_schedule(
@@ -14786,11 +14798,13 @@ document.getElementById("btnCopy").addEventListener("click", function(){
             str(loan["interest_type"]), str(loan.get("start_date") or ""),
         )
         for s_row in sched:
-            tr_s.insert("", "end", values=(
+            row_sc = [
                 s_row["month_number"], fmt_dmy(str(s_row["due_date"])),
-                f"{float(s_row['emi']):,.2f}", f"{float(s_row['interest']):,.2f}",
+                f"{float(s_row['emi']):,.2f}",
+                *((f"{float(s_row['interest']):,.2f}",) if show_interest else ()),
                 f"{float(s_row['principal']):,.2f}", f"{float(s_row['remaining']):,.2f}",
-            ))
+            ]
+            tr_s.insert("", "end", values=tuple(row_sc))
         tr_s.pack(fill="both", expand=True)
 
         t_ov = ttk.Frame(nb_l, style="Card.TFrame", padding=6)
