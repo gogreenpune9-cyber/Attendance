@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import base64
+import ctypes
+import ctypes.wintypes as wintypes
 import json
 import os
 import shutil
@@ -10,6 +13,57 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from version import APP_VERSION
+
+
+def _dpapi_protect(plain: str) -> str:
+    """Encrypt a secret string using Windows DPAPI (CurrentUser scope). Returns 'dpapi:<b64>'."""
+    if not plain:
+        return ""
+    if plain.startswith("dpapi:"):
+        return plain
+    if os.name != "nt":
+        return plain
+    try:
+        class _BLOB(ctypes.Structure):
+            _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+        raw = plain.encode("utf-8")
+        buf = ctypes.create_string_buffer(raw, len(raw))
+        in_blob = _BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+        out_blob = _BLOB()
+        if ctypes.windll.crypt32.CryptProtectData(ctypes.byref(in_blob), "AttendanceGen", None, None, None, 0, ctypes.byref(out_blob)):
+            try:
+                enc = ctypes.string_at(out_blob.pbData, out_blob.cbData)
+                return "dpapi:" + base64.b64encode(enc).decode("ascii")
+            finally:
+                ctypes.windll.kernel32.LocalFree(out_blob.pbData)
+    except Exception:
+        pass
+    return plain
+
+
+def _dpapi_unprotect(stored: str) -> str:
+    """Decrypt a 'dpapi:<b64>' secret string using Windows DPAPI."""
+    if not stored or not stored.startswith("dpapi:"):
+        return stored or ""
+    if os.name != "nt":
+        return ""
+    try:
+        class _BLOB(ctypes.Structure):
+            _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+        enc = base64.b64decode(stored[6:].encode("ascii"))
+        buf = ctypes.create_string_buffer(enc, len(enc))
+        in_blob = _BLOB(len(enc), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+        out_blob = _BLOB()
+        if ctypes.windll.crypt32.CryptUnprotectData(ctypes.byref(in_blob), None, None, None, None, 0, ctypes.byref(out_blob)):
+            try:
+                return ctypes.string_at(out_blob.pbData, out_blob.cbData).decode("utf-8")
+            finally:
+                ctypes.windll.kernel32.LocalFree(out_blob.pbData)
+    except Exception:
+        return ""
+    return ""
 
 
 @dataclass
@@ -181,7 +235,11 @@ def policy_from_dict(data: object) -> PolicyConfig:
 
 
 def policy_to_dict(cfg: PolicyConfig) -> dict[str, object]:
-    """Serialize a PolicyConfig to a JSON-compatible dictionary, preserving unknown keys."""
+    """Serialize a PolicyConfig to a JSON-compatible dictionary, preserving unknown keys and encrypting SMTP password."""
+    mail_out = dict(cfg.mail_settings) if isinstance(cfg.mail_settings, dict) else {}
+    if mail_out.get("password"):
+        mail_out["password_dpapi"] = _dpapi_protect(str(mail_out["password"]))
+        mail_out.pop("password", None)
     out: dict[str, object] = dict(cfg.extra_json) if cfg.extra_json else {}
     out.update({
         "std_in": cfg.std_in,
@@ -201,7 +259,7 @@ def policy_to_dict(cfg: PolicyConfig) -> dict[str, object]:
         "emp_emails": cfg.emp_emails,
         "public_holidays": sorted(set(cfg.public_holidays)),
         "status_colors": cfg.status_colors,
-        "mail_settings": cfg.mail_settings,
+        "mail_settings": mail_out,
         "last_session": cfg.last_session,
     })
     return out
@@ -220,7 +278,13 @@ def load_config(cfg_file: Path | None = None) -> PolicyConfig:
         if not p.exists():
             return PolicyConfig()
         data = json.loads(p.read_text(encoding="utf-8"))
-        return policy_from_dict(data)
+        cfg = policy_from_dict(data)
+        if isinstance(cfg.mail_settings, dict):
+            dp = str(cfg.mail_settings.get("password_dpapi") or "")
+            if dp:
+                cfg.mail_settings["password"] = _dpapi_unprotect(dp)
+                cfg.mail_settings.pop("password_dpapi", None)
+        return cfg
     except Exception:
         return PolicyConfig()
 

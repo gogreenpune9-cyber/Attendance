@@ -2766,23 +2766,35 @@ def _serialize_permissions(permissions: list[str] | str | None, role: str) -> st
     return ",".join(ordered)
 
 
+_PBKDF2_ITERS = 600_000
+
+
 def _hash_password(password: str, salt: str | None = None) -> str:
-    """Return 'salt$pbkdf2_sha256_hex' for an app user password (empty if blank)."""
+    """Return 'salt$rounds$pbkdf2_sha256_hex' for an app user password (empty if blank)."""
     if not password:
         return ""
     s = salt or secrets.token_hex(16)
-    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), s.encode("utf-8"), 100_000).hex()
-    return f"{s}${dk}"
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), s.encode("utf-8"), _PBKDF2_ITERS).hex()
+    return f"{s}${_PBKDF2_ITERS}${dk}"
 
 
 def _verify_password(password: str, stored_hash: str) -> bool:
-    """Verify a plaintext password against a stored salted PBKDF2 hash (empty hash = no password required)."""
+    """Verify a plaintext password against a stored salted PBKDF2 hash (supports legacy 100k and new 600k formats)."""
     if not stored_hash:
         return (password or "") == ""
-    if "$" not in stored_hash:
+    parts = stored_hash.split("$")
+    if len(parts) == 3:
+        salt, rounds_s, expected = parts
+        try:
+            rounds = int(rounds_s)
+        except ValueError:
+            return False
+    elif len(parts) == 2:
+        salt, expected = parts
+        rounds = 100_000
+    else:
         return False
-    salt, expected = stored_hash.split("$", 1)
-    cand = hashlib.pbkdf2_hmac("sha256", (password or "").encode("utf-8"), salt.encode("utf-8"), 100_000).hex()
+    cand = hashlib.pbkdf2_hmac("sha256", (password or "").encode("utf-8"), salt.encode("utf-8"), rounds).hex()
     return hmac.compare_digest(cand, expected)
 
 
@@ -2822,8 +2834,8 @@ def create_app_user(
     uname = (username or "").strip().lower()
     if not uname or len(uname) < 2:
         raise ValueError("Username must be at least 2 characters.")
-    if not allow_empty_password and (not (password or "") or len(password) < 4):
-        raise ValueError("Password must be at least 4 characters.")
+    if not allow_empty_password and (not (password or "") or len(password) < 10):
+        raise ValueError("Password must be at least 10 characters.")
     rl = (role or "HR").strip()
     if rl not in ("Admin", "HR", "Viewer"):
         rl = "HR"
@@ -3005,8 +3017,8 @@ def reset_app_user_password(
 ) -> bool:
     """Reset an application user's password."""
     uname = (username or "").strip().lower()
-    if not (new_password or "") or len(new_password) < 4:
-        raise ValueError("New password must be at least 4 characters.")
+    if not (new_password or "") or len(new_password) < 10:
+        raise ValueError("New password must be at least 10 characters.")
     now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
     pw_h = _hash_password(new_password)
     conn = get_connection(db_file)
@@ -7292,7 +7304,7 @@ def create_candidate_onboarding_invite(
 ) -> dict[str, object]:
     """Create a unique shareable candidate onboarding token."""
     import secrets
-    token = secrets.token_urlsafe(12)
+    token = secrets.token_urlsafe(24)
     conn = get_connection(db_file)
     conn.row_factory = sqlite3.Row
     try:
@@ -7338,32 +7350,39 @@ def submit_candidate_onboarding(
     conn = get_connection(db_file)
     conn.row_factory = sqlite3.Row
     try:
-        row = conn.execute("SELECT id FROM candidate_onboarding_submissions WHERE token = ?", (tok,)).fetchone()
+        row = conn.execute(
+            "SELECT id, status, created_at FROM candidate_onboarding_submissions WHERE token = ?",
+            (tok,),
+        ).fetchone()
+        if not row:
+            raise ValueError("Invalid or unrecognized onboarding link.")
+        cur_status = str(row["status"] or "")
+        if cur_status != "Pending Link":
+            raise ValueError("This onboarding link has already been submitted.")
+        created_s = str(row["created_at"] or "").strip()
+        if created_s:
+            try:
+                created_dt = dt_mod.datetime.fromisoformat(created_s.replace(" ", "T")[:19])
+                if (dt_mod.datetime.now() - created_dt).total_seconds() > 7 * 86400:
+                    raise ValueError("This onboarding link has expired. Please request a new link from HR.")
+            except ValueError as ve:
+                if "expired" in str(ve).lower():
+                    raise
         now_s = dt_mod.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         cand_nm = str(payload.get("emp_name_aadhar") or payload.get("mis_name") or "").strip()
         cand_em = str(payload.get("email_personal") or payload.get("email_official") or payload.get("email") or "").strip()
         cand_mb = str(payload.get("mobile_personal") or payload.get("mobile_official") or "").strip()
         p_json = json.dumps(payload, ensure_ascii=False)
         d_json = json.dumps(docs or [], ensure_ascii=False)
-        if row:
-            conn.execute(
-                """
-                UPDATE candidate_onboarding_submissions
-                SET candidate_name = ?, email = ?, mobile = ?, status = 'Pending Review',
-                    payload_json = ?, docs_json = ?, submitted_at = ?
-                WHERE token = ?
-                """,
-                (cand_nm, cand_em, cand_mb, p_json, d_json, now_s, tok),
-            )
-        else:
-            conn.execute(
-                """
-                INSERT INTO candidate_onboarding_submissions
-                    (token, candidate_name, email, mobile, status, payload_json, docs_json, submitted_at)
-                VALUES (?, ?, ?, ?, 'Pending Review', ?, ?, ?)
-                """,
-                (tok, cand_nm, cand_em, cand_mb, p_json, d_json, now_s),
-            )
+        conn.execute(
+            """
+            UPDATE candidate_onboarding_submissions
+            SET candidate_name = ?, email = ?, mobile = ?, status = 'Pending Review',
+                payload_json = ?, docs_json = ?, submitted_at = ?
+            WHERE token = ? AND status = 'Pending Link'
+            """,
+            (cand_nm, cand_em, cand_mb, p_json, d_json, now_s, tok),
+        )
         conn.commit()
         out = conn.execute("SELECT * FROM candidate_onboarding_submissions WHERE token = ?", (tok,)).fetchone()
         return dict(out) if out else {"token": tok, "status": "Pending Review"}

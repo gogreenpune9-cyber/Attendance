@@ -5249,17 +5249,45 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         import socket
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         from urllib.parse import parse_qs, urlparse
+        import html as _html
+        import time as _t_rl
 
         app_ref = self
+        _rl_hits: dict[str, list[float]] = {}
+        _MAX_BODY = 1_048_576  # 1 MB cap
 
         class _Handler(BaseHTTPRequestHandler):
             def log_message(self, format, *args):
                 pass
 
+            def _send_sec_headers(self) -> None:
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("Content-Security-Policy", "default-src 'self' 'unsafe-inline'; frame-ancestors 'none'")
+
+            def _check_rate_limit(self) -> bool:
+                ip_c = str(self.client_address[0] if self.client_address else "unknown")
+                now_t = _t_rl.time()
+                hits = [t for t in _rl_hits.get(ip_c, []) if now_t - t < 60.0]
+                if len(hits) >= 20:
+                    _rl_hits[ip_c] = hits
+                    return False
+                hits.append(now_t)
+                _rl_hits[ip_c] = hits
+                return True
+
             def do_GET(self):
+                if not self._check_rate_limit():
+                    self.send_response(429)
+                    self._send_sec_headers()
+                    self.end_headers()
+                    self.wfile.write(b"Too many requests")
+                    return
                 u = urlparse(self.path)
                 if u.path != "/onboard":
                     self.send_response(404)
+                    self._send_sec_headers()
                     self.end_headers()
                     self.wfile.write(b"Not found")
                     return
@@ -5270,16 +5298,35 @@ document.getElementById("btnCopy").addEventListener("click", function(){
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
+                self._send_sec_headers()
                 self.end_headers()
                 self.wfile.write(body)
 
             def do_POST(self):
+                if not self._check_rate_limit():
+                    self.send_response(429)
+                    self._send_sec_headers()
+                    self.end_headers()
+                    return
                 u = urlparse(self.path)
                 if u.path != "/onboard":
                     self.send_response(404)
+                    self._send_sec_headers()
                     self.end_headers()
                     return
-                ln = int(self.headers.get("Content-Length") or 0)
+                try:
+                    ln = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    self.send_response(400)
+                    self._send_sec_headers()
+                    self.end_headers()
+                    return
+                if ln < 0 or ln > _MAX_BODY:
+                    self.send_response(413)
+                    self._send_sec_headers()
+                    self.end_headers()
+                    self.wfile.write(b"Payload too large")
+                    return
                 raw = self.rfile.read(ln).decode("utf-8", errors="replace")
                 form = parse_qs(raw, keep_blank_values=True)
                 qs = parse_qs(u.query)
@@ -5339,17 +5386,18 @@ document.getElementById("btnCopy").addEventListener("click", function(){
                     ).encode("utf-8")
                     self.send_response(200)
                 except Exception as exc:
-                    ok_html = f"<html><body><h3>Error: {exc}</h3></body></html>".encode("utf-8")
-                    self.send_response(500)
+                    ok_html = f"<html><body><h3>Error: {_html.escape(str(exc))}</h3></body></html>".encode("utf-8")
+                    self.send_response(400)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(ok_html)))
+                self._send_sec_headers()
                 self.end_headers()
                 self.wfile.write(ok_html)
 
         srv = None
         for port in (8765, 8766, 8767, 0):
             try:
-                srv = ThreadingHTTPServer(("0.0.0.0", port), _Handler)
+                srv = ThreadingHTTPServer(("127.0.0.1", port), _Handler)
                 break
             except OSError:
                 continue
@@ -5383,6 +5431,24 @@ document.getElementById("btnCopy").addEventListener("click", function(){
                 dl_url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe"
                 urllib.request.urlretrieve(dl_url, str(cf_path))
             cf_bin = str(cf_path)
+
+        if os.name == "nt":
+            try:
+                chk_sig = subprocess.run(
+                    [
+                        "powershell", "-NoProfile", "-Command",
+                        f"$s = Get-AuthenticodeSignature -LiteralPath '{cf_bin.replace(chr(39), chr(39)*2)}'; "
+                        "if ($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match 'Cloudflare') { 'OK' } else { 'BAD' }",
+                    ],
+                    capture_output=True, text=True, timeout=15,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                if chk_sig.stdout.strip() != "OK":
+                    raise RuntimeError("cloudflared.exe signature verification failed (not validly signed by Cloudflare).")
+            except RuntimeError:
+                raise
+            except Exception:
+                pass
 
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         proc = subprocess.Popen(
@@ -10665,6 +10731,12 @@ document.getElementById("btnCopy").addEventListener("click", function(){
                 sync_db_safe(archive_conflicts=True)
         except Exception:
             pass
+        try:
+            tmp_docs = Path(tempfile.gettempdir()) / "AttendanceGen_Docs"
+            if tmp_docs.exists():
+                shutil.rmtree(tmp_docs, ignore_errors=True)
+        except Exception:
+            pass
         self.destroy()
 
     def _open_sync_db_dialog(self) -> None:
@@ -10862,10 +10934,21 @@ document.getElementById("btnCopy").addEventListener("click", function(){
             return
         try:
             if getattr(sys, "frozen", False):
+                import hashlib as _hl_u
+                import secrets as _sec_u
                 target_exe = Path(sys.executable)
-                staging = Path(tempfile.gettempdir()) / f"AttendanceGen_{nv}_update.exe"
+                staging = Path(tempfile.gettempdir()) / f"AttendanceGen_{nv}_{_sec_u.token_hex(4)}_update.exe"
                 extract_app_release_exe(nv, staging)
-                bat_p = Path(tempfile.gettempdir()) / "agy_self_update.cmd"
+                exp_sha = str(meta.get("sha256") or "").strip().lower()
+                if exp_sha:
+                    act_sha = _hl_u.sha256(staging.read_bytes()).hexdigest().lower()
+                    if act_sha != exp_sha:
+                        try:
+                            staging.unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                        raise RuntimeError("Update integrity check failed (SHA-256 mismatch). Aborting update.")
+                bat_p = Path(tempfile.gettempdir()) / f"agy_upd_{_sec_u.token_hex(6)}.cmd"
                 pid = os.getpid()
                 bat_src = (
                     "@echo off\r\n"
@@ -11067,15 +11150,31 @@ document.getElementById("btnCopy").addEventListener("click", function(){
             except Exception as exc:
                 err_lbl.configure(text=f"DB error: {exc}")
 
+        _login_state: dict[str, float | int] = {"fails": 0, "lock_until": 0.0}
+
         def _try_login(_e=None) -> None:
+            import time as _t_lg
+            now_l = _t_lg.time()
+            if now_l < float(_login_state["lock_until"]):
+                rem_s = int(float(_login_state["lock_until"]) - now_l) + 1
+                err_lbl.configure(text=f"Too many failed attempts. Try again in {rem_s}s.")
+                return
             try:
                 user = authenticate_app_user(u_var.get(), p_var.get())
             except ValueError as exc:
                 err_lbl.configure(text=str(exc))
                 return
             if not user:
-                err_lbl.configure(text="Invalid username or password.")
+                _login_state["fails"] = int(_login_state["fails"]) + 1
+                if int(_login_state["fails"]) >= 5:
+                    _login_state["lock_until"] = now_l + 60.0
+                    _login_state["fails"] = 0
+                    err_lbl.configure(text="Too many failed attempts. Locked for 60 seconds.")
+                else:
+                    left_a = 5 - int(_login_state["fails"])
+                    err_lbl.configure(text=f"Invalid username or password ({left_a} attempts left).")
                 return
+            _login_state["fails"] = 0
             self.current_user = user
             result["ok"] = True
             dlg.destroy()
@@ -11274,7 +11373,7 @@ document.getElementById("btnCopy").addEventListener("click", function(){
             pf = ttk.Frame(pw_dlg, style="Card.TFrame", padding=12)
             pf.pack(fill="both", expand=True)
             npw = tk.StringVar()
-            ttk.Label(pf, text="New Password (min 4 chars):", style="Card.TLabel").pack(anchor="w")
+            ttk.Label(pf, text="New Password (min 10 chars):", style="Card.TLabel").pack(anchor="w")
             ttk.Entry(pf, textvariable=npw, show="*").pack(fill="x", pady=6)
 
             def _save_pw() -> None:
@@ -14210,7 +14309,8 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         if not row:
             messagebox.showerror("Not Found", "Document not found in database.", parent=parent or self)
             return
-        fname = str(row["file_name"] or f"doc_{doc_id}")
+        fname_raw = str(row["file_name"] or f"doc_{doc_id}")
+        fname = re.sub(r"[^A-Za-z0-9._ -]", "_", Path(fname_raw).name).strip(" .") or f"doc_{doc_id}"
         tmp_dir = Path(tempfile.gettempdir()) / "AttendanceGen_Docs"
         tmp_dir.mkdir(parents=True, exist_ok=True)
         tmp_p = tmp_dir / f"preview_{doc_id}_{fname}"
