@@ -15000,29 +15000,140 @@ document.getElementById("btnCopy").addEventListener("click", function(){
 
         t_sc = ttk.Frame(nb_l, style="Card.TFrame", padding=6)
         nb_l.add(t_sc, text="2. Repayment Schedule")
-        sc_cols = ("mo", "due", "emi", "int", "prin", "rem") if show_interest else ("mo", "due", "emi", "prin", "rem")
+        sc_cols = ("mo", "due", "emi", "int", "prin", "rem", "note") if show_interest else ("mo", "due", "emi", "prin", "rem", "note")
         tr_s = ttk.Treeview(t_sc, columns=sc_cols, show="headings", style="Modern.Treeview")
         sc_specs = [
-            ("mo", "Mo #", 55), ("due", "Due Date", 105), ("emi", "EMI", 105),
-            *((("int", "Interest", 95),) if show_interest else ()),
-            ("prin", "Principal", 95), ("rem", "Remaining", 110),
+            ("mo", "Mo #", 52), ("due", "Due Date", 100), ("emi", "EMI", 100),
+            *((("int", "Interest", 90),) if show_interest else ()),
+            ("prin", "Principal", 95), ("rem", "Remaining", 105), ("note", "Status / Override", 145),
         ]
         for c, h, w in sc_specs:
             tr_s.heading(c, text=h)
-            tr_s.column(c, width=w, anchor="e" if c in ("emi", "int", "prin", "rem") else "center")
-        sched = generate_loan_amortization_schedule(
-            float(loan["principal"]), float(loan["interest_rate"]), int(loan["tenure_months"]),
-            str(loan["interest_type"]), str(loan.get("start_date") or ""),
-        )
-        for s_row in sched:
-            row_sc = [
-                s_row["month_number"], fmt_dmy(str(s_row["due_date"])),
-                f"{float(s_row['emi']):,.2f}",
-                *((f"{float(s_row['interest']):,.2f}",) if show_interest else ()),
-                f"{float(s_row['principal']):,.2f}", f"{float(s_row['remaining']):,.2f}",
-            ]
-            tr_s.insert("", "end", values=tuple(row_sc))
+            tr_s.column(c, width=w, anchor="e" if c in ("emi", "int", "prin", "rem") else ("center" if c in ("mo", "due") else "w"))
         tr_s.pack(fill="both", expand=True)
+        sched_by_ym: dict[str, dict[str, object]] = {}
+
+        def _reload_schedule() -> None:
+            for iid in tr_s.get_children():
+                tr_s.delete(iid)
+            sched_by_ym.clear()
+            ovrs_map = {str(ov["year_month"]): ov for ov in list_salary_loan_emi_overrides(loan_id=lid)}
+            cur_l = get_salary_loan(lid) or loan
+            base_sched = generate_loan_amortization_schedule(
+                float(cur_l["principal"]), float(cur_l["interest_rate"]), int(cur_l["tenure_months"]),
+                str(cur_l["interest_type"]), str(cur_l.get("start_date") or ""),
+            )
+            rem_run = float(cur_l["principal"])
+            mr_ann = max(0.0, float(cur_l["interest_rate"] or 0.0)) / 12.0 / 100.0
+            it_l = str(cur_l.get("interest_type") or "none").strip().lower()
+            for s_row in base_sched:
+                due_s = str(s_row["due_date"])
+                ym_k = due_s[:7]
+                ov_r = ovrs_map.get(ym_k)
+                if it_l == "none" or mr_ann <= 0.0:
+                    ip_v = 0.0
+                elif it_l == "flat":
+                    ip_v = round(float(cur_l["principal"]) * mr_ann, 2)
+                else:
+                    ip_v = round(rem_run * mr_ann, 2)
+                if ov_r is not None:
+                    ov_amt = round(max(0.0, float(ov_r.get("override_emi") or 0.0)), 2)
+                    rsn_o = str(ov_r.get("reason") or "").strip()
+                    if ov_amt <= 0.0:
+                        ip_disp = 0.0
+                        pp_v = 0.0
+                        emi_v = 0.0
+                        note_s = f"Skipped{': ' + rsn_o if rsn_o else ''}"
+                    else:
+                        ip_disp = ip_v
+                        pp_v = round(min(rem_run, max(0.0, ov_amt - ip_disp)), 2)
+                        emi_v = round(pp_v + ip_disp, 2)
+                        note_s = f"Override{': ' + rsn_o if rsn_o else ''}"
+                else:
+                    ip_disp = float(s_row["interest"])
+                    pp_v = round(min(rem_run, float(s_row["principal"])), 2)
+                    emi_v = round(pp_v + ip_disp, 2)
+                    note_s = "Standard"
+                rem_run = round(max(0.0, rem_run - pp_v), 2)
+                sched_by_ym[ym_k] = {"ym": ym_k, "due_date": due_s, "mo": s_row["month_number"], "emi": emi_v, "is_override": ov_r is not None, "reason": str((ov_r or {}).get("reason") or "")}
+                row_sc = [
+                    s_row["month_number"], fmt_dmy(due_s),
+                    f"{emi_v:,.2f}",
+                    *((f"{ip_disp:,.2f}",) if show_interest else ()),
+                    f"{pp_v:,.2f}", f"{rem_run:,.2f}", note_s,
+                ]
+                tr_s.insert("", "end", iid=ym_k, values=tuple(row_sc))
+            self._apply_tree_grid_stripes(tr_s)
+
+        def _edit_sched_month(_e=None) -> None:
+            sel = tr_s.selection()
+            if not sel:
+                messagebox.showwarning("Select Month", "Select a schedule month row to edit.", parent=dlg)
+                return
+            ym_k = sel[0]
+            info = sched_by_ym.get(ym_k)
+            if not info:
+                return
+            uname_s = str((self.current_user or {}).get("username") or "User")
+            sdlg = tk.Toplevel(dlg)
+            sdlg.title(f"Edit Schedule EMI — Loan #{lid} ({ym_k})")
+            self._setup_modal_dialog(sdlg, width=420, height=200)
+            sf = ttk.Frame(sdlg, style="Card.TFrame", padding=14)
+            sf.pack(fill="both", expand=True)
+            sf.columnconfigure(1, weight=1)
+            v_sem = tk.StringVar(value=f"{float(info['emi']):.2f}")
+            v_srs = tk.StringVar(value=str(info.get("reason") or ""))
+            ttk.Label(sf, text=f"Month: {ym_k} (Mo #{info['mo']})", style="Card.TLabel", font=("Segoe UI", 9, "bold")).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+            ttk.Label(sf, text="EMI Amount (0 = Skip):", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
+            ttk.Entry(sf, textvariable=v_sem).grid(row=1, column=1, sticky="ew", padx=6, pady=4)
+            ttk.Label(sf, text="Reason / Note:", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=4)
+            ttk.Entry(sf, textvariable=v_srs).grid(row=2, column=1, sticky="ew", padx=6, pady=4)
+
+            def _save_sm() -> None:
+                try:
+                    nv = max(0.0, float(v_sem.get().strip() or 0.0))
+                    set_salary_loan_emi_override(lid, ym_k, nv, reason=v_srs.get().strip(), updated_by=uname_s)
+                    sdlg.destroy()
+                    _reload_schedule()
+                    _reload_ovrs()
+                except Exception as exc:
+                    messagebox.showerror("Edit Error", str(exc), parent=sdlg)
+
+            bfs = ttk.Frame(sf, style="Card.TFrame")
+            bfs.grid(row=3, column=0, columnspan=2, sticky="e", pady=(10, 0))
+            ttk.Button(bfs, text="Cancel", style="Secondary.TButton", command=sdlg.destroy).pack(side="right", padx=(6, 0))
+            ttk.Button(bfs, text="Save Month EMI", style="Primary.TButton", command=_save_sm).pack(side="right")
+
+        def _skip_sched_month() -> None:
+            sel = tr_s.selection()
+            if not sel:
+                messagebox.showwarning("Select Month", "Select a schedule month row to skip/delete.", parent=dlg)
+                return
+            ym_k = sel[0]
+            if not messagebox.askyesno("Skip / Delete Month", f"Skip EMI for {ym_k} on Loan #{lid}?\n(Sets effective EMI for {ym_k} to 0.00.)", parent=dlg):
+                return
+            uname_s = str((self.current_user or {}).get("username") or "User")
+            set_salary_loan_emi_override(lid, ym_k, 0.0, reason="Skipped from Schedule", updated_by=uname_s)
+            _reload_schedule()
+            _reload_ovrs()
+
+        def _reset_sched_month() -> None:
+            sel = tr_s.selection()
+            if not sel:
+                messagebox.showwarning("Select Month", "Select a schedule month row to reset.", parent=dlg)
+                return
+            ym_k = sel[0]
+            delete_salary_loan_emi_override(lid, ym_k)
+            _reload_schedule()
+            _reload_ovrs()
+
+        tr_s.bind("<Double-1>", _edit_sched_month)
+        sc_bf = ttk.Frame(t_sc, style="Card.TFrame")
+        sc_bf.pack(fill="x", pady=(6, 0))
+        ttk.Button(sc_bf, text="Edit Selected Month EMI...", style="Primary.TButton", command=_edit_sched_month).pack(side="left", padx=(0, 6))
+        ttk.Button(sc_bf, text="Delete / Skip Month", style="Danger.TButton", command=_skip_sched_month).pack(side="left", padx=(0, 6))
+        ttk.Button(sc_bf, text="Reset to Default", style="Secondary.TButton", command=_reset_sched_month).pack(side="left")
+        _reload_schedule()
 
         t_ov = ttk.Frame(nb_l, style="Card.TFrame", padding=6)
         nb_l.add(t_ov, text="3. Effective-Month EMI / Skip")
@@ -15080,6 +15191,7 @@ document.getElementById("btnCopy").addEventListener("click", function(){
             res_o = set_salary_loan_emi_override(lid, ym_in.strip(), amt_in, reason=rsn_in, updated_by=uname)
             self._audit("LOAN_EMI_OVERRIDE", "Salary Loan", f"#{lid}", f"ym={res_o['year_month']}, emi={res_o['override_emi']}, reason={rsn_in}")
             _reload_ovrs()
+            _reload_schedule()
             self._refresh_salary_loans()
 
         def _del_ovr() -> None:
@@ -15090,6 +15202,7 @@ document.getElementById("btnCopy").addEventListener("click", function(){
             delete_salary_loan_emi_override(lid, ym_d)
             self._audit("LOAN_EMI_OVERRIDE_DEL", "Salary Loan", f"#{lid}", f"ym={ym_d}")
             _reload_ovrs()
+            _reload_schedule()
             self._refresh_salary_loans()
 
         ov_bf = ttk.Frame(t_ov, style="Card.TFrame")
