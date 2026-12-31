@@ -6967,6 +6967,25 @@ document.getElementById("btnCopy").addEventListener("click", function(){
             px = max(0, (sw - w) // 2)
             py = max(0, (sh - h) // 2)
             dlg.geometry(f"{w}x{h}+{px}+{py}")
+
+        def _auto_fit_dialog() -> None:
+            try:
+                if not dlg.winfo_exists():
+                    return
+                dlg.update_idletasks()
+                req_w = dlg.winfo_reqwidth() + 28
+                req_h = dlg.winfo_reqheight() + 24
+                tgt_w = min(max(int(width or 0), req_w), sw - 40)
+                tgt_h = min(max(int(height or 0), req_h), sh - 70)
+                if tgt_w > dlg.winfo_width() or tgt_h > dlg.winfo_height():
+                    px_f = max(0, (sw - tgt_w) // 2)
+                    py_f = max(0, (sh - tgt_h) // 2)
+                    dlg.geometry(f"{tgt_w}x{tgt_h}+{px_f}+{py_f}")
+                dlg.minsize(min(tgt_w, sw - 60), min(tgt_h, sh - 90))
+            except Exception:
+                pass
+
+        dlg.after_idle(_auto_fit_dialog)
         if allow_minmax:
             dlg.resizable(True, True)
             return
@@ -15863,7 +15882,7 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         pays = list_salary_loan_payments(int(loan_id))
         dlg = tk.Toplevel(self)
         dlg.title(f"Edit Salary Loan #{loan_id} — {loan['employee_name']}")
-        self._setup_modal_dialog(dlg, width=560, height=540, allow_minmax=True)
+        self._setup_modal_dialog(dlg, width=580, height=620, allow_minmax=True)
         frm = ttk.Frame(dlg, style="Card.TFrame", padding=14)
         frm.pack(fill="both", expand=True)
         frm.columnconfigure(1, weight=1)
