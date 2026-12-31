@@ -96,7 +96,7 @@ Central HR Master, Onboarding, Reviews, Transfers, and Manpower Analytics:
    - **Personal Data Form (.pdf)...**: Generate a pre-filled EPIF PDF from Master/Excel.
    - **Candidate Onboarding Link...**: Share an onboarding form via WhatsApp/Email and review/approve candidate submissions into the DB.
 4. **HR Actions & Reports**:
-   - **Reviews & Confirmations...**: Track 3M/6M reviews & confirmations, attach review PDFs, and send reminder emails.
+   - **Reviews & Confirmations...**: Track 3M/6M reviews & confirmations, filter by **calendar date ranges** across all 4 tabs, attach review PDFs, and send reminder emails.
    - **Internship Alerts...**: View upcoming/overdue internship completions and send email alerts.
    - **Transfer Employee...**: Record transfers (Company/Dept/Location/Region/Manager/Designation) with history.
    - **Custom Report (.xlsx)...**: Build custom filtered Excel exports.
@@ -153,19 +153,28 @@ Review, comment, upload, download, and lock monthly attendance:
 ---
 
 ### Tab `11. Employee Documents`
-1. Select an employee to upload, preview, download, or delete HR documents (Offer, Appointment, Confirmation, Experience, Relieving Letters, Aadhar, PAN, Marriage Certificate, Photo) stored securely in `attendance.db`.
+1. **Individual Upload**: Select an employee to upload, preview, download, or delete HR documents (Offer, Appointment, Confirmation, Experience, Relieving Letters, Aadhar, PAN, Marriage Certificate, Photo) stored securely in `attendance.db`.
+2. **Bulk Upload**: Use **Bulk Upload Documents...** to upload multiple files at once, search employees by **partial Name/ID**, and bulk-assign documents to the matched employee(s).
 
 ---
 
 ### Tab `12. Salary Loan`
 Manage employee salary loans/advances, schedules, EMIs, and recoveries:
 1. **+ Add New Loan**: Enter employee, Principal, Interest % (`Flat` / `Reducing` / `No Interest`), Tenure, EMI, and Start Date.
-2. **Month-wise Pending Deductions (`Month-wise Outstanding & EMI Due...`)**:
+2. **Edit & Recalculate Loans**:
+   - Click **Edit Loan Details...** (inside **View / Schedule**) to edit any loan field with automatic recalculation of all payment splits and balances on save.
+   - Click **Recalculate All Loans** on the Tab 12 toolbar to recompute splits and balances across every loan record.
+3. **View / Schedule** (4 sub-tabs):
+   - **`1. Payment History`**: Shows recorded payments (the `Interest` column is hidden automatically for interest-free loans or loans with no payments). Double-click a row or use **Edit Selected Payment...** / **Delete Selected Payment** to modify or remove a payment and automatically recalculate balances.
+   - **`2. Repayment Schedule`**: Shows dynamic override-aware rows with a **`Status / Override`** column (`Standard`, `Override`, or `Skipped`). Double-click a month or use **Edit Selected Month EMI...**, **Delete / Skip Month**, and **Reset to Default** (stays synced two-way with **`3. Effective-Month EMI / Skip`**).
+   - **`3. Effective-Month EMI / Skip`**: Manage moratorium/custom monthly EMIs (changes automatically refresh **`2. Repayment Schedule`**).
+   - **`4. Agreements / Docs`**: View, download, and attach loan agreements and supporting documents.
+4. **Month-wise Pending Deductions (`Month-wise Outstanding & EMI Due...`)**:
    - Defaults to the **previous month** during days `1–15` (e.g., Dec deductions while finalising Jan) with **`Only Pending (Unpaid in Month)`** checked.
    - Click the inline **`Push`** button in front of any employee row to immediately record that month's EMI deduction (or **Push All Due...** / **Edit EMI...** / **Download Excel (.xlsx)...**).
    - For manual/custom amounts, use **Record Payment** on Tab 12.
-3. **Statements, NOC & Bulk Tools**:
-   - **View / Schedule**, **Foreclose / Settle**, **Undo Last Payment**, **Attach Agreement...**, **Alerts / Aging**, **By Employee**, **Generate NOC PDF...**, **Statement PDF...**, **Send Statement Mail**, **Monthwise Template / Import Monthwise**, **Export/Import Recovery**, and **Export Company PDF...**.
+5. **Statements, NOC & Bulk Tools**:
+   - **Foreclose / Settle**, **Undo Last Payment**, **Attach Agreement...**, **Alerts / Aging**, **By Employee**, **Generate NOC PDF...**, **Statement PDF...**, **Send Statement Mail**, **Monthwise Template / Import Monthwise**, **Export/Import Recovery**, and **Export Company PDF...**.
 
 ---
 

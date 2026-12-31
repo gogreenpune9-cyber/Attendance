@@ -19,3 +19,16 @@
   - Added `Sync DB...` access across all tabs/dialogs, automatic conflict archiving (`backups/conflicts/`), and wait-on-busy `sync_db_safe(..., wait_seconds=30.0)`.
   - Live partial search (by Emp ID or Name) enabled across all dropdowns, lookup combos, and search bars.
   - Pure-Python `.xls` reading via `xlrd`, Updated Records day-column fix, PyInstaller `_MEIPASS2` cleanup on self-update restart, wait-on-busy **Push Update**, and periodic background auto-update detection after DB sync.
+
+## Recent Updates (Dec 2026)
+- **Salary Loan Enhancements (`12. Salary Loan`)**:
+  - **Full Loan Editing & Recalculation**: All loan fields are editable in **Edit Loan Details...** with automatic recalculation on save, plus a **Recalculate All Loans** toolbar button.
+  - **Payment History Editing (`1. Payment History`)**: Added **Edit Selected Payment...** (and double-click edit) and **Delete Selected Payment** with automatic principal/interest/remaining balance recalculation.
+  - **Repayment Schedule Editing (`2. Repayment Schedule`)**: Added dynamic override-aware schedule display with **`Status / Override`** column (`Standard`, `Override`, `Skipped`), **Edit Selected Month EMI...**, **Delete / Skip Month**, and **Reset to Default**, synced two-way with **`3. Effective-Month EMI / Skip`**.
+  - **Interest Display Fix**: The `Interest` column in Loan Details is now shown only when `interest_rate > 0` and payments exist.
+- **Bulk Document Upload (`11. Employee Documents`)**: Added **Bulk Upload Documents...** with partial Name/ID search and bulk employee assignment.
+- **HR Reviews Date Range Filters**: Added calendar date range pickers to all 4 tabs in **HR Reviews & Confirmations**.
+- **Monthly Grace Limit Fix**: Enforced the monthly grace-late allowance (`3/month`) strictly across weekly and partial attendance updates before marking `LM`.
+- **GUI & Security Hardening**:
+  - Automatic DPI-scaled modal dialog sizing (`_auto_fit_dialog`) so sub-forms fit cleanly without clipping.
+  - Security hardening: DPAPI-encrypted SMTP credentials, 600k-iteration PBKDF2 hashing with minimum 10-character passwords and login lockout, hardened onboarding server, SHA-256 updater integrity check, `cloudflared.exe` signature verification, and temp file cleanup.
