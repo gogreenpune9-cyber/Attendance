@@ -46,6 +46,7 @@ from attendance_db import (
     delete_hr_review_form,
     delete_master_employees_db,
     delete_salary_loan,
+    delete_salary_loan_payment,
     detect_nextcloud_db_conflicts,
     export_db_bundle,
     extract_app_release_exe,
@@ -130,6 +131,7 @@ from attendance_db import (
     sync_regional_manager_to_employees,
     topup_or_reschedule_salary_loan,
     update_salary_loan,
+    update_salary_loan_payment,
     sync_db_safe,
     sync_deviations_from_attendance,
     undo_last_salary_loan_payment,
@@ -14859,19 +14861,22 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         rate_v = float(loan.get("interest_rate") or 0.0)
         itype_v = str(loan.get("interest_type") or "none").strip().lower()
         show_interest = (rate_v > 0.0 and itype_v != "none" and len(pays) > 0)
-        rate_lbl = "Interest: None (0%)" if (rate_v <= 0.0 or itype_v == "none") else f"Rate: {loan['interest_rate']}% ({loan['interest_type']})"
-        ttk.Label(
-            frm,
-            text=(
-                f"Employee: {loan['employee_name']} ({loan.get('emp_id') or '-'})   |   "
-                f"Company: {loan['company']}   |   Branch: {loan['branch'] or '-'}\n"
-                f"Principal: {float(loan['principal']):,.2f}   |   {rate_lbl}   |   "
-                f"Tenure: {loan['tenure_months']}m   |   EMI: {float(loan['emi_amount']):,.2f}\n"
-                f"Total Paid: {float(loan['total_paid']):,.2f}   |   Remaining: {float(loan['remaining_principal']):,.2f}   |   Status: {loan['status']}"
-            ),
-            style="Card.TLabel",
-            justify="left",
-        ).pack(anchor="w", pady=(0, 6))
+        v_hdr_sum = tk.StringVar()
+
+        def _set_hdr_text(l_rec: dict[str, object]) -> None:
+            rv = float(l_rec.get("interest_rate") or 0.0)
+            itv = str(l_rec.get("interest_type") or "none").strip().lower()
+            rlbl = "Interest: None (0%)" if (rv <= 0.0 or itv == "none") else f"Rate: {l_rec['interest_rate']}% ({l_rec['interest_type']})"
+            v_hdr_sum.set(
+                f"Employee: {l_rec['employee_name']} ({l_rec.get('emp_id') or '-'})   |   "
+                f"Company: {l_rec['company']}   |   Branch: {l_rec['branch'] or '-'}\n"
+                f"Principal: {float(l_rec['principal']):,.2f}   |   {rlbl}   |   "
+                f"Tenure: {l_rec['tenure_months']}m   |   EMI: {float(l_rec['emi_amount']):,.2f}\n"
+                f"Total Paid: {float(l_rec['total_paid']):,.2f}   |   Remaining: {float(l_rec['remaining_principal']):,.2f}   |   Status: {l_rec['status']}"
+            )
+
+        _set_hdr_text(loan)
+        ttk.Label(frm, textvariable=v_hdr_sum, style="Card.TLabel", justify="left").pack(anchor="w", pady=(0, 6))
         hdr_btns = ttk.Frame(frm, style="Card.TFrame")
         hdr_btns.pack(fill="x", pady=(0, 6))
         ttk.Button(hdr_btns, text="Edit Loan Details...", style="Secondary.TButton", command=lambda: (dlg.destroy(), self._open_edit_loan_dialog(lid))).pack(side="left", padx=(0, 6))
@@ -14892,15 +14897,106 @@ document.getElementById("btnCopy").addEventListener("click", function(){
         for c, h, w in ph_specs:
             tr.heading(c, text=h)
             tr.column(c, width=w, anchor="e" if c in ("amt", "int", "prin", "rem") else "center")
-        for p in pays:
-            row_ph = [
-                p["month_number"], fmt_dmy(str(p.get("date_received") or "")),
-                f"{float(p['amount_paid']):,.2f}",
-                *((f"{float(p['interest_paid']):,.2f}",) if show_interest else ()),
-                f"{float(p['principal_paid']):,.2f}", f"{float(p['remaining_principal']):,.2f}", p.get("remarks", ""),
-            ]
-            tr.insert("", "end", values=tuple(row_ph))
         tr.pack(fill="both", expand=True)
+        pays_by_id: dict[str, dict[str, object]] = {}
+
+        def _reload_payments() -> None:
+            for iid in tr.get_children():
+                tr.delete(iid)
+            pays_by_id.clear()
+            cur_pays = list_salary_loan_payments(lid)
+            for p in cur_pays:
+                pid_s = str(p["id"])
+                pays_by_id[pid_s] = p
+                row_ph = [
+                    p["month_number"], fmt_dmy(str(p.get("date_received") or "")),
+                    f"{float(p['amount_paid']):,.2f}",
+                    *((f"{float(p['interest_paid']):,.2f}",) if show_interest else ()),
+                    f"{float(p['principal_paid']):,.2f}", f"{float(p['remaining_principal']):,.2f}", p.get("remarks", ""),
+                ]
+                tr.insert("", "end", iid=pid_s, values=tuple(row_ph))
+            self._apply_tree_grid_stripes(tr)
+
+        def _edit_selected_payment(_e=None) -> None:
+            sel = tr.selection()
+            if not sel:
+                messagebox.showwarning("Select Payment", "Select a recorded payment row to edit.", parent=dlg)
+                return
+            p_rec = pays_by_id.get(sel[0])
+            if not p_rec:
+                return
+            pid = int(p_rec["id"])
+            pdlg = tk.Toplevel(dlg)
+            pdlg.title(f"Edit Payment — Loan #{lid} (Mo #{p_rec['month_number']})")
+            self._setup_modal_dialog(pdlg, width=440, height=260)
+            pfrm = ttk.Frame(pdlg, style="Card.TFrame", padding=14)
+            pfrm.pack(fill="both", expand=True)
+            pfrm.columnconfigure(1, weight=1)
+            v_mo = tk.StringVar(value=str(int(p_rec["month_number"])))
+            v_amt = tk.StringVar(value=f"{float(p_rec['amount_paid']):.2f}")
+            v_dt = tk.StringVar(value=fmt_dmy(str(p_rec.get("date_received") or "")))
+            v_rmk = tk.StringVar(value=str(p_rec.get("remarks") or ""))
+
+            ttk.Label(pfrm, text="Month # *:", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=4)
+            ttk.Entry(pfrm, textvariable=v_mo).grid(row=0, column=1, sticky="ew", padx=6, pady=4)
+            ttk.Label(pfrm, text="Amount Paid *:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
+            ttk.Entry(pfrm, textvariable=v_amt).grid(row=1, column=1, sticky="ew", padx=6, pady=4)
+            ttk.Label(pfrm, text="Date Received:", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=4)
+            self._make_date_entry(pfrm, v_dt).grid(row=2, column=1, sticky="ew", padx=6, pady=4)
+            ttk.Label(pfrm, text="Remarks:", style="Card.TLabel").grid(row=3, column=0, sticky="w", pady=4)
+            ttk.Entry(pfrm, textvariable=v_rmk).grid(row=3, column=1, sticky="ew", padx=6, pady=4)
+
+            def _save_pay() -> None:
+                try:
+                    mo_v = int(v_mo.get().strip())
+                    amt_v = float(v_amt.get().strip())
+                    dt_iso = parse_dmy_to_iso(v_dt.get().strip())
+                    upd_l = update_salary_loan_payment(pid, mo_v, amt_v, dt_iso, v_rmk.get().strip())
+                    self._audit("LOAN_PAYMENT_EDITED", "Salary Loan", f"#{lid} pay#{pid}", f"mo={mo_v}, amt={amt_v}, dt={dt_iso}")
+                    pdlg.destroy()
+                    _set_hdr_text(upd_l)
+                    _reload_payments()
+                    self._refresh_salary_loans()
+                except Exception as exc:
+                    messagebox.showerror("Edit Payment Error", str(exc), parent=pdlg)
+
+            bf_p = ttk.Frame(pfrm, style="Card.TFrame")
+            bf_p.grid(row=4, column=0, columnspan=2, sticky="e", pady=(10, 0))
+            ttk.Button(bf_p, text="Cancel", style="Secondary.TButton", command=pdlg.destroy).pack(side="right", padx=(6, 0))
+            ttk.Button(bf_p, text="Save & Recalculate", style="Primary.TButton", command=_save_pay).pack(side="right")
+
+        def _delete_selected_payment() -> None:
+            sel = tr.selection()
+            if not sel:
+                messagebox.showwarning("Select Payment", "Select a recorded payment row to delete.", parent=dlg)
+                return
+            p_rec = pays_by_id.get(sel[0])
+            if not p_rec:
+                return
+            pid = int(p_rec["id"])
+            if not messagebox.askyesno(
+                "Delete Payment",
+                f"Delete payment Mo #{p_rec['month_number']} ({float(p_rec['amount_paid']):,.2f}) from Loan #{lid}?\n\n"
+                "Remaining balances will be recalculated automatically.",
+                parent=dlg,
+            ):
+                return
+            try:
+                upd_l = delete_salary_loan_payment(pid)
+                self._audit("LOAN_PAYMENT_DELETED", "Salary Loan", f"#{lid} pay#{pid}", f"mo={p_rec['month_number']}, amt={p_rec['amount_paid']}")
+                _set_hdr_text(upd_l)
+                _reload_payments()
+                self._refresh_salary_loans()
+            except Exception as exc:
+                messagebox.showerror("Delete Error", str(exc), parent=dlg)
+
+        tr.bind("<Double-1>", _edit_selected_payment)
+        ph_bf = ttk.Frame(t_ph, style="Card.TFrame")
+        ph_bf.pack(fill="x", pady=(6, 0))
+        ttk.Button(ph_bf, text="Edit Selected Payment...", style="Primary.TButton", command=_edit_selected_payment).pack(side="left", padx=(0, 6))
+        ttk.Button(ph_bf, text="Delete Selected Payment", style="Danger.TButton", command=_delete_selected_payment).pack(side="left")
+        ttk.Label(ph_bf, text="Tip: Double-click any payment row to edit & recalculate.", style="Muted.TLabel").pack(side="left", padx=(10, 0))
+        _reload_payments()
 
         t_sc = ttk.Frame(nb_l, style="Card.TFrame", padding=6)
         nb_l.add(t_sc, text="2. Repayment Schedule")

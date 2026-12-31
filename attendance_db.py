@@ -6311,6 +6311,114 @@ def record_salary_loan_payment(
         conn.close()
 
 
+def _recalc_single_loan_conn(conn: sqlite3.Connection, loan_id: int) -> dict[str, object]:
+    """Replay all payments for a single loan on an open connection and update summary columns."""
+    lid = int(loan_id)
+    loan = conn.execute("SELECT * FROM salary_loans WHERE id = ?", (lid,)).fetchone()
+    if not loan:
+        raise ValueError(f"Loan #{lid} not found.")
+    pri = round(float(loan["principal"] or 0.0), 2)
+    rate = round(max(0.0, float(loan["interest_rate"] or 0.0)), 4)
+    itype = str(loan["interest_type"] or "none").strip().lower()
+    if itype not in ("none", "flat", "reducing") or rate <= 0.0:
+        rate = 0.0
+        itype = "none"
+    old_st = str(loan["status"] or "Active").strip()
+    pays = conn.execute(
+        "SELECT id, amount_paid FROM salary_loan_payments WHERE loan_id = ? ORDER BY month_number, id",
+        (lid,),
+    ).fetchall()
+    rem_cur = pri
+    tot_paid = 0.0
+    tot_prin = 0.0
+    tot_int = 0.0
+    for p_row in pays:
+        amt = float(p_row["amount_paid"] or 0.0)
+        ip, pp, rem_after = calc_loan_payment_split(amt, rem_cur, pri, rate, itype)
+        conn.execute(
+            "UPDATE salary_loan_payments SET interest_paid = ?, principal_paid = ?, remaining_principal = ? WHERE id = ?",
+            (ip, pp, rem_after, int(p_row["id"])),
+        )
+        tot_paid = round(tot_paid + amt, 2)
+        tot_prin = round(tot_prin + pp, 2)
+        tot_int = round(tot_int + ip, 2)
+        rem_cur = rem_after
+    rem_bal = round(max(0.0, rem_cur), 2)
+    new_st = "Completed" if rem_bal <= 0.01 else ("Active" if old_st == "Completed" else old_st)
+    now_iso = dt_mod.datetime.now().isoformat(timespec="seconds")
+    conn.execute(
+        """
+        UPDATE salary_loans
+           SET interest_type = ?, interest_rate = ?, total_paid = ?,
+               total_principal_paid = ?, total_interest_paid = ?,
+               remaining_principal = ?, status = ?, updated_at = ?
+         WHERE id = ?
+        """,
+        (itype, rate, tot_paid, tot_prin, tot_int, rem_bal, new_st, now_iso, lid),
+    )
+    row = conn.execute("SELECT * FROM salary_loans WHERE id = ?", (lid,)).fetchone()
+    return dict(row) if row else {}
+
+
+def update_salary_loan_payment(
+    payment_id: int,
+    month_number: int,
+    amount_paid: float,
+    date_received: str,
+    remarks: str = "",
+    db_file: Path | None = None,
+) -> dict[str, object]:
+    """Edit a recorded salary loan payment and recalculate the loan's splits & balances."""
+    pid = int(payment_id)
+    mo = int(month_number or 0)
+    amt = round(float(amount_paid or 0.0), 2)
+    if mo < 1:
+        raise ValueError("Month number must be >= 1.")
+    if amt <= 0:
+        raise ValueError("Payment amount must be greater than 0.")
+    dt_rec = (date_received or "").strip() or dt_mod.date.today().isoformat()
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        prow = conn.execute("SELECT * FROM salary_loan_payments WHERE id = ?", (pid,)).fetchone()
+        if not prow:
+            raise ValueError(f"Payment #{pid} not found.")
+        lid = int(prow["loan_id"])
+        dup = conn.execute(
+            "SELECT 1 FROM salary_loan_payments WHERE loan_id = ? AND month_number = ? AND id != ?",
+            (lid, mo, pid),
+        ).fetchone()
+        if dup:
+            raise ValueError(f"Month #{mo} already exists for Loan #{lid}. Choose a different Month #.")
+        conn.execute(
+            "UPDATE salary_loan_payments SET month_number = ?, amount_paid = ?, date_received = ?, remarks = ? WHERE id = ?",
+            (mo, amt, dt_rec, (remarks or "").strip(), pid),
+        )
+        updated_loan = _recalc_single_loan_conn(conn, lid)
+        conn.commit()
+        return updated_loan
+    finally:
+        conn.close()
+
+
+def delete_salary_loan_payment(payment_id: int, db_file: Path | None = None) -> dict[str, object]:
+    """Delete a recorded salary loan payment and recalculate the loan's splits & balances."""
+    pid = int(payment_id)
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        prow = conn.execute("SELECT loan_id FROM salary_loan_payments WHERE id = ?", (pid,)).fetchone()
+        if not prow:
+            raise ValueError(f"Payment #{pid} not found.")
+        lid = int(prow["loan_id"])
+        conn.execute("DELETE FROM salary_loan_payments WHERE id = ?", (pid,))
+        updated_loan = _recalc_single_loan_conn(conn, lid)
+        conn.commit()
+        return updated_loan
+    finally:
+        conn.close()
+
+
 def delete_salary_loan(loan_id: int, db_file: Path | None = None) -> int:
     conn = get_connection(db_file)
     try:
