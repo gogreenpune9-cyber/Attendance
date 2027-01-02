@@ -431,6 +431,7 @@ def resolve_emp_rules(
     master_map: dict[str, tuple[str, str, str, str, str, str]] | None = None,
     dept_rules_map: dict[str, dict[str, object]] | None = None,
     type_rules_map: dict[str, dict[str, object]] | None = None,
+    shift_def: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Resolve effective IN, grace, working-hour, and Saturday-WO rules for an employee."""
     cfg = policy or PolicyConfig()
@@ -497,6 +498,26 @@ def resolve_emp_rules(
     if er is not None:
         _apply_layer(er)
 
+    is_night_shift = False
+    shift_code = ""
+    if shift_def:
+        shift_code = str(shift_def.get("shift_code") or "").strip().upper()
+        if shift_def.get("std_in") is not None:
+            std_in = int(shift_def["std_in"])
+            grace_upto = int(shift_def.get("grace_upto", std_in))
+            post_grace = std_in + 5 if grace_upto > std_in else std_in
+        if "no_late" in shift_def:
+            no_late = bool(int(shift_def["no_late"])) if isinstance(shift_def["no_late"], (int, str)) and str(shift_def["no_late"]).isdigit() else bool(shift_def["no_late"])
+        if shift_def.get("full_day_mins") is not None:
+            full_day = int(shift_def["full_day_mins"])
+        if shift_def.get("half_day_mins") is not None:
+            half_day = int(shift_def["half_day_mins"])
+        if shift_def.get("early_going_mins") is not None:
+            early_going = int(shift_def["early_going_mins"])
+        if shift_def.get("wo_ph_full_day_mins") is not None:
+            wo_ph_full = int(shift_def["wo_ph_full_day_mins"])
+        is_night_shift = bool(int(shift_def.get("is_night_shift") or 0))
+
     return {
         "std_in": std_in,
         "grace_upto": grace_upto,
@@ -507,6 +528,8 @@ def resolve_emp_rules(
         "early_going_mins": early_going,
         "wo_ph_full_day_mins": wo_ph_full,
         "sat_wo_mode": sat_wo_mode,
+        "is_night_shift": is_night_shift,
+        "shift_code": shift_code,
     }
 
 
@@ -516,7 +539,13 @@ def is_wo_for_emp(
     policy: PolicyConfig | None = None,
     master_map: dict[str, tuple[str, str, str, str, str, str]] | None = None,
     dept_rules_map: dict[str, dict[str, object]] | None = None,
+    roster_code: str | None = None,
 ) -> bool:
+    rc = str(roster_code or "").strip().upper()
+    if rc == "WO":
+        return True
+    if rc:
+        return False
     if d.weekday() == 6:  # Sunday
         return True
     if d.weekday() == 5:
@@ -735,9 +764,13 @@ def evaluate_day(
     policy: PolicyConfig,
     ph_set: set[str],
     master_map: dict[str, tuple[str, str, str, str, str, str]] | None = None,
-    dept_rules_map: dict[str, dict[str, object]] | None = None,
+    dept_rules_map: dict[str, dict[str, int]] | None = None,
+    roster_shift_code: str = "",
+    shift_def: dict[str, object] | None = None,
 ) -> tuple[str, str, int]:
-    eff = resolve_emp_rules(emp_code, policy, master_map=master_map, dept_rules_map=dept_rules_map)
+    rc = str(roster_shift_code or "").strip().upper()
+    eff_sdef = shift_def if (rc and rc != "WO") else None
+    eff = resolve_emp_rules(emp_code, policy, master_map=master_map, dept_rules_map=dept_rules_map, shift_def=eff_sdef)
     late_std_in = int(eff["std_in"])
     late_cutoff = int(eff["grace_upto"])
     post_grace_late = int(eff["post_grace"])
@@ -746,32 +779,53 @@ def evaluate_day(
     hd_min = int(eff["half_day_mins"])
     eg_min = int(eff["early_going_mins"])
     wo_ph_full = int(eff["wo_ph_full_day_mins"])
+    is_night = bool(eff.get("is_night_shift", False))
+
+    slot_tag = ""
+    if rc == "WO":
+        slot_tag = "[Slot: WO]"
+    elif eff_sdef is not None:
+        s_in_t = hm(int(eff_sdef.get("std_in", late_std_in)))
+        s_out_t = hm(int(eff_sdef.get("std_out", 1080)))
+        slot_tag = f"[Slot: {rc} {s_in_t}-{s_out_t}]"
+
+    def _with_tag(msg: str) -> str:
+        if not slot_tag:
+            return msg
+        return f"{slot_tag} {msg}".strip() if msg else slot_tag
+
+    def _calc_dur(im: int, om: int) -> int:
+        if im < 0 or om < 0:
+            return -1
+        if is_night and om <= im:
+            return (om + 1440) - im
+        return om - im
 
     is_ph = d.strftime("%Y-%m-%d") in ph_set
 
-    if is_wo_for_emp(emp_code, d, policy=policy, master_map=master_map, dept_rules_map=dept_rules_map) or is_ph:
+    if is_wo_for_emp(emp_code, d, policy=policy, master_map=master_map, dept_rules_map=dept_rules_map, roster_code=rc) or is_ph:
         kind = "Public Holiday" if is_ph else "Weekly Off"
-        if in_m >= 0 and out_m > in_m:
-            dur = out_m - in_m
-            if dur >= wo_ph_full:
-                return "PW", f"Present (full day) on {kind}. {describe_punches(in_m, out_m)}", late_used
-            return "HW", f"Half day worked on {kind}. {describe_punches(in_m, out_m)}", late_used
+        dur_wo = _calc_dur(in_m, out_m)
+        if in_m >= 0 and dur_wo > 0:
+            if dur_wo >= wo_ph_full:
+                return "PW", _with_tag(f"Present (full day) on {kind}. {describe_punches(in_m, out_m)}"), late_used
+            return "HW", _with_tag(f"Half day worked on {kind}. {describe_punches(in_m, out_m)}"), late_used
         if in_m >= 0 or out_m >= 0:
-            return "HW", f"Punch missing on {kind}. {describe_punches(in_m, out_m)}", late_used
-        return ("PH" if is_ph else "WO"), "", late_used
+            return "HW", _with_tag(f"Punch missing on {kind}. {describe_punches(in_m, out_m)}"), late_used
+        return ("PH" if is_ph else "WO"), _with_tag(""), late_used
 
     if in_m < 0 and out_m < 0:
-        return "A", "", late_used
+        return "A", _with_tag(""), late_used
     if in_m < 0 or out_m < 0:
-        return "HD", f"Punch missing. {describe_punches(in_m, out_m)}", late_used
+        return "HD", _with_tag(f"Punch missing. {describe_punches(in_m, out_m)}"), late_used
 
-    dur = out_m - in_m
+    dur = _calc_dur(in_m, out_m)
     if dur <= 0:
-        return "HD", f"Invalid punches. {describe_punches(in_m, out_m)}", late_used
+        return "HD", _with_tag(f"Invalid punches. {describe_punches(in_m, out_m)}"), late_used
     if dur < hd_min:
-        return "A", f"Less than {hm(hd_min)} hrs worked. {describe_punches(in_m, out_m)}", late_used
+        return "A", _with_tag(f"Less than {hm(hd_min)} hrs worked. {describe_punches(in_m, out_m)}"), late_used
     if dur < eg_min:
-        return "HD", describe_punches(in_m, out_m), late_used
+        return "HD", _with_tag(describe_punches(in_m, out_m)), late_used
 
     note = ""
     if not no_late and in_m > late_std_in:
@@ -783,17 +837,17 @@ def evaluate_day(
                 else:
                     return (
                         "LM",
-                        f"Late mark (grace exhausted {policy.grace_max}/{policy.grace_max}). {describe_punches(in_m, out_m)}",
+                        _with_tag(f"Late mark (grace exhausted {policy.grace_max}/{policy.grace_max}). {describe_punches(in_m, out_m)}"),
                         late_used,
                     )
         else:
             if EG_LATE_MIN <= dur < p_threshold:
-                return "EG", f"EG - {describe_punches(in_m, out_m)}", late_used
-            return "LM", f"Late mark. {describe_punches(in_m, out_m)}", late_used
+                return "EG", _with_tag(f"EG - {describe_punches(in_m, out_m)}"), late_used
+            return "LM", _with_tag(f"Late mark. {describe_punches(in_m, out_m)}"), late_used
 
     if dur >= p_threshold:
-        return "P", note, late_used
-    return "EG", (f"EG - {describe_punches(in_m, out_m)}" if not note else f"{note} | EG"), late_used
+        return "P", _with_tag(note), late_used
+    return "EG", _with_tag(f"EG - {describe_punches(in_m, out_m)}" if not note else f"{note} | EG"), late_used
 
 
 def compute_month(
@@ -812,21 +866,34 @@ def compute_month(
     master_map: dict[str, tuple[str, str, str, str, str, str]] | None = None,
     dept_rules_map: dict[str, dict[str, int]] | None = None,
     initial_late_used: int = 0,
+    shift_defs: dict[str, dict[str, object]] | None = None,
+    shift_roster_map: dict[tuple[str, str], str] | None = None,
 ) -> tuple[dict[int, str], dict[int, str], int]:
     st_a: dict[int, str] = {}
     note_a: dict[int, str] = {}
     late_used = int(initial_late_used or 0)
-    days_in_mo = calendar.monthrange(yr, mo)[1]
+    nid = norm_id(emp_code)
+    sdefs = shift_defs or {}
+    srmap = shift_roster_map or {}
     if master_map is None:
         master_map = merged_master(policy)
     if dept_rules_map is None:
         dept_rules_map = {k.strip().lower(): v for k, v in policy.dept_rules.items()}
 
+    def _roster_for_day(day_num: int) -> str:
+        if not srmap:
+            return ""
+        d_iso = dt_mod.date(yr, mo, day_num).strftime("%Y-%m-%d")
+        return str(srmap.get((nid, d_iso)) or "").strip().upper()
+
     for d in range(1, max_day + 1):
         if d in day_col:
+            rc = _roster_for_day(d)
+            sdef = sdefs.get(rc) if (rc and rc != "WO") else None
             st, note, late_used = evaluate_day(
                 emp_code, dt_mod.date(yr, mo, d), in_a[d], out_a[d], late_used, policy, ph_set,
                 master_map=master_map, dept_rules_map=dept_rules_map,
+                roster_shift_code=rc, shift_def=sdef,
             )
             st_a[d] = st
             note_a[d] = note
@@ -837,12 +904,13 @@ def compute_month(
     for d in range(lo, hi + 1):
         if 1 <= d <= max_day:
             if st_a.get(d) == "WO" and in_a[d] < 0 and out_a[d] < 0:
-                if is_weekly_off(dt_mod.date(yr, mo, d)):
+                rc_d = _roster_for_day(d)
+                if is_wo_for_emp(emp_code, dt_mod.date(yr, mo, d), policy=policy, master_map=master_map, dept_rules_map=dept_rules_map, roster_code=rc_d):
                     p = d - 1
-                    while p >= 1 and is_wo_for_emp(emp_code, dt_mod.date(yr, mo, p), policy=policy, master_map=master_map, dept_rules_map=dept_rules_map):
+                    while p >= 1 and is_wo_for_emp(emp_code, dt_mod.date(yr, mo, p), policy=policy, master_map=master_map, dept_rules_map=dept_rules_map, roster_code=_roster_for_day(p)):
                         p -= 1
                     n = d + 1
-                    while n <= max_day and is_wo_for_emp(emp_code, dt_mod.date(yr, mo, n), policy=policy, master_map=master_map, dept_rules_map=dept_rules_map):
+                    while n <= max_day and is_wo_for_emp(emp_code, dt_mod.date(yr, mo, n), policy=policy, master_map=master_map, dept_rules_map=dept_rules_map, roster_code=_roster_for_day(n)):
                         n += 1
                     if p >= 1 and n <= max_day:
                         if nbr(p) == "A" and nbr(n) == "A":
@@ -1038,6 +1106,8 @@ def _write_attendance_sheet(
     fills: dict[str, PatternFill],
     not_in_master: list[str],
     efsr_ds: EFSRDataset | None = None,
+    shift_defs: dict[str, dict[str, object]] | None = None,
+    shift_roster_map: dict[tuple[str, str], str] | None = None,
 ) -> None:
     """Populate and format a single attendance register worksheet."""
     has_efsr = efsr_ds is not None
@@ -1110,6 +1180,7 @@ def _write_attendance_sheet(
             emp_code, yr, mo, max_day, day_col,
             eff_in_a, eff_out_a, 1, max_day, {}, policy, ph_set,
             master_map=master_map, dept_rules_map=dept_rules_map,
+            shift_defs=shift_defs, shift_roster_map=shift_roster_map,
         )
         ws.cell(row=out_row, column=1, value=idx)
         id_cell = ws.cell(row=out_row, column=2, value=emp_code)
@@ -1281,6 +1352,8 @@ def _write_out_sheets(
     dept_rules_map: dict[str, dict[str, object]],
     fills: dict[str, PatternFill],
     efsr_ds: EFSRDataset | None = None,
+    shift_defs: dict[str, dict[str, object]] | None = None,
+    shift_roster_map: dict[tuple[str, str], str] | None = None,
 ) -> list[str]:
     """Write company sheets for all available companies (from DB/Master) for ALL or a single sheet."""
     not_in_master: list[str] = []
@@ -1309,14 +1382,14 @@ def _write_out_sheets(
             _write_attendance_sheet(
                 ws, grouped[comp_name], comp_name, yr, mo, max_day, days_in_mo,
                 day_col, policy, ph_set, master_map, dept_rules_map, fills, not_in_master,
-                efsr_ds=efsr_ds,
+                efsr_ds=efsr_ds, shift_defs=shift_defs, shift_roster_map=shift_roster_map,
             )
         if extra:
             ws_extra = wb_out.create_sheet("NOT_IN_MASTER")
             _write_attendance_sheet(
                 ws_extra, extra, "NOT_IN_MASTER", yr, mo, max_day, days_in_mo,
                 day_col, policy, ph_set, master_map, dept_rules_map, fills, not_in_master,
-                efsr_ds=efsr_ds,
+                efsr_ds=efsr_ds, shift_defs=shift_defs, shift_roster_map=shift_roster_map,
             )
     else:
         dt_first = dt_mod.date(yr, mo, 1)
@@ -1325,7 +1398,7 @@ def _write_out_sheets(
         _write_attendance_sheet(
             ws, blocks, company, yr, mo, max_day, days_in_mo,
             day_col, policy, ph_set, master_map, dept_rules_map, fills, not_in_master,
-            efsr_ds=efsr_ds,
+            efsr_ds=efsr_ds, shift_defs=shift_defs, shift_roster_map=shift_roster_map,
         )
     return not_in_master
 
@@ -1339,6 +1412,7 @@ def generate_attendance(
     efsr_paths: dict[str, str] | None = None,
     till_current_date: bool = True,
     as_of_date: dt_mod.date | None = None,
+    apply_shift_roster: bool = True,
 ) -> dict[str, object]:
     """Generate a formatted attendance register .xlsx from Form J and/or EFSR reports."""
     def log(msg: str) -> None:
@@ -1517,11 +1591,24 @@ def generate_attendance(
                 calc_max_day = 0
             log(f"Calculating attendance till current date: day 1..{calc_max_day} (as of {ref_dt.isoformat()})")
 
+        shift_defs_g: dict[str, dict[str, object]] = {}
+        shift_rmap_g: dict[tuple[str, str], str] = {}
+        if apply_shift_roster:
+            try:
+                from attendance_db import load_shift_roster_map
+                d_from = f"{yr:04d}-{mo:02d}-01"
+                d_to = f"{yr:04d}-{mo:02d}-{days_in_mo:02d}"
+                shift_defs_g, shift_rmap_g = load_shift_roster_map(d_from, d_to)
+                if shift_rmap_g:
+                    log(f"Loaded {len(shift_rmap_g)} shift/time-slot roster entries for {d_from}..{d_to}.")
+            except Exception:
+                shift_defs_g, shift_rmap_g = {}, {}
+
         wb_out = openpyxl.Workbook()
         not_in_master = _write_out_sheets(
             wb_out, blocks, company, yr, mo, calc_max_day, days_in_mo,
             day_col, policy, ph_set, master_map, dept_rules_map, fills,
-            efsr_ds=efsr_ds,
+            efsr_ds=efsr_ds, shift_defs=shift_defs_g, shift_roster_map=shift_rmap_g,
         )
         try:
             _apply_doj_and_left_to_wb(wb_out, yr, mo, calc_max_day, policy, fills)
@@ -1637,6 +1724,7 @@ def update_finalised_attendance(
     as_of_date: dt_mod.date | None = None,
     target_emp_ids: set[str] | list[str] | None = None,
     overwrite_existing: bool = False,
+    apply_shift_roster: bool = True,
 ) -> dict[str, object]:
     """Update a finalised .xlsx/.xlsm attendance sheet for day range [lo..hi] from Form J and/or EFSR.
 
@@ -1880,10 +1968,21 @@ def update_finalised_attendance(
                             c_prev = ws_fin.cell(row=f_row, column=f_day[d_prev])
                             if c_prev.comment and "grace late" in (c_prev.comment.text or "").lower():
                                 prior_grace += 1
+                    shift_defs_u: dict[str, dict[str, object]] = {}
+                    shift_rmap_u: dict[tuple[str, str], str] = {}
+                    if apply_shift_roster:
+                        try:
+                            from attendance_db import load_shift_roster_map
+                            shift_defs_u, shift_rmap_u = load_shift_roster_map(
+                                f"{yr:04d}-{mo:02d}-01", f"{yr:04d}-{mo:02d}-{days_in_mo:02d}"
+                            )
+                        except Exception:
+                            shift_defs_u, shift_rmap_u = {}, {}
                     st_a, note_a, _ = compute_month(
                         code, yr, mo, eval_max, s_day_col, in_a, out_a, lo, eff_hi, ext_st, policy, ph_set,
                         master_map=master_map, dept_rules_map=dept_rules_map,
                         initial_late_used=prior_grace,
+                        shift_defs=shift_defs_u, shift_roster_map=shift_rmap_u,
                     )
                 else:
                     st_a, note_a = {}, {}
@@ -7837,3 +7936,235 @@ def generate_personal_data_forms_from_excel(excel_path: str, out_dir: str) -> di
     if not generated:
         raise ValueError("No employee rows found in the selected Excel file.")
     return {"count": len(generated), "out_dir": str(out_p), "files": generated}
+
+
+# ------------------------------------------------------------------
+# Shift / Time Slot Roster Excel Template & Parser (Format A & B)
+# ------------------------------------------------------------------
+def export_shift_roster_template(
+    out_path: str,
+    fmt: str = "range",
+    year: int | None = None,
+    month: int | None = None,
+    employees: list[tuple[str, str, str]] | None = None,
+    shift_defs: list[dict[str, object]] | None = None,
+) -> str:
+    """Create Shift/Time-Slot Roster Excel template ('range' Format A or 'matrix' Format B)."""
+    from openpyxl.worksheet.datavalidation import DataValidation
+
+    today = dt_mod.date.today()
+    yr = int(year or today.year)
+    mo = int(month or today.month)
+    days_in_mo = calendar.monthrange(yr, mo)[1]
+    emps = employees or []
+    sdefs = shift_defs or []
+    slot_codes = [str(s["shift_code"]).upper() for s in sdefs if int(s.get("is_active", 1))] + ["WO"]
+    code_list_str = ",".join(dict.fromkeys(slot_codes)) if slot_codes else "TS1,TS2,TS3,WO"
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    hdr_fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
+    hdr_font = Font(color="FFFFFF", bold=True)
+
+    # Reference sheet listing available codes
+    ws_ref = wb.create_sheet("Time_Slot_Codes")
+    ws_ref.append(["Slot Code", "Slot Name", "Std IN", "Grace Cut-off", "Std OUT", "Full Day", "EG <", "HD <", "Night Shift"])
+    for c_i in range(1, 10):
+        cell = ws_ref.cell(row=1, column=c_i)
+        cell.fill = hdr_fill
+        cell.font = hdr_font
+    for s in sdefs:
+        ws_ref.append([
+            str(s.get("shift_code") or "").upper(),
+            str(s.get("shift_name") or ""),
+            hm(int(s.get("std_in") or 570)),
+            hm(int(s.get("grace_upto") or 585)),
+            hm(int(s.get("std_out") or 1080)),
+            hm(int(s.get("full_day_mins") or 510)),
+            hm(int(s.get("early_going_mins") or 360)),
+            hm(int(s.get("half_day_mins") or 210)),
+            "Yes" if int(s.get("is_night_shift") or 0) else "No",
+        ])
+    ws_ref.append(["WO", "Weekly Off (Overrides default Sun/2nd Sat)", "-", "-", "-", "-", "-", "-", "No"])
+    for col_l, w in zip("ABCDEFGHI", (12, 28, 10, 13, 10, 10, 8, 8, 11)):
+        ws_ref.column_dimensions[col_l].width = w
+
+    if str(fmt).lower() == "matrix":
+        ws.title = "Roster_Matrix"
+        headers = ["Emp ID", "Employee Name", "Department"] + [
+            dt_mod.date(yr, mo, d).strftime("%d-%b-%Y") for d in range(1, days_in_mo + 1)
+        ]
+        ws.append(headers)
+        for ci in range(1, len(headers) + 1):
+            c = ws.cell(row=1, column=ci)
+            c.fill = hdr_fill
+            c.font = hdr_font
+        for eid, nm, dept in emps:
+            ws.append([str(eid), str(nm), str(dept)] + [""] * days_in_mo)
+        ws.column_dimensions["A"].width = 11
+        ws.column_dimensions["B"].width = 26
+        ws.column_dimensions["C"].width = 18
+        for d in range(days_in_mo):
+            col_l = openpyxl.utils.get_column_letter(4 + d)
+            ws.column_dimensions[col_l].width = 11
+        max_r = max(50, len(emps) + 20)
+        first_l = openpyxl.utils.get_column_letter(4)
+        last_l = openpyxl.utils.get_column_letter(3 + days_in_mo)
+        dv = DataValidation(type="list", formula1=f"=Time_Slot_Codes!$A$2:$A${len(sdefs) + 2}", allow_blank=True)
+        ws.add_data_validation(dv)
+        dv.add(f"{first_l}2:{last_l}{max_r}")
+    else:
+        ws.title = "Roster_Date_Range"
+        headers = ["Emp ID", "Employee Name", "From Date", "To Date", "Time Slot Code", "Weekly Off Day", "Remarks"]
+        ws.append(headers)
+        for ci in range(1, len(headers) + 1):
+            c = ws.cell(row=1, column=ci)
+            c.fill = hdr_fill
+            c.font = hdr_font
+        d1 = dt_mod.date(yr, mo, 1).strftime("%d-%b-%Y")
+        d2 = dt_mod.date(yr, mo, days_in_mo).strftime("%d-%b-%Y")
+        for eid, nm, _dept in emps:
+            ws.append([str(eid), str(nm), d1, d2, "", "", ""])
+        for col_l, w in zip("ABCDEFG", (12, 26, 14, 14, 16, 16, 26)):
+            ws.column_dimensions[col_l].width = w
+        max_r = max(200, len(emps) + 50)
+        dv_slot = DataValidation(type="list", formula1=f"=Time_Slot_Codes!$A$2:$A${len(sdefs) + 2}", allow_blank=True)
+        ws.add_data_validation(dv_slot)
+        dv_slot.add(f"E2:E{max_r}")
+        dv_wo = DataValidation(type="list", formula1='"None,Monday,Tuesday,Wednesday,Thursday,Friday,Saturday,Sunday"', allow_blank=True)
+        ws.add_data_validation(dv_wo)
+        dv_wo.add(f"F2:F{max_r}")
+
+    wb.save(out_path)
+    return out_path
+
+
+def _parse_roster_date(val) -> dt_mod.date | None:
+    if isinstance(val, dt_mod.datetime):
+        return val.date()
+    if isinstance(val, dt_mod.date):
+        return val
+    s = str(val or "").strip()
+    if not s:
+        return None
+    for fmt in ("%Y-%m-%d", "%d-%b-%Y", "%d-%m-%Y", "%d/%m/%Y", "%d-%b-%y", "%d-%B-%Y"):
+        try:
+            return dt_mod.datetime.strptime(s, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def parse_shift_roster_excel(
+    xlsx_path: str,
+    valid_emp_ids: set[str] | None = None,
+    valid_shift_codes: set[str] | None = None,
+) -> dict[str, object]:
+    """Auto-detect Format A (Date-Range) or Format B (Monthly Matrix) and parse roster rows."""
+    wb, tmp_dir = _open_workbook_with_xls_support(xlsx_path, data_only=True)
+    entries: list[dict[str, object]] = []
+    errors: list[str] = []
+    skipped_blanks = 0
+    fmt_detected = "unknown"
+    v_eids = {norm_id(e) for e in (valid_emp_ids or set())} if valid_emp_ids is not None else None
+    v_codes = {str(c).strip().upper() for c in (valid_shift_codes or set())} | {"WO"} if valid_shift_codes is not None else None
+    wd_map = {"monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3, "friday": 4, "saturday": 5, "sunday": 6}
+
+    try:
+        ws = wb[wb.sheetnames[0]]
+        for sname in wb.sheetnames:
+            if sname.lower().startswith("roster"):
+                ws = wb[sname]
+                break
+        rows = list(ws.iter_rows(values_only=True))
+        if not rows:
+            raise ValueError("Excel sheet is empty.")
+        hdr = [str(c or "").strip() for c in rows[0]]
+        hdr_l = [h.lower() for h in hdr]
+
+        if "from date" in hdr_l and "to date" in hdr_l:
+            fmt_detected = "range"
+            ci_id = hdr_l.index("emp id") if "emp id" in hdr_l else 0
+            ci_f = hdr_l.index("from date")
+            ci_t = hdr_l.index("to date")
+            ci_sc = next((i for i, h in enumerate(hdr_l) if "slot" in h or "shift" in h), 4)
+            ci_wo = next((i for i, h in enumerate(hdr_l) if "weekly off" in h or h == "wo day"), -1)
+            ci_rmk = next((i for i, h in enumerate(hdr_l) if "remark" in h), -1)
+
+            for r_no, rv in enumerate(rows[1:], start=2):
+                if not rv or len(rv) <= ci_id:
+                    continue
+                eid = norm_id(str(rv[ci_id] or ""))
+                if not eid:
+                    continue
+                scode = str(rv[ci_sc] or "").strip().upper() if ci_sc < len(rv) else ""
+                if not scode:
+                    skipped_blanks += 1
+                    continue
+                d_from = _parse_roster_date(rv[ci_f]) if ci_f < len(rv) else None
+                d_to = _parse_roster_date(rv[ci_t]) if ci_t < len(rv) else None
+                if not d_from or not d_to or d_to < d_from:
+                    errors.append(f"Row {r_no}: Invalid From/To date for Emp {eid}.")
+                    continue
+                if v_eids is not None and eid not in v_eids:
+                    errors.append(f"Row {r_no}: Unknown Emp ID '{eid}'.")
+                    continue
+                if v_codes is not None and scode not in v_codes:
+                    errors.append(f"Row {r_no}: Unknown Time Slot code '{scode}'.")
+                    continue
+                wo_raw = str(rv[ci_wo] or "").strip().lower() if (ci_wo >= 0 and ci_wo < len(rv)) else ""
+                wo_wd = wd_map.get(wo_raw)
+                rmk = str(rv[ci_rmk] or "").strip() if (ci_rmk >= 0 and ci_rmk < len(rv)) else ""
+                cur_d = d_from
+                while cur_d <= d_to:
+                    eff_sc = "WO" if (wo_wd is not None and cur_d.weekday() == wo_wd) else scode
+                    entries.append({
+                        "emp_id": eid,
+                        "roster_date": cur_d.strftime("%Y-%m-%d"),
+                        "shift_code": eff_sc,
+                        "remarks": rmk,
+                    })
+                    cur_d += dt_mod.timedelta(days=1)
+        else:
+            fmt_detected = "matrix"
+            ci_id = hdr_l.index("emp id") if "emp id" in hdr_l else 0
+            date_cols: list[tuple[int, dt_mod.date]] = []
+            for ci, hval in enumerate(rows[0]):
+                dt_c = _parse_roster_date(hval)
+                if dt_c is not None:
+                    date_cols.append((ci, dt_c))
+            if not date_cols:
+                raise ValueError("Could not detect Format A ('From Date'/'To Date') or Format B (date columns).")
+            for r_no, rv in enumerate(rows[1:], start=2):
+                if not rv or len(rv) <= ci_id:
+                    continue
+                eid = norm_id(str(rv[ci_id] or ""))
+                if not eid:
+                    continue
+                if v_eids is not None and eid not in v_eids:
+                    errors.append(f"Row {r_no}: Unknown Emp ID '{eid}'.")
+                    continue
+                for ci, dt_c in date_cols:
+                    val = str(rv[ci] or "").strip().upper() if ci < len(rv) else ""
+                    if not val:
+                        skipped_blanks += 1
+                        continue
+                    if v_codes is not None and val not in v_codes:
+                        errors.append(f"Row {r_no} ({dt_c.strftime('%d-%b')}): Invalid slot '{val}' for Emp {eid}.")
+                        continue
+                    entries.append({
+                        "emp_id": eid,
+                        "roster_date": dt_c.strftime("%Y-%m-%d"),
+                        "shift_code": val,
+                        "remarks": "Matrix upload",
+                    })
+    finally:
+        wb.close()
+        if tmp_dir:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+    return {
+        "format_detected": fmt_detected,
+        "entries": entries,
+        "errors": errors,
+        "skipped_blanks": skipped_blanks,
+    }

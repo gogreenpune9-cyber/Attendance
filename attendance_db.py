@@ -697,7 +697,41 @@ def get_connection(db_file: Path | None = None) -> sqlite3.Connection:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS shift_master (
+            shift_code TEXT PRIMARY KEY,
+            shift_name TEXT NOT NULL DEFAULT '',
+            std_in INTEGER NOT NULL DEFAULT 570,
+            grace_upto INTEGER NOT NULL DEFAULT 585,
+            std_out INTEGER NOT NULL DEFAULT 1080,
+            full_day_mins INTEGER NOT NULL DEFAULT 510,
+            early_going_mins INTEGER NOT NULL DEFAULT 360,
+            half_day_mins INTEGER NOT NULL DEFAULT 210,
+            wo_ph_full_day_mins INTEGER NOT NULL DEFAULT 420,
+            is_night_shift INTEGER NOT NULL DEFAULT 0,
+            no_late INTEGER NOT NULL DEFAULT 0,
+            color_hex TEXT NOT NULL DEFAULT '',
+            is_active INTEGER NOT NULL DEFAULT 1,
+            updated_at TEXT NOT NULL DEFAULT ''
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS shift_roster (
+            emp_id TEXT NOT NULL,
+            roster_date TEXT NOT NULL,
+            shift_code TEXT NOT NULL,
+            remarks TEXT NOT NULL DEFAULT '',
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (emp_id, roster_date)
+        )
+        """
+    )
     for idx_sql in (
+        "CREATE INDEX IF NOT EXISTS idx_shift_roster_date ON shift_roster(roster_date, emp_id)",
         "CREATE INDEX IF NOT EXISTS idx_att_ym_comp ON attendance_records(year, month, company)",
         "CREATE INDEX IF NOT EXISTS idx_att_emp_ym ON attendance_records(emp_id, year, month)",
         "CREATE INDEX IF NOT EXISTS idx_mst_comp_left ON master_employees(company, is_left)",
@@ -7565,3 +7599,261 @@ def delete_master_employees_db(emp_ids: list[str], db_file: Path | None = None) 
         return max(int(c1 or 0), int(c2 or 0))
     finally:
         conn.close()
+
+
+# ------------------------------------------------------------------
+# Shift / Time Slots & Roster
+# ------------------------------------------------------------------
+def seed_default_shift_definitions(db_file: Path | None = None) -> int:
+    """Insert starter time slots if shift_master is currently empty."""
+    conn = get_connection(db_file)
+    try:
+        cnt = int(conn.execute("SELECT COUNT(*) FROM shift_master").fetchone()[0] or 0)
+        if cnt > 0:
+            return 0
+        now_s = dt_mod.datetime.now().isoformat(timespec="seconds")
+        defaults = [
+            ("TS1", "Morning 09:00 - 17:30", 540, 555, 1050, 510, 360, 210, 420, 0, 0, "#DCFCE7"),
+            ("TS2", "General 09:30 - 18:00", 570, 585, 1080, 510, 360, 210, 420, 0, 0, "#DBEAFE"),
+            ("TS3", "Late 10:00 - 18:30", 600, 615, 1110, 510, 360, 210, 420, 0, 0, "#FEF3C7"),
+            ("TS4", "Afternoon 14:00 - 22:30", 840, 855, 1350, 510, 360, 210, 420, 0, 0, "#EDE9FE"),
+            ("NIGHT", "Night 22:00 - 06:30", 1320, 1335, 390, 510, 360, 210, 420, 1, 0, "#E2E8F0"),
+        ]
+        conn.executemany(
+            """
+            INSERT OR IGNORE INTO shift_master (
+                shift_code, shift_name, std_in, grace_upto, std_out,
+                full_day_mins, early_going_mins, half_day_mins, wo_ph_full_day_mins,
+                is_night_shift, no_late, color_hex, is_active, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+            """,
+            [(*d, now_s) for d in defaults],
+        )
+        conn.commit()
+        return len(defaults)
+    finally:
+        conn.close()
+
+
+def list_shift_definitions(active_only: bool = False, db_file: Path | None = None) -> list[dict[str, object]]:
+    """Return all shift/time-slot definitions ordered by shift_code."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        sql = "SELECT * FROM shift_master"
+        if active_only:
+            sql += " WHERE is_active = 1"
+        sql += " ORDER BY shift_code"
+        return [dict(r) for r in conn.execute(sql).fetchall()]
+    finally:
+        conn.close()
+
+
+def upsert_shift_definition(
+    shift_code: str,
+    shift_name: str = "",
+    std_in: int = 570,
+    grace_upto: int = 585,
+    std_out: int = 1080,
+    full_day_mins: int = 510,
+    early_going_mins: int = 360,
+    half_day_mins: int = 210,
+    wo_ph_full_day_mins: int = 420,
+    is_night_shift: bool = False,
+    no_late: bool = False,
+    color_hex: str = "",
+    is_active: bool = True,
+    db_file: Path | None = None,
+) -> dict[str, object]:
+    """Create or update a reusable shift/time-slot definition."""
+    code = str(shift_code or "").strip().upper()
+    if not code:
+        raise ValueError("Shift / Time Slot Code is required.")
+    if code == "WO":
+        raise ValueError("'WO' is reserved for roster Weekly Off.")
+    now_s = dt_mod.datetime.now().isoformat(timespec="seconds")
+    conn = get_connection(db_file)
+    try:
+        conn.execute(
+            """
+            INSERT INTO shift_master (
+                shift_code, shift_name, std_in, grace_upto, std_out,
+                full_day_mins, early_going_mins, half_day_mins, wo_ph_full_day_mins,
+                is_night_shift, no_late, color_hex, is_active, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(shift_code) DO UPDATE SET
+                shift_name = excluded.shift_name,
+                std_in = excluded.std_in,
+                grace_upto = excluded.grace_upto,
+                std_out = excluded.std_out,
+                full_day_mins = excluded.full_day_mins,
+                early_going_mins = excluded.early_going_mins,
+                half_day_mins = excluded.half_day_mins,
+                wo_ph_full_day_mins = excluded.wo_ph_full_day_mins,
+                is_night_shift = excluded.is_night_shift,
+                no_late = excluded.no_late,
+                color_hex = excluded.color_hex,
+                is_active = excluded.is_active,
+                updated_at = excluded.updated_at
+            """,
+            (
+                code, str(shift_name or "").strip(), int(std_in), int(grace_upto), int(std_out),
+                int(full_day_mins), int(early_going_mins), int(half_day_mins), int(wo_ph_full_day_mins),
+                1 if is_night_shift else 0, 1 if no_late else 0, str(color_hex or "").strip(),
+                1 if is_active else 0, now_s,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return {
+        "shift_code": code, "shift_name": str(shift_name or "").strip(),
+        "std_in": int(std_in), "grace_upto": int(grace_upto), "std_out": int(std_out),
+        "full_day_mins": int(full_day_mins), "early_going_mins": int(early_going_mins),
+        "half_day_mins": int(half_day_mins), "wo_ph_full_day_mins": int(wo_ph_full_day_mins),
+        "is_night_shift": bool(is_night_shift), "no_late": bool(no_late),
+        "color_hex": str(color_hex or "").strip(), "is_active": bool(is_active),
+    }
+
+
+def delete_shift_definition(shift_code: str, db_file: Path | None = None) -> int:
+    """Delete a shift definition by shift_code."""
+    code = str(shift_code or "").strip().upper()
+    if not code:
+        return 0
+    conn = get_connection(db_file)
+    try:
+        cnt = int(conn.execute("DELETE FROM shift_master WHERE shift_code = ?", (code,)).rowcount or 0)
+        conn.commit()
+        return cnt
+    finally:
+        conn.close()
+
+
+def bulk_upsert_shift_roster(
+    entries: list[dict[str, object]],
+    overwrite: bool = True,
+    updated_by: str = "",
+    db_file: Path | None = None,
+) -> dict[str, int]:
+    """Bulk insert/update (emp_id, roster_date, shift_code) rows into shift_roster."""
+    if not entries:
+        return {"saved": 0, "skipped": 0}
+    now_s = dt_mod.datetime.now().isoformat(timespec="seconds")
+    by_s = str(updated_by or "").strip()
+    saved = 0
+    skipped = 0
+    conn = get_connection(db_file)
+    try:
+        sql = (
+            """
+            INSERT INTO shift_roster (emp_id, roster_date, shift_code, remarks, updated_by, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(emp_id, roster_date) DO UPDATE SET
+                shift_code = excluded.shift_code,
+                remarks = excluded.remarks,
+                updated_by = excluded.updated_by,
+                updated_at = excluded.updated_at
+            """
+            if overwrite
+            else """
+            INSERT OR IGNORE INTO shift_roster (emp_id, roster_date, shift_code, remarks, updated_by, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """
+        )
+        for e in entries:
+            eid = str(e.get("emp_id") or "").strip()
+            rdate = str(e.get("roster_date") or "").strip()
+            scode = str(e.get("shift_code") or "").strip().upper()
+            rmk = str(e.get("remarks") or "").strip()
+            if not eid or not rdate or not scode:
+                skipped += 1
+                continue
+            cur = conn.execute(sql, (eid, rdate, scode, rmk, by_s, now_s))
+            if int(cur.rowcount or 0) > 0:
+                saved += 1
+            else:
+                skipped += 1
+        conn.commit()
+    finally:
+        conn.close()
+    return {"saved": saved, "skipped": skipped}
+
+
+def delete_shift_roster_range(
+    emp_ids: list[str] | None,
+    from_date: str,
+    to_date: str,
+    db_file: Path | None = None,
+) -> int:
+    """Delete shift roster assignments in [from_date..to_date] (optionally filtered by emp_ids)."""
+    conn = get_connection(db_file)
+    try:
+        eids = [str(e).strip() for e in (emp_ids or []) if str(e).strip()]
+        if eids:
+            ph = ",".join("?" for _ in eids)
+            cur = conn.execute(
+                f"DELETE FROM shift_roster WHERE roster_date BETWEEN ? AND ? AND emp_id IN ({ph})",
+                [from_date, to_date, *eids],
+            )
+        else:
+            cur = conn.execute(
+                "DELETE FROM shift_roster WHERE roster_date BETWEEN ? AND ?",
+                (from_date, to_date),
+            )
+        conn.commit()
+        return int(cur.rowcount or 0)
+    finally:
+        conn.close()
+
+
+def list_shift_roster(
+    from_date: str | None = None,
+    to_date: str | None = None,
+    emp_ids: list[str] | None = None,
+    db_file: Path | None = None,
+) -> list[dict[str, object]]:
+    """Query shift_roster rows filtered by date range and/or employee IDs."""
+    conn = get_connection(db_file)
+    conn.row_factory = sqlite3.Row
+    try:
+        wh: list[str] = []
+        params: list[object] = []
+        if from_date:
+            wh.append("roster_date >= ?")
+            params.append(from_date)
+        if to_date:
+            wh.append("roster_date <= ?")
+            params.append(to_date)
+        eids = [str(e).strip() for e in (emp_ids or []) if str(e).strip()]
+        if eids:
+            wh.append(f"emp_id IN ({','.join('?' for _ in eids)})")
+            params.extend(eids)
+        sql = "SELECT * FROM shift_roster"
+        if wh:
+            sql += " WHERE " + " AND ".join(wh)
+        sql += " ORDER BY roster_date, emp_id"
+        return [dict(r) for r in conn.execute(sql, params).fetchall()]
+    finally:
+        conn.close()
+
+
+def load_shift_roster_map(
+    from_date: str | None = None,
+    to_date: str | None = None,
+    db_file: Path | None = None,
+) -> tuple[dict[str, dict[str, object]], dict[tuple[str, str], str]]:
+    """Return (shift_defs_by_code, roster_map[(emp_id, YYYY-MM-DD) -> shift_code])."""
+    try:
+        defs = {str(d["shift_code"]).upper(): d for d in list_shift_definitions(active_only=False, db_file=db_file)}
+        rows = list_shift_roster(from_date=from_date, to_date=to_date, db_file=db_file)
+        rmap: dict[tuple[str, str], str] = {}
+        for r in rows:
+            eid = str(r.get("emp_id") or "").strip()
+            rd = str(r.get("roster_date") or "").strip()
+            sc = str(r.get("shift_code") or "").strip().upper()
+            if eid and rd and sc:
+                rmap[(eid, rd)] = sc
+        return defs, rmap
+    except Exception:
+        return {}, {}

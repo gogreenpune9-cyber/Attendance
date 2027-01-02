@@ -140,6 +140,13 @@ from attendance_db import (
     update_attendance_comment,
     update_deviation_note,
     update_hr_review_status,
+    bulk_upsert_shift_roster,
+    delete_shift_definition,
+    delete_shift_roster_range,
+    list_shift_definitions,
+    list_shift_roster,
+    seed_default_shift_definitions,
+    upsert_shift_definition,
     upsert_hr_master_details,
     version_tuple,
 )
@@ -158,6 +165,8 @@ from attendance_engine import (
     download_bulk_employee_template,
     download_bulk_leave_template,
     export_admin_audit_logs_excel,
+    export_shift_roster_template,
+    parse_shift_roster_excel,
     export_comp_off_report,
     export_company_mapping_excel,
     export_custom_employee_master_report,
@@ -1817,6 +1826,7 @@ class AttendanceApp(tk.Tk):
         self.gen_out_var = tk.StringVar()
         self.gen_comp_var = tk.StringVar(value="ALL")
         self.gen_till_today_var = tk.BooleanVar(value=True)
+        self.gen_apply_roster_var = tk.BooleanVar(value=True)
         self.efsr_vars: dict[str, tk.StringVar] = {
             "attendance": tk.StringVar(),
             "checkin": tk.StringVar(),
@@ -1851,6 +1861,9 @@ class AttendanceApp(tk.Tk):
         ttk.Checkbutton(
             comp_row, text="Calculate till current date", variable=self.gen_till_today_var,
         ).pack(side="left", padx=(18, 0))
+        ttk.Checkbutton(
+            comp_row, text="Apply Time Slots / Roster", variable=self.gen_apply_roster_var,
+        ).pack(side="left", padx=(14, 0))
 
         ttk.Label(card, text="Save Output As:", style="Card.TLabel").grid(row=3, column=0, sticky="w", pady=5)
         ttk.Entry(card, textvariable=self.gen_out_var).grid(row=3, column=1, sticky="ew", padx=10)
@@ -2036,6 +2049,7 @@ class AttendanceApp(tk.Tk):
         src = self.gen_src_var.get().strip()
         comp = self.gen_comp_var.get().strip() or "ALL"
         till_today = bool(self.gen_till_today_var.get())
+        apply_roster = bool(self.gen_apply_roster_var.get())
         efsr_paths = {k: v.get().strip() for k, v in self.efsr_vars.items() if v.get().strip()}
         has_src = bool(src and os.path.exists(src))
         if not has_src and not efsr_paths.get("attendance"):
@@ -2086,6 +2100,7 @@ class AttendanceApp(tk.Tk):
                     src, out, comp, self.policy, log_cb=self._log,
                     efsr_paths=efsr_paths or None,
                     till_current_date=till_today,
+                    apply_shift_roster=apply_roster,
                 )
                 nim = res["not_in_master"]
                 msg = (
@@ -2129,6 +2144,7 @@ class AttendanceApp(tk.Tk):
         self.upd_lo_var = tk.StringVar(value="1")
         self.upd_hi_var = tk.StringVar(value="31")
         self.upd_till_today_var = tk.BooleanVar(value=True)
+        self.upd_apply_roster_var = tk.BooleanVar(value=True)
         self.upd_overwrite_var = tk.BooleanVar(value=False)
         self.upd_efsr_vars: dict[str, tk.StringVar] = {
             "attendance": tk.StringVar(),
@@ -2185,6 +2201,9 @@ class AttendanceApp(tk.Tk):
         ).pack(side="left")
         ttk.Checkbutton(
             rng_r2, text="Overwrite existing cells", variable=self.upd_overwrite_var,
+        ).pack(side="left", padx=(16, 0))
+        ttk.Checkbutton(
+            rng_r2, text="Apply Time Slots / Roster", variable=self.upd_apply_roster_var,
         ).pack(side="left", padx=(16, 0))
 
         self._build_efsr_picker_box(card, self.upd_efsr_vars, row=4)
@@ -2465,6 +2484,7 @@ class AttendanceApp(tk.Tk):
         src = self.upd_src_var.get().strip()
         fin = self.upd_fin_var.get().strip()
         till_today = bool(self.upd_till_today_var.get())
+        apply_roster = bool(self.upd_apply_roster_var.get())
         overwrite_ex = bool(self.upd_overwrite_var.get())
         efsr_paths = {k: v.get().strip() for k, v in self.upd_efsr_vars.items() if v.get().strip()}
         has_src = bool(src and os.path.exists(src))
@@ -2516,6 +2536,7 @@ class AttendanceApp(tk.Tk):
                     till_current_date=till_today,
                     target_emp_ids=target_ids,
                     overwrite_existing=overwrite_ex,
+                    apply_shift_roster=apply_roster,
                 )
                 msg = (
                     f"Updated {res['updated']} employee(s).\n"
@@ -2592,7 +2613,8 @@ class AttendanceApp(tk.Tk):
         pol_btns.grid(row=2, column=0, columnspan=8, sticky="w", padx=10, pady=(0, 8))
         ttk.Button(pol_btns, text="Save Rules", style="Primary.TButton", command=self._save_rules).pack(side="left", padx=(0, 6))
         ttk.Button(pol_btns, text="Reset Default", style="Secondary.TButton", command=self._reset_global_rules).pack(side="left", padx=(0, 6))
-        ttk.Button(pol_btns, text="Status Colors...", style="Secondary.TButton", command=self._open_status_colors_dialog).pack(side="left")
+        ttk.Button(pol_btns, text="Status Colors...", style="Secondary.TButton", command=self._open_status_colors_dialog).pack(side="left", padx=(0, 6))
+        ttk.Button(pol_btns, text="Shift / Time Slots & Roster...", style="Primary.TButton", command=self._open_shift_roster_dialog).pack(side="left")
 
         lists_frm = ttk.Frame(wrap, style="Card.TFrame")
         lists_frm.pack(fill="both", expand=True)
@@ -3179,6 +3201,492 @@ class AttendanceApp(tk.Tk):
         self.woph_full_var.set("07:00")
         save_config(self.policy)
         self._log("Reset global late-mark & working-hour rules to default.")
+
+    def _open_shift_roster_dialog(self) -> None:
+        """Open Shift / Time Slots & Multi-Employee Roster Manager (3 tabs)."""
+        try:
+            seed_default_shift_definitions()
+        except Exception:
+            pass
+
+        dlg = tk.Toplevel(self)
+        dlg.title("Shift / Time Slots & Multi-Employee Roster")
+        dlg.configure(bg=BG_CARD)
+        self._setup_modal_dialog(dlg, width=1020, height=660)
+
+        master_map = merged_master(self.policy)
+        emp_list = sorted(
+            [
+                (norm_id(k), str(v[0] or k).strip(), str(v[1] or "").strip(), str(v[5] or "").strip().upper())
+                for k, v in master_map.items()
+                if not is_left_id(k, self.policy)
+            ],
+            key=lambda x: (x[1].lower(), x[0]),
+        )
+        emp_name_by_id = {e[0]: e[1] for e in emp_list}
+        emp_dept_by_id = {e[0]: e[2] for e in emp_list}
+        uname = str((self.current_user or {}).get("username") or "admin")
+
+        hdr = ttk.Frame(dlg, style="Card.TFrame", padding=(14, 10, 14, 4))
+        hdr.pack(fill="x")
+        ttk.Label(hdr, text="Shift / Time Slots & Roster", style="Card.TLabel", font=("Segoe UI", 12, "bold")).pack(side="left")
+        ttk.Label(
+            hdr,
+            text="Rule priority: Global → RCP/R&D → Dept → Type → Static Emp → Date-Wise Time Slot (Roster WO overrides Sun/2nd Sat)",
+            style="Muted.TLabel",
+        ).pack(side="left", padx=(14, 0))
+
+        nb_s = ttk.Notebook(dlg)
+        nb_s.pack(fill="both", expand=True, padx=12, pady=(4, 10))
+
+        # ==================== TAB 1: TIME SLOT DEFINITIONS ====================
+        t_def = ttk.Frame(nb_s, style="Card.TFrame", padding=10)
+        nb_s.add(t_def, text="1. Time Slots (Definitions)")
+
+        def_cols = ("code", "name", "in", "grace", "out", "full", "eg", "hd", "woph", "night", "nolm")
+        tr_def = ttk.Treeview(t_def, columns=def_cols, show="headings", style="Modern.Treeview", height=9)
+        for c, h, w in (
+            ("code", "Code", 70), ("name", "Time Slot Name", 190), ("in", "Std IN", 65),
+            ("grace", "Grace", 65), ("out", "Std OUT", 68), ("full", "Full Hrs", 68),
+            ("eg", "EG <", 60), ("hd", "HD <", 60), ("woph", "WO/PH Full", 78),
+            ("night", "Night?", 58), ("nolm", "No LM?", 62),
+        ):
+            tr_def.heading(c, text=h)
+            tr_def.column(c, width=w, anchor="w" if c == "name" else "center")
+        tr_def.pack(fill="x", pady=(0, 8))
+
+        def_form = ttk.LabelFrame(t_def, text="Add / Edit Time Slot", style="Card.TLabelframe", padding=10)
+        def_form.pack(fill="x", pady=(0, 6))
+        v_scode = tk.StringVar()
+        v_sname = tk.StringVar()
+        v_sin = tk.StringVar(value="09:30")
+        v_sgr = tk.StringVar(value="09:45")
+        v_sout = tk.StringVar(value="18:00")
+        v_sfull = tk.StringVar(value="08:30")
+        v_seg = tk.StringVar(value="06:00")
+        v_shd = tk.StringVar(value="03:30")
+        v_swoph = tk.StringVar(value="07:00")
+        v_snight = tk.BooleanVar(value=False)
+        v_snolm = tk.BooleanVar(value=False)
+
+        for ci, (lbl, var, w) in enumerate([
+            ("Code *:", v_scode, 9), ("Slot Name:", v_sname, 24),
+            ("Std IN:", v_sin, 7), ("Grace:", v_sgr, 7), ("Std OUT:", v_sout, 7),
+        ]):
+            ttk.Label(def_form, text=lbl, style="Card.TLabel").grid(row=0, column=ci * 2, sticky="e", padx=(6, 3), pady=4)
+            ttk.Entry(def_form, textvariable=var, width=w).grid(row=0, column=ci * 2 + 1, sticky="w", padx=(0, 6), pady=4)
+
+        for ci, (lbl, var, w) in enumerate([
+            ("Full Hrs:", v_sfull, 7), ("EG <:", v_seg, 7), ("HD <:", v_shd, 7), ("WO/PH:", v_swoph, 7),
+        ]):
+            ttk.Label(def_form, text=lbl, style="Card.TLabel").grid(row=1, column=ci * 2, sticky="e", padx=(6, 3), pady=4)
+            ttk.Entry(def_form, textvariable=var, width=w).grid(row=1, column=ci * 2 + 1, sticky="w", padx=(0, 6), pady=4)
+
+        chk_f = ttk.Frame(def_form, style="Card.TFrame")
+        chk_f.grid(row=1, column=8, columnspan=2, sticky="w", padx=6)
+        ttk.Checkbutton(chk_f, text="Night Shift", variable=v_snight).pack(side="left", padx=(0, 8))
+        ttk.Checkbutton(chk_f, text="No LM", variable=v_snolm).pack(side="left")
+
+        shift_defs_cache: list[dict[str, object]] = []
+
+        def _slot_choices() -> list[str]:
+            return [f"{s['shift_code']} — {s['shift_name']}" for s in shift_defs_cache] + ["WO — Weekly Off (Override Sun/2nd Sat)"]
+
+        def _reload_defs() -> None:
+            nonlocal shift_defs_cache
+            shift_defs_cache = list_shift_definitions(active_only=False)
+            for iid in tr_def.get_children():
+                tr_def.delete(iid)
+            for s in shift_defs_cache:
+                tr_def.insert("", "end", iid=str(s["shift_code"]), values=(
+                    s["shift_code"], s["shift_name"],
+                    hm(int(s["std_in"])), hm(int(s["grace_upto"])), hm(int(s["std_out"])),
+                    hm(int(s["full_day_mins"])), hm(int(s["early_going_mins"])),
+                    hm(int(s["half_day_mins"])), hm(int(s["wo_ph_full_day_mins"])),
+                    "Yes" if int(s["is_night_shift"]) else "No",
+                    "Yes" if int(s["no_late"]) else "No",
+                ))
+            self._apply_tree_grid_stripes(tr_def)
+            if "asgn_slot_cb" in locals() or asgn_slot_cb_ref:
+                cb_w = asgn_slot_cb_ref[0]
+                ch_s = _slot_choices()
+                cb_w.configure(values=ch_s)
+                if ch_s and not v_asgn_slot.get():
+                    v_asgn_slot.set(ch_s[0])
+
+        def _on_def_select(_e=None) -> None:
+            sel = tr_def.selection()
+            if not sel:
+                return
+            code = sel[0]
+            s = next((x for x in shift_defs_cache if str(x["shift_code"]) == code), None)
+            if not s:
+                return
+            v_scode.set(str(s["shift_code"]))
+            v_sname.set(str(s["shift_name"]))
+            v_sin.set(hm(int(s["std_in"])))
+            v_sgr.set(hm(int(s["grace_upto"])))
+            v_sout.set(hm(int(s["std_out"])))
+            v_sfull.set(hm(int(s["full_day_mins"])))
+            v_seg.set(hm(int(s["early_going_mins"])))
+            v_shd.set(hm(int(s["half_day_mins"])))
+            v_swoph.set(hm(int(s["wo_ph_full_day_mins"])))
+            v_snight.set(bool(int(s["is_night_shift"])))
+            v_snolm.set(bool(int(s["no_late"])))
+
+        tr_def.bind("<<TreeviewSelect>>", _on_def_select)
+
+        def _save_def() -> None:
+            try:
+                upsert_shift_definition(
+                    shift_code=v_scode.get(),
+                    shift_name=v_sname.get(),
+                    std_in=parse_hm(v_sin.get()),
+                    grace_upto=parse_hm(v_sgr.get()),
+                    std_out=parse_hm(v_sout.get()),
+                    full_day_mins=parse_hm(v_sfull.get()),
+                    early_going_mins=parse_hm(v_seg.get()),
+                    half_day_mins=parse_hm(v_shd.get()),
+                    wo_ph_full_day_mins=parse_hm(v_swoph.get()),
+                    is_night_shift=bool(v_snight.get()),
+                    no_late=bool(v_snolm.get()),
+                )
+                self._audit("SHIFT_SLOT_SAVED", "Rules", v_scode.get().strip().upper(), v_sname.get().strip())
+                _reload_defs()
+            except Exception as exc:
+                messagebox.showerror("Time Slot Error", str(exc), parent=dlg)
+
+        def _del_def() -> None:
+            sel = tr_def.selection()
+            if not sel:
+                return
+            code = sel[0]
+            if not messagebox.askyesno("Delete Time Slot", f"Delete time slot '{code}'?", parent=dlg):
+                return
+            delete_shift_definition(code)
+            self._audit("SHIFT_SLOT_DELETED", "Rules", code, "")
+            _reload_defs()
+
+        def_bf = ttk.Frame(t_def, style="Card.TFrame")
+        def_bf.pack(fill="x", pady=(4, 0))
+        ttk.Button(def_bf, text="Save Time Slot", style="Primary.TButton", command=_save_def).pack(side="left", padx=(0, 6))
+        ttk.Button(def_bf, text="Delete Selected", style="Danger.TButton", command=_del_def).pack(side="left")
+
+        # ==================== TAB 2: ASSIGN MULTIPLE EMPLOYEES ====================
+        t_asgn = ttk.Frame(nb_s, style="Card.TFrame", padding=10)
+        nb_s.add(t_asgn, text="2. Assign Multiple Employees")
+
+        af_top = ttk.Frame(t_asgn, style="Card.TFrame")
+        af_top.pack(fill="x", pady=(0, 6))
+        v_af_comp = tk.StringVar(value="ALL")
+        v_af_dept = tk.StringVar(value="ALL")
+        v_af_srch = tk.StringVar()
+        depts_all = ["ALL"] + sorted({e[2] for e in emp_list if e[2]})
+        comps_all = get_company_codes(include_all=True)
+
+        ttk.Label(af_top, text="Company:", style="Card.TLabel").pack(side="left")
+        ttk.Combobox(af_top, textvariable=v_af_comp, values=comps_all, state="readonly", width=10).pack(side="left", padx=(4, 10))
+        ttk.Label(af_top, text="Dept:", style="Card.TLabel").pack(side="left")
+        ttk.Combobox(af_top, textvariable=v_af_dept, values=depts_all, state="readonly", width=16).pack(side="left", padx=(4, 10))
+        ttk.Label(af_top, text="Search (ID/Name):", style="Card.TLabel").pack(side="left")
+        ent_as = ttk.Entry(af_top, textvariable=v_af_srch, width=22)
+        ent_as.pack(side="left", padx=(4, 10))
+        v_asgn_cnt = tk.StringVar(value="Selected: 0")
+        ttk.Label(af_top, textvariable=v_asgn_cnt, style="Card.TLabel", font=("Segoe UI", 9, "bold")).pack(side="right")
+
+        asgn_checked: set[str] = set()
+        tr_emp = ttk.Treeview(t_asgn, columns=("chk", "id", "name", "dept", "comp"), show="headings", style="Modern.Treeview", height=11)
+        for c, h, w in (("chk", "☑", 42), ("id", "Emp ID", 80), ("name", "Employee Name", 240), ("dept", "Department", 160), ("comp", "Company", 80)):
+            tr_emp.heading(c, text=h)
+            tr_emp.column(c, width=w, anchor="w" if c in ("name", "dept") else "center")
+        tr_emp.pack(fill="both", expand=True, pady=(0, 6))
+
+        def _refresh_emp_list(*_a) -> None:
+            fc = v_af_comp.get().strip().upper()
+            fd = v_af_dept.get().strip().lower()
+            q = v_af_srch.get().strip().lower()
+            for iid in tr_emp.get_children():
+                tr_emp.delete(iid)
+            for eid, nm, dept, comp in emp_list:
+                if fc != "ALL" and comp != fc:
+                    continue
+                if fd != "all" and dept.lower() != fd:
+                    continue
+                if q and q not in eid.lower() and q not in nm.lower():
+                    continue
+                mark = "☑" if eid in asgn_checked else "☐"
+                tr_emp.insert("", "end", iid=eid, values=(mark, eid, nm, dept, comp))
+            self._apply_tree_grid_stripes(tr_emp)
+            v_asgn_cnt.set(f"Selected: {len(asgn_checked)}")
+
+        def _toggle_emp_chk(event) -> None:
+            iid = tr_emp.identify_row(event.y)
+            if not iid:
+                return
+            if iid in asgn_checked:
+                asgn_checked.remove(iid)
+            else:
+                asgn_checked.add(iid)
+            vals = list(tr_emp.item(iid, "values"))
+            vals[0] = "☑" if iid in asgn_checked else "☐"
+            tr_emp.item(iid, values=vals)
+            v_asgn_cnt.set(f"Selected: {len(asgn_checked)}")
+
+        tr_emp.bind("<Button-1>", _toggle_emp_chk)
+        v_af_comp.trace_add("write", _refresh_emp_list)
+        v_af_dept.trace_add("write", _refresh_emp_list)
+        v_af_srch.trace_add("write", _refresh_emp_list)
+
+        sel_bar = ttk.Frame(t_asgn, style="Card.TFrame")
+        sel_bar.pack(fill="x", pady=(0, 6))
+        def _sel_all_vis() -> None:
+            for iid in tr_emp.get_children():
+                asgn_checked.add(iid)
+            _refresh_emp_list()
+        def _clr_all() -> None:
+            asgn_checked.clear()
+            _refresh_emp_list()
+        ttk.Button(sel_bar, text="Select All Filtered", style="Secondary.TButton", command=_sel_all_vis).pack(side="left", padx=(0, 6))
+        ttk.Button(sel_bar, text="Clear Selection", style="Secondary.TButton", command=_clr_all).pack(side="left")
+
+        cfg_f = ttk.LabelFrame(t_asgn, text="Time Slot & Date Range Settings", style="Card.TLabelframe", padding=8)
+        cfg_f.pack(fill="x")
+        today_d = dt_mod.date.today()
+        d1_s = today_d.replace(day=1).strftime("%d-%b-%Y")
+        d2_s = today_d.replace(day=calendar.monthrange(today_d.year, today_d.month)[1]).strftime("%d-%b-%Y")
+        v_asgn_slot = tk.StringVar()
+        v_asgn_from = tk.StringVar(value=d1_s)
+        v_asgn_to = tk.StringVar(value=d2_s)
+        v_asgn_wo = tk.StringVar(value="Keep Default")
+        v_asgn_mode = tk.StringVar(value="overwrite")
+        v_asgn_rmk = tk.StringVar()
+        wd_vars = [tk.BooleanVar(value=True) for _ in range(7)]
+
+        r0 = ttk.Frame(cfg_f, style="Card.TFrame")
+        r0.pack(fill="x", pady=(0, 5))
+        ttk.Label(r0, text="Time Slot:", style="Card.TLabel").pack(side="left")
+        asgn_slot_cb = ttk.Combobox(r0, textvariable=v_asgn_slot, state="readonly", width=30)
+        asgn_slot_cb.pack(side="left", padx=(4, 10))
+        asgn_slot_cb_ref = [asgn_slot_cb]
+        ttk.Label(r0, text="From:", style="Card.TLabel").pack(side="left")
+        ttk.Entry(r0, textvariable=v_asgn_from, width=12).pack(side="left", padx=(4, 2))
+        ttk.Button(r0, text="📅", width=3, command=lambda: self._open_date_picker(dlg, v_asgn_from)).pack(side="left", padx=(0, 8))
+        ttk.Label(r0, text="To:", style="Card.TLabel").pack(side="left")
+        ttk.Entry(r0, textvariable=v_asgn_to, width=12).pack(side="left", padx=(4, 2))
+        ttk.Button(r0, text="📅", width=3, command=lambda: self._open_date_picker(dlg, v_asgn_to)).pack(side="left", padx=(0, 10))
+        ttk.Label(r0, text="Weekly Off:", style="Card.TLabel").pack(side="left")
+        ttk.Combobox(
+            r0, textvariable=v_asgn_wo, state="readonly", width=13,
+            values=["Keep Default", "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"],
+        ).pack(side="left", padx=4)
+
+        r1 = ttk.Frame(cfg_f, style="Card.TFrame")
+        r1.pack(fill="x", pady=(0, 5))
+        ttk.Label(r1, text="Days:", style="Card.TLabel").pack(side="left", padx=(0, 4))
+        for i, dlbl in enumerate(("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")):
+            ttk.Checkbutton(r1, text=dlbl, variable=wd_vars[i]).pack(side="left", padx=(0, 6))
+        ttk.Label(r1, text="Mode:", style="Card.TLabel").pack(side="left", padx=(14, 4))
+        ttk.Radiobutton(r1, text="Overwrite", variable=v_asgn_mode, value="overwrite").pack(side="left", padx=(0, 6))
+        ttk.Radiobutton(r1, text="Fill blanks only", variable=v_asgn_mode, value="fill").pack(side="left")
+
+        r2 = ttk.Frame(cfg_f, style="Card.TFrame")
+        r2.pack(fill="x")
+        ttk.Label(r2, text="Remarks:", style="Card.TLabel").pack(side="left")
+        ttk.Entry(r2, textvariable=v_asgn_rmk, width=38).pack(side="left", padx=(4, 12))
+
+        def _apply_multi() -> None:
+            if not asgn_checked:
+                messagebox.showwarning("No Employees", "Select at least one employee checkbox.", parent=dlg)
+                return
+            sl_raw = v_asgn_slot.get().strip()
+            if not sl_raw:
+                messagebox.showwarning("No Time Slot", "Select a Time Slot first.", parent=dlg)
+                return
+            scode = sl_raw.split("—")[0].strip().upper()
+            try:
+                d_from = dt_mod.date.fromisoformat(parse_dmy_to_iso(v_asgn_from.get().strip()))
+                d_to = dt_mod.date.fromisoformat(parse_dmy_to_iso(v_asgn_to.get().strip()))
+            except Exception:
+                messagebox.showerror("Invalid Dates", "Enter valid From / To dates (DD-MMM-YYYY).", parent=dlg)
+                return
+            if d_to < d_from:
+                messagebox.showerror("Invalid Range", "To Date must be on or after From Date.", parent=dlg)
+                return
+            wd_map = {"Monday": 0, "Tuesday": 1, "Wednesday": 2, "Thursday": 3, "Friday": 4, "Saturday": 5, "Sunday": 6}
+            wo_wd = wd_map.get(v_asgn_wo.get().strip())
+            active_wds = {i for i in range(7) if wd_vars[i].get()}
+            entries: list[dict[str, object]] = []
+            cur_d = d_from
+            while cur_d <= d_to:
+                if wo_wd is not None and cur_d.weekday() == wo_wd:
+                    for eid in sorted(asgn_checked):
+                        entries.append({"emp_id": eid, "roster_date": cur_d.isoformat(), "shift_code": "WO", "remarks": v_asgn_rmk.get().strip()})
+                elif cur_d.weekday() in active_wds:
+                    for eid in sorted(asgn_checked):
+                        entries.append({"emp_id": eid, "roster_date": cur_d.isoformat(), "shift_code": scode, "remarks": v_asgn_rmk.get().strip()})
+                cur_d += dt_mod.timedelta(days=1)
+            if not entries:
+                messagebox.showwarning("Nothing to Save", "No matching dates found for the selected weekdays.", parent=dlg)
+                return
+            overwrite = (v_asgn_mode.get() == "overwrite")
+            if not messagebox.askyesno(
+                "Confirm Assignment",
+                f"Assign '{scode}' to {len(asgn_checked)} employee(s) ({len(entries)} day entries)\n"
+                f"from {d_from.strftime('%d-%b-%Y')} to {d_to.strftime('%d-%b-%Y')}?\n\n"
+                f"Mode: {'Overwrite existing' if overwrite else 'Fill blanks only'}",
+                parent=dlg,
+            ):
+                return
+            res_b = bulk_upsert_shift_roster(entries, overwrite=overwrite, updated_by=uname)
+            self._audit("SHIFT_ROSTER_ASSIGN", "Rules", scode, f"emps={len(asgn_checked)}, saved={res_b['saved']}, range={d_from}..{d_to}")
+            messagebox.showinfo("Saved", f"Saved {res_b['saved']} roster entry(ies) (skipped: {res_b['skipped']}).", parent=dlg)
+            _reload_roster()
+
+        ttk.Button(r2, text="Apply Time Slots to Selected Employees", style="Primary.TButton", command=_apply_multi).pack(side="right")
+
+        # ==================== TAB 3: ROSTER VIEW & EXCEL UPLOAD ====================
+        t_ros = ttk.Frame(nb_s, style="Card.TFrame", padding=10)
+        nb_s.add(t_ros, text="3. Roster View & Excel Upload")
+
+        rf_top = ttk.Frame(t_ros, style="Card.TFrame")
+        rf_top.pack(fill="x", pady=(0, 6))
+        v_rf_from = tk.StringVar(value=d1_s)
+        v_rf_to = tk.StringVar(value=d2_s)
+        v_rf_srch = tk.StringVar()
+        ttk.Label(rf_top, text="From:", style="Card.TLabel").pack(side="left")
+        ttk.Entry(rf_top, textvariable=v_rf_from, width=12).pack(side="left", padx=(4, 2))
+        ttk.Button(rf_top, text="📅", width=3, command=lambda: self._open_date_picker(dlg, v_rf_from)).pack(side="left", padx=(0, 8))
+        ttk.Label(rf_top, text="To:", style="Card.TLabel").pack(side="left")
+        ttk.Entry(rf_top, textvariable=v_rf_to, width=12).pack(side="left", padx=(4, 2))
+        ttk.Button(rf_top, text="📅", width=3, command=lambda: self._open_date_picker(dlg, v_rf_to)).pack(side="left", padx=(0, 8))
+        ttk.Label(rf_top, text="Search:", style="Card.TLabel").pack(side="left")
+        ttk.Entry(rf_top, textvariable=v_rf_srch, width=16).pack(side="left", padx=(4, 8))
+        v_ros_cnt = tk.StringVar(value="Entries: 0")
+        ttk.Label(rf_top, textvariable=v_ros_cnt, style="Muted.TLabel").pack(side="right")
+
+        tr_ros = ttk.Treeview(t_ros, columns=("date", "id", "name", "dept", "slot", "rmk", "by"), show="headings", style="Modern.Treeview")
+        for c, h, w in (
+            ("date", "Date", 100), ("id", "Emp ID", 75), ("name", "Employee Name", 220),
+            ("dept", "Department", 140), ("slot", "Time Slot", 90), ("rmk", "Remarks", 180), ("by", "By", 80),
+        ):
+            tr_ros.heading(c, text=h)
+            tr_ros.column(c, width=w, anchor="w" if c in ("name", "dept", "rmk") else "center")
+        tr_ros.pack(fill="both", expand=True, pady=(0, 6))
+
+        def _reload_roster() -> None:
+            try:
+                f_iso = parse_dmy_to_iso(v_rf_from.get().strip())
+                t_iso = parse_dmy_to_iso(v_rf_to.get().strip())
+            except Exception:
+                f_iso, t_iso = None, None
+            rows = list_shift_roster(from_date=f_iso, to_date=t_iso)
+            q = v_rf_srch.get().strip().lower()
+            for iid in tr_ros.get_children():
+                tr_ros.delete(iid)
+            shown = 0
+            for r in rows:
+                eid = str(r["emp_id"])
+                nm = emp_name_by_id.get(eid, "")
+                dp = emp_dept_by_id.get(eid, "")
+                sc = str(r["shift_code"])
+                if q and q not in eid.lower() and q not in nm.lower() and q not in sc.lower():
+                    continue
+                tr_ros.insert("", "end", iid=f"{eid}|{r['roster_date']}", values=(
+                    fmt_dmy(str(r["roster_date"])), eid, nm, dp, sc, r.get("remarks", ""), r.get("updated_by", ""),
+                ))
+                shown += 1
+            self._apply_tree_grid_stripes(tr_ros)
+            v_ros_cnt.set(f"Entries: {shown}")
+
+        ttk.Button(rf_top, text="Load", style="Secondary.TButton", command=_reload_roster).pack(side="left")
+
+        def _dl_tpl(fmt: str) -> None:
+            lbl = "DateRange" if fmt == "range" else "MonthlyMatrix"
+            p = filedialog.asksaveasfilename(
+                parent=dlg,
+                title=f"Save Time Slot Template ({lbl})",
+                defaultextension=".xlsx",
+                initialfile=f"Shift_Roster_Template_{lbl}.xlsx",
+                filetypes=[("Excel Files", "*.xlsx")],
+            )
+            if not p:
+                return
+            try:
+                d_ref = dt_mod.date.fromisoformat(parse_dmy_to_iso(v_rf_from.get().strip()))
+            except Exception:
+                d_ref = dt_mod.date.today()
+            emps_t = [(e[0], e[1], e[2]) for e in emp_list]
+            export_shift_roster_template(p, fmt=fmt, year=d_ref.year, month=d_ref.month, employees=emps_t, shift_defs=shift_defs_cache)
+            messagebox.showinfo("Template Saved", f"Saved {lbl} template to:\n{p}", parent=dlg)
+
+        def _upload_excel() -> None:
+            p = filedialog.askopenfilename(
+                parent=dlg,
+                title="Upload Shift / Time Slot Roster Excel",
+                filetypes=[("Excel Files", "*.xlsx *.xlsm *.xls")],
+            )
+            if not p:
+                return
+            valid_eids = {e[0] for e in emp_list}
+            valid_codes = {str(s["shift_code"]).upper() for s in shift_defs_cache}
+            try:
+                parsed = parse_shift_roster_excel(p, valid_emp_ids=valid_eids, valid_shift_codes=valid_codes)
+            except Exception as exc:
+                messagebox.showerror("Upload Error", str(exc), parent=dlg)
+                return
+            ents = parsed["entries"]
+            errs = parsed["errors"]
+            msg_p = (
+                f"Detected Format: {'Format A (Date-Range)' if parsed['format_detected'] == 'range' else 'Format B (Monthly Matrix)'}\n"
+                f"Valid Entries: {len(ents)}\n"
+                f"Skipped Blanks: {parsed['skipped_blanks']}\n"
+                f"Errors / Invalid Rows: {len(errs)}"
+            )
+            if errs:
+                msg_p += "\n\nFirst issues:\n" + "\n".join(errs[:8])
+            if not ents:
+                messagebox.showwarning("Nothing to Import", msg_p, parent=dlg)
+                return
+            if not messagebox.askyesno("Confirm Roster Import", msg_p + "\n\nImport all valid entries (overwriting matching dates)?", parent=dlg):
+                return
+            res_u = bulk_upsert_shift_roster(ents, overwrite=True, updated_by=uname)
+            self._audit("SHIFT_ROSTER_UPLOAD", "Rules", Path(p).name, f"fmt={parsed['format_detected']}, saved={res_u['saved']}, errs={len(errs)}")
+            messagebox.showinfo("Import Complete", f"Imported {res_u['saved']} roster entry(ies).", parent=dlg)
+            _reload_roster()
+
+        def _del_selected_ros() -> None:
+            sel = tr_ros.selection()
+            if not sel:
+                return
+            for iid in sel:
+                eid, rdt = iid.split("|", 1)
+                delete_shift_roster_range([eid], rdt, rdt)
+            _reload_roster()
+
+        def _clear_range_ros() -> None:
+            try:
+                f_iso = parse_dmy_to_iso(v_rf_from.get().strip())
+                t_iso = parse_dmy_to_iso(v_rf_to.get().strip())
+            except Exception:
+                messagebox.showerror("Invalid Dates", "Enter valid From / To dates.", parent=dlg)
+                return
+            if not messagebox.askyesno("Clear Range", f"Delete ALL roster entries from {fmt_dmy(f_iso)} to {fmt_dmy(t_iso)}?", parent=dlg):
+                return
+            cnt = delete_shift_roster_range(None, f_iso, t_iso)
+            self._audit("SHIFT_ROSTER_CLEAR", "Rules", f"{f_iso}..{t_iso}", f"deleted={cnt}")
+            _reload_roster()
+
+        ros_bf = ttk.Frame(t_ros, style="Card.TFrame")
+        ros_bf.pack(fill="x", pady=(4, 0))
+        ttk.Button(ros_bf, text="Template: Date-Range (.xlsx)", style="Secondary.TButton", command=lambda: _dl_tpl("range")).pack(side="left", padx=(0, 6))
+        ttk.Button(ros_bf, text="Template: Monthly Matrix (.xlsx)", style="Secondary.TButton", command=lambda: _dl_tpl("matrix")).pack(side="left", padx=(0, 6))
+        ttk.Button(ros_bf, text="Upload Roster (.xlsx)...", style="Primary.TButton", command=_upload_excel).pack(side="left", padx=(0, 12))
+        ttk.Button(ros_bf, text="Delete Selected", style="Danger.TButton", command=_del_selected_ros).pack(side="right")
+        ttk.Button(ros_bf, text="Clear Date Range", style="Secondary.TButton", command=_clear_range_ros).pack(side="right", padx=(0, 6))
+
+        _reload_defs()
+        _refresh_emp_list()
+        _reload_roster()
 
     def _open_status_colors_dialog(self) -> None:
         dlg = tk.Toplevel(self)
